@@ -1034,7 +1034,8 @@ case_sts_112_utf8_root_secret() {
 # Issue #9730: browser/SDK presigned POST signed with STS AssumeRole credentials
 # carries x-amz-security-token in the multipart form rather than an HTTP header.
 case_sts_113_post_object_form_session_token() {
-  local bucket="sts113-post-bucket" key="a.txt" bad_key="bad-token.txt"
+  local bucket="sts113-post-bucket" key="a.txt"
+  local tampered_key="tampered-token.txt" missing_key="missing-token.txt"
   local downloaded="${TEST_TMP}/sts113-downloaded" expected="${TEST_TMP}/sts113-expected"
   local creds sts_ak sts_sk sts_token sts_exp
   local bucket_created=0 object_created=0 result=0
@@ -1045,7 +1046,8 @@ case_sts_113_post_object_form_session_token() {
       IFS=$'\t' read -r sts_ak sts_sk sts_token sts_exp <<<"${creds}"
       printf 'hello' > "${expected}" || result=1
       if [ "${result}" -eq 0 ] && STS113_ENDPOINT="${ENDPOINT}" STS113_REGION="${REGION}" \
-        STS113_BUCKET="${bucket}" STS113_KEY="${key}" STS113_BAD_KEY="${bad_key}" \
+        STS113_BUCKET="${bucket}" STS113_KEY="${key}" \
+        STS113_TAMPERED_KEY="${tampered_key}" STS113_MISSING_KEY="${missing_key}" \
         STS113_AK="${sts_ak}" STS113_SK="${sts_sk}" STS113_TOKEN="${sts_token}" \
         python3 - <<'PY'
 import base64
@@ -1127,10 +1129,12 @@ endpoint = os.environ["STS113_ENDPOINT"]
 region = os.environ["STS113_REGION"]
 bucket = os.environ["STS113_BUCKET"]
 key = os.environ["STS113_KEY"]
-bad_key = os.environ["STS113_BAD_KEY"]
+tampered_key = os.environ["STS113_TAMPERED_KEY"]
+missing_key = os.environ["STS113_MISSING_KEY"]
 ak = os.environ["STS113_AK"]
 sk = os.environ["STS113_SK"]
 token = os.environ["STS113_TOKEN"]
+allowed_denial_codes = {"InvalidAccessKeyId", "InvalidToken"}
 
 status, err_code = post_form(
     endpoint, region, bucket, ak, sk,
@@ -1144,22 +1148,28 @@ if status != 204:
 tampered = token[:-1] + ("a" if token[-1:] != "a" else "b")
 bad_status, bad_code = post_form(
     endpoint, region, bucket, ak, sk,
-    [("key", bad_key), ("x-amz-security-token", tampered)],
+    [("key", tampered_key), ("x-amz-security-token", tampered)],
     b"hello",
     extra_headers={"x-amz-security-token": token},
 )
-if bad_status != 403:
-    print(f"STS-113 tampered form token expected HTTP 403, got {bad_status} ({bad_code or 'no-code'})", file=sys.stderr)
+if bad_status != 403 or bad_code not in allowed_denial_codes:
+    print(
+        f"STS-113 tampered form token expected HTTP 403 InvalidAccessKeyId/InvalidToken, got {bad_status} ({bad_code or 'no-code'})",
+        file=sys.stderr,
+    )
     sys.exit(1)
 
 missing_status, missing_code = post_form(
     endpoint, region, bucket, ak, sk,
-    [("key", bad_key)],
+    [("key", missing_key)],
     b"hello",
     extra_headers={"x-amz-security-token": token},
 )
-if missing_status != 403:
-    print(f"STS-113 missing form token expected HTTP 403, got {missing_status} ({missing_code or 'no-code'})", file=sys.stderr)
+if missing_status != 403 or missing_code not in allowed_denial_codes:
+    print(
+        f"STS-113 missing form token expected HTTP 403 InvalidAccessKeyId/InvalidToken, got {missing_status} ({missing_code or 'no-code'})",
+        file=sys.stderr,
+    )
     sys.exit(1)
 PY
       then
@@ -1169,6 +1179,10 @@ PY
           echo "STS-113 stored PostObject payload mismatch" >&2
           result=1
         fi
+        aws_run s3api head-object --bucket "${bucket}" --key "${tampered_key}"
+        assert_aws_denied "STS-113 tampered form token must not persist object" 404 NotFound NoSuchKey || result=1
+        aws_run s3api head-object --bucket "${bucket}" --key "${missing_key}"
+        assert_aws_denied "STS-113 missing form token must not persist object" 404 NotFound NoSuchKey || result=1
       else
         result=1
       fi
@@ -1187,7 +1201,8 @@ PY
     else
       aws_run s3api delete-object --bucket "${bucket}" --key "${key}" 2>/dev/null || true
     fi
-    aws_run s3api delete-object --bucket "${bucket}" --key "${bad_key}" 2>/dev/null || true
+    aws_run s3api delete-object --bucket "${bucket}" --key "${tampered_key}" 2>/dev/null || true
+    aws_run s3api delete-object --bucket "${bucket}" --key "${missing_key}" 2>/dev/null || true
     aws_run s3api delete-bucket --bucket "${bucket}"
     assert_aws_ok "cleanup STS-113 bucket" || result=1
   fi
