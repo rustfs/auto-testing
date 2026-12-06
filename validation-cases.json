@@ -7877,7 +7877,7 @@
           ],
           "assertions": [
             "BucketConfigurationDelete uses a fresh bucket and object to verify configuration-only deletion.",
-            "Notification and logging DELETE return empty HTTP 204 responses on initial and repeated calls and remove the stored configuration. Request payment and acceleration DELETE return 501 NotImplemented and preserve the stored configuration. Supported PUT clears or resets all four configurations, and the fixture object bytes remain unchanged. Ordinary cleanup returns HTTP 204, followed by 404 NoSuchBucket for both supported configuration deletes."
+            "A GET confirms each fixture configuration before DELETE. Notification and logging DELETE return empty HTTP 204 responses and a subsequent GET confirms the configuration is absent after each individual attempt. Request payment and acceleration DELETE return 501 NotImplemented and preserve the stored configuration. Supported PUT clears or resets all four configurations, and the fixture object bytes remain unchanged. Ordinary cleanup returns HTTP 204, followed by 404 NoSuchBucket for both supported configuration deletes."
           ],
           "probes": {
             "sourceCase": "S3C-1420",

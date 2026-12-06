@@ -1424,14 +1424,15 @@ test_s3c1407() {
 }
 
 test_s3c1420() (
-  local bucket status subresource root marker configuration replacement delete_status
+  local bucket status subresource root marker configuration replacement delete_status attempt attempts
+  local response="${TEST_TMP}/curl.out"
   local xml="${TEST_TMP}/s3c1420-config.xml" payload="${TEST_TMP}/s3c1420-object"
   bucket="s3c1420-$(openssl rand -hex 8)" || exit 1
   status="$(s3_signed_curl PUT "/${bucket}")" || exit 1
   [ "${status}" = 200 ] || { echo "fixture bucket creation returned HTTP ${status}"; exit 1; }
   trap 's3_signed_curl DELETE "/${bucket}/fixture" >/dev/null; s3_signed_curl DELETE "/${bucket}" >/dev/null' EXIT
 
-  printf 'objects must survive refused configuration operations\n' > "${payload}" || exit 1
+  printf 'objects must survive bucket configuration operations\n' > "${payload}" || exit 1
   status="$(s3_signed_curl PUT "/${bucket}/fixture" --data "${payload}")" || exit 1
   [ "${status}" = 200 ] || { echo "fixture object upload returned HTTP ${status}"; exit 1; }
 
@@ -1468,46 +1469,70 @@ test_s3c1420() (
     status="$(s3_signed_curl PUT "/${bucket}?${subresource}" -H 'Content-Type: application/xml' --data "${xml}")" || exit 1
     [ "${status}" = 200 ] || { echo "configure ${subresource} returned HTTP ${status}"; exit 1; }
 
-    status="$(s3_signed_curl DELETE "/${bucket}?${subresource}")" || exit 1
-    [ "${status}" = "${delete_status}" ] || { echo "delete ${subresource} returned HTTP ${status}, expected ${delete_status}"; exit 1; }
-    if [ "${delete_status}" = 204 ]; then
-      [ ! -s "${TEST_TMP}/curl.out" ] || { echo "delete ${subresource} returned a body"; exit 1; }
-      status="$(s3_signed_curl DELETE "/${bucket}?${subresource}")" || exit 1
-      if [ "${status}" != 204 ] || [ -s "${TEST_TMP}/curl.out" ]; then
-        echo "repeat delete ${subresource} did not return an empty HTTP 204"
-        exit 1
-      fi
-    else
-      grep -Fq '<Code>NotImplemented</Code>' "${TEST_TMP}/curl.out" || { echo "incorrect refusal for ${subresource}"; exit 1; }
-    fi
     status="$(s3_signed_curl GET "/${bucket}?${subresource}")" || exit 1
-    [ "${status}" = 200 ] || { echo "read ${subresource} returned HTTP ${status}"; exit 1; }
+    if [ "${status}" != 200 ] || ! grep -Eq "<${root}([[:space:]/>])" "${response}" \
+      || ! grep -Fq "${marker}" "${response}"; then
+      echo "expected configured ${root} before DELETE ${subresource}, got HTTP ${status}"
+      exit 1
+    fi
+
+    attempts=1
     if [ "${delete_status}" = 204 ]; then
-      if grep -Fq "${marker}" "${TEST_TMP}/curl.out"; then
-        echo "${subresource} configuration remained after deletion"
+      attempts=2
+    fi
+    for ((attempt=1; attempt<=attempts; attempt++)); do
+      status="$(s3_signed_curl DELETE "/${bucket}?${subresource}")" || exit 1
+      if [ "${status}" != "${delete_status}" ]; then
+        echo "DELETE ${subresource} attempt ${attempt} returned HTTP ${status}, expected ${delete_status}"
         exit 1
       fi
+      if [ "${delete_status}" = 204 ]; then
+        [ ! -s "${response}" ] || { echo "DELETE ${subresource} attempt ${attempt} returned a body"; exit 1; }
+      elif ! grep -Fq '<Code>NotImplemented</Code>' "${response}"; then
+        echo "incorrect refusal for ${subresource}"
+        exit 1
+      fi
+
+      status="$(s3_signed_curl GET "/${bucket}?${subresource}")" || exit 1
+      if [ "${status}" != 200 ] || ! grep -Eq "<${root}([[:space:]/>])" "${response}"; then
+        echo "expected a ${root} response after DELETE ${subresource} attempt ${attempt}, got HTTP ${status}"
+        exit 1
+      fi
+      if [ "${delete_status}" = 204 ]; then
+        if grep -Fq "${marker}" "${response}"; then
+          echo "${subresource} configuration remained after DELETE attempt ${attempt}"
+          exit 1
+        fi
+      elif ! grep -Fq "${marker}" "${response}"; then
+        echo "${subresource} configuration did not survive the refusal"
+        exit 1
+      fi
+    done
+    if [ "${delete_status}" = 204 ]; then
       status="$(s3_signed_curl PUT "/${bucket}?${subresource}" -H 'Content-Type: application/xml' --data "${xml}")" || exit 1
       [ "${status}" = 200 ] || { echo "restore ${subresource} for PUT reset returned HTTP ${status}"; exit 1; }
-    elif ! grep -Fq "${marker}" "${TEST_TMP}/curl.out"; then
-      echo "${subresource} configuration did not survive the refusal"
-      exit 1
+      status="$(s3_signed_curl GET "/${bucket}?${subresource}")" || exit 1
+      if [ "${status}" != 200 ] || ! grep -Eq "<${root}([[:space:]/>])" "${response}" \
+        || ! grep -Fq "${marker}" "${response}"; then
+        echo "expected restored ${root} before PUT reset ${subresource}, got HTTP ${status}"
+        exit 1
+      fi
     fi
 
     printf '<%s>%s</%s>' "${root}" "${replacement}" "${root}" > "${xml}" || exit 1
     status="$(s3_signed_curl PUT "/${bucket}?${subresource}" -H 'Content-Type: application/xml' --data "${xml}")" || exit 1
     [ "${status}" = 200 ] || { echo "reset ${subresource} returned HTTP ${status}"; exit 1; }
     status="$(s3_signed_curl GET "/${bucket}?${subresource}")" || exit 1
-    if [ "${status}" != 200 ] || ! grep -Fq "<${root}" "${TEST_TMP}/curl.out" \
-      || grep -Fq "${marker}" "${TEST_TMP}/curl.out" \
-      || { [ -n "${replacement}" ] && ! grep -Fq "${replacement}" "${TEST_TMP}/curl.out"; }; then
+    if [ "${status}" != 200 ] || ! grep -Eq "<${root}([[:space:]/>])" "${response}" \
+      || grep -Fq "${marker}" "${response}" \
+      || { [ -n "${replacement}" ] && ! grep -Fq "${replacement}" "${response}"; }; then
       echo "${subresource} configuration was not reset by PUT"
       exit 1
     fi
   done
 
   status="$(s3_signed_curl GET "/${bucket}/fixture")" || exit 1
-  if [ "${status}" != 200 ] || ! cmp -s "${payload}" "${TEST_TMP}/curl.out"; then
+  if [ "${status}" != 200 ] || ! cmp -s "${payload}" "${response}"; then
     echo "configuration operations changed object bytes"
     exit 1
   fi
@@ -1518,7 +1543,7 @@ test_s3c1420() (
   trap - EXIT
   for subresource in notification logging; do
     status="$(s3_signed_curl DELETE "/${bucket}?${subresource}")" || exit 1
-    if [ "${status}" != 404 ] || ! grep -Fq '<Code>NoSuchBucket</Code>' "${TEST_TMP}/curl.out"; then
+    if [ "${status}" != 404 ] || ! grep -Fq '<Code>NoSuchBucket</Code>' "${response}"; then
       echo "delete ${subresource} on the removed fixture bucket did not return 404 NoSuchBucket"
       exit 1
     fi
