@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Contract & mutation unit tests for scripts/s3_compat_regressions.py (S3C-1408..S3C-1419)."""
+"""Contract & mutation unit tests for scripts/s3_compat_regressions.py (S3C-1408..S3C-1420)."""
 
 from __future__ import annotations
 
@@ -486,6 +486,47 @@ def _make_handler(state: _MockS3State):
                 hdrs.update(self._cors_headers(bucket))
                 if rec["expires"] and state.defect != "missing_expires":
                     hdrs["Expires"] = rec["expires"]
+                rng = self.headers.get("Range")
+                if rng and rng.startswith("bytes="):
+                    body = rec["body"]
+                    size = len(body)
+                    spec = rng[len("bytes=") :]
+                    if spec.startswith("-"):
+                        suffix = int(spec[1:])
+                        if size == 0 and suffix > 0 and state.defect == "empty_suffix_range_206":
+                            hdrs["Content-Range"] = "bytes 0--1/0"
+                            self._send(206, b"", hdrs)
+                            return
+                        if size == 0 or suffix <= 0:
+                            if suffix == 0 and state.defect == "zero_suffix_range_206":
+                                hdrs["Content-Range"] = f"bytes {size}-{size - 1}/{size}"
+                                self._send(206, b"", hdrs)
+                                return
+                            self._xml_err(416, "InvalidRange", "The requested range is not satisfiable")
+                            return
+                        take = min(suffix, size)
+                        start = size - take
+                        end = size - 1
+                        hdrs["Content-Range"] = f"bytes {start}-{end}/{size}"
+                        self._send(206, body[start : end + 1], hdrs)
+                        return
+                    start_s, _, end_s = spec.partition("-")
+                    start = int(start_s)
+                    end = size - 1 if end_s == "" else int(end_s)
+                    if end_s != "" and start > end:
+                        if state.defect == "inverted_range_206":
+                            hdrs["Content-Range"] = f"bytes {start}-{end}/{size}"
+                            self._send(206, b"", hdrs)
+                            return
+                        self._xml_err(416, "InvalidRange", "The requested range is not satisfiable")
+                        return
+                    if size == 0 or start >= size:
+                        self._xml_err(416, "InvalidRange", "The requested range is not satisfiable")
+                        return
+                    end = min(end, size - 1)
+                    hdrs["Content-Range"] = f"bytes {start}-{end}/{size}"
+                    self._send(206, body[start : end + 1], hdrs)
+                    return
                 self._send(200, rec["body"], hdrs)
 
         def do_DELETE(self):
@@ -606,6 +647,9 @@ class S3CompatRegressionsTest(unittest.TestCase):
             ("S3C-1417", "cond_mpu_200"),
             ("S3C-1418", "large_meta_503"),
             ("S3C-1419", "killed_mpu_503"),
+            ("S3C-1420", "empty_suffix_range_206"),
+            ("S3C-1420", "zero_suffix_range_206"),
+            ("S3C-1420", "inverted_range_206"),
         ]
         for cid, defect in mutations:
             with self.subTest(case=cid, defect=defect):
