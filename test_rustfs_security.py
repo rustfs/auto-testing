@@ -345,7 +345,7 @@ class DryRunTest(unittest.TestCase):
             )
             self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
             self.assertEqual(result.stdout.count("[DRY-RUN] STS-105"), 3)
-            for case_id in range(106, 113):
+            for case_id in range(106, 114):
                 self.assertEqual(result.stdout.count(f"[DRY-RUN] STS-{case_id}"), 3)
                 self.assertEqual(report.read_text().count(f"| STS-{case_id} |"), 3)
             for topology in ("single-single", "single-multi", "multi-multi"):
@@ -410,6 +410,100 @@ class AuthDenialContractTest(unittest.TestCase):
                     self.assertEqual(res.returncode, 0, combined)
                 else:
                     self.assertNotEqual(res.returncode, 0, combined)
+
+
+class StsPostObjectFormTokenTest(unittest.TestCase):
+    """STS-113 (#9730): form-only x-amz-security-token succeeds, 1.0.x header-only behavior fails."""
+
+    def run_sts_113(self, server_mode: str):
+        token = "canary-sts113-session-token-secret"
+        stored = {}
+
+        class Handler(BaseHTTPRequestHandler):
+            def do_POST(self):
+                length = int(self.headers.get("Content-Length", "0"))
+                raw = self.rfile.read(length).decode("utf-8", errors="replace")
+                wire_tok = self.headers.get("x-amz-security-token")
+                form_tok = None
+                key = None
+                for chunk in raw.split('Content-Disposition: form-data; name="')[1:]:
+                    name, rest = chunk.split('"', 1)
+                    value = rest.split("\r\n\r\n", 1)[1].split("\r\n--", 1)[0]
+                    if name == "x-amz-security-token":
+                        form_tok = value
+                    elif name == "key":
+                        key = value
+                if server_mode == "legacy-1.0.7":
+                    # Reproduces #9730: ignores form token and rejects without header token.
+                    if wire_tok != token:
+                        self.send_response(400)
+                        self.end_headers()
+                        self.wfile.write(b"<Error><Code>InvalidRequest</Code><Message>invalid token1</Message></Error>")
+                        return
+                elif server_mode == "accepts-bad-form-token":
+                    self.send_response(204)
+                    self.end_headers()
+                    return
+                else:
+                    if form_tok != token:
+                        self.send_response(403)
+                        self.end_headers()
+                        self.wfile.write(b"<Error><Code>InvalidAccessKeyId</Code></Error>")
+                        return
+                stored[key] = b"hello"
+                self.send_response(204)
+                self.end_headers()
+
+            def log_message(self, *_args):
+                pass
+
+        server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        worker = threading.Thread(target=server.serve_forever, daemon=True)
+        worker.start()
+        try:
+            with tempfile.TemporaryDirectory() as directory:
+                harness = f"""
+set -Eeu -o pipefail
+assertion_failed=0
+ENDPOINT="http://127.0.0.1:{server.server_port}"
+REGION="us-east-1"
+new_bucket() {{ echo create-bucket >> "$TEST_TMP/steps"; }}
+assume_role() {{ printf 'ASIASTS113\\tsts113-secret-key\\t{token}\\t2099-01-01T00:00:00Z\\n'; }}
+assert_aws_ok() {{ [ "$AWS_CODE" -eq 0 ]; }}
+aws_run() {{
+  AWS_CODE=0 AWS_OUT=""
+  case "$2" in
+    get-object) printf 'hello' > "${{@: -1}}" ;;
+    delete-object) echo "delete-object-$6" >> "$TEST_TMP/steps" ;;
+    delete-bucket) echo delete-bucket >> "$TEST_TMP/steps" ;;
+  esac
+}}
+"""
+                fn = shell_function("case_sts_113_post_object_form_session_token")
+                res = subprocess.run(
+                    ["bash", "-c", harness + fn + "\ncase_sts_113_post_object_form_session_token"],
+                    env={**os.environ, "TEST_TMP": directory},
+                    capture_output=True, text=True, timeout=15,
+                )
+                steps = (Path(directory) / "steps").read_text().splitlines()
+                return res, steps, stored
+        finally:
+            server.shutdown()
+            server.server_close()
+            worker.join()
+
+    def test_accepts_form_token_and_rejects_legacy_1_0_7_and_tampered_tokens(self):
+        ok_res, ok_steps, stored = self.run_sts_113("fixed-main")
+        self.assertEqual(ok_res.returncode, 0, ok_res.stdout + ok_res.stderr)
+        self.assertEqual(stored, {"a.txt": b"hello"})
+        self.assertIn("delete-bucket", ok_steps)
+
+        for mode in ("legacy-1.0.7", "accepts-bad-form-token"):
+            with self.subTest(mode=mode):
+                bad_res, bad_steps, _ = self.run_sts_113(mode)
+                self.assertNotEqual(bad_res.returncode, 0, bad_res.stdout + bad_res.stderr)
+                self.assertNotIn("canary-sts113-session-token-secret", bad_res.stdout + bad_res.stderr)
+                self.assertIn("delete-bucket", bad_steps)
 
 
 if __name__ == "__main__":
