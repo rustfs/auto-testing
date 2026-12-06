@@ -987,6 +987,16 @@ step3_write_data_with_node_outage() {
   local warp_log warp_pid outage_node="${NODES[${OUTAGE_NODE_INDEX}]}"
   local survived_a survived_b used_a used_b used_c waited=0 node_stopped=0 target_reached=0
 
+  # The admin pool probe can succeed while the object API is still starting.
+  local deadline=$((SECONDS + SERVICE_TIMEOUT)) status=000
+  until status="$(curl -s --max-time 2 -o /dev/null -w '%{http_code}' "${API_ENDPOINT%/}/minio/health/ready")" &&
+    [ "${status}" = "200" ]; do
+    if (( SECONDS >= deadline )); then
+      die "S3 endpoint ${API_ENDPOINT} was not ready for warp within ${SERVICE_TIMEOUT}s (HTTP ${status:-000})"
+    fi
+    sleep 1
+  done
+
   warp_log="${WARP_LOG_FILE:-$(mktemp "${TMPDIR:-/tmp}/rustfs-warp.XXXXXX.log")}"
   log "starting warp writes (background), log: ${warp_log}"
   warp put --host "${API_ENDPOINT#http://}" \
