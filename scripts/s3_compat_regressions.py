@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Standalone S3 compatibility and wire-protocol regression suite (S3C-1408..S3C-1419).
+"""Standalone S3 compatibility and wire-protocol regression suite (S3C-1408..S3C-1420).
 
 Covers public rustfs/rustfs compatibility regressions using stdlib-only AWS SigV4
 requests so each case can run either standalone against any S3 endpoint or through
@@ -142,7 +142,7 @@ def _complete_mpu_xml(parts: Sequence[tuple[int, str, str | None]]) -> bytes:
 
 
 # ---------------------------------------------------------------------------
-# S3C-1408..S3C-1419
+# S3C-1408..S3C-1420
 # ---------------------------------------------------------------------------
 
 
@@ -819,6 +819,70 @@ def case_s3c_1419(ctx: S3CompatContext) -> dict[str, Any]:
         _cleanup_bucket(client, bucket)
 
 
+def case_s3c_1420(ctx: S3CompatContext) -> dict[str, Any]:
+    """Empty-object suffix/byte ranges and zero-length suffix ranges return 416 InvalidRange (never 206); valid suffix ranges clamp cleanly."""
+    client = ctx.client
+    bucket = unique_bucket("s3c1420")
+    _create_bucket(client, bucket)
+    try:
+        empty_key = "empty.bin"
+        nonempty_key = "tenbytes.bin"
+        payload = b"0123456789"
+
+        require_status(client.request("PUT", f"/{bucket}/{empty_key}", body=b""), 200, "PUT 0-byte object")
+        require_status(client.request("PUT", f"/{bucket}/{nonempty_key}", body=payload), 200, "PUT 10-byte object")
+
+        empty_statuses: dict[str, int] = {}
+        for rng in ("bytes=-1", "bytes=-35", "bytes=-99999", "bytes=-0", "bytes=0-0"):
+            resp = client.request("GET", f"/{bucket}/{empty_key}", headers={"Range": rng})
+            empty_statuses[rng] = resp.status
+            if resp.status != 416:
+                raise CaseFailed(
+                    f"GET 0-byte object with Range={rng!r} expected 416 InvalidRange, got {resp.status} "
+                    f"(content-range={resp.header('content-range')!r}, body={resp.text()[:160]!r})"
+                )
+
+        # Zero-length suffix and past-EOF start on non-empty object must also return 416.
+        for rng in ("bytes=-0", "bytes=10-"):
+            resp = client.request("GET", f"/{bucket}/{nonempty_key}", headers={"Range": rng})
+            if resp.status != 416:
+                raise CaseFailed(
+                    f"GET 10-byte object with Range={rng!r} expected 416 InvalidRange, got {resp.status}: {resp.text()[:160]}"
+                )
+
+        # Inverted range (start > end) must never succeed with 206 or crash with 5xx.
+        inv = client.request("GET", f"/{bucket}/{nonempty_key}", headers={"Range": "bytes=8-3"})
+        if inv.status == 206 or inv.status >= 500 or inv.status not in (200, 400, 416):
+            raise CaseFailed(
+                f"GET 10-byte object with inverted Range='bytes=8-3' returned unexpected {inv.status}: {inv.text()[:160]}"
+            )
+
+        # Valid suffix ranges on non-empty object must return 206 with exact slice and Content-Range.
+        tail = client.request("GET", f"/{bucket}/{nonempty_key}", headers={"Range": "bytes=-4"})
+        require_status(tail, 206, "GET 10-byte object with Range='bytes=-4'")
+        if tail.body != b"6789":
+            raise CaseFailed(f"Range='bytes=-4' expected body b'6789', got {tail.body!r}")
+        if tail.header("content-range") != "bytes 6-9/10":
+            raise CaseFailed(f"Range='bytes=-4' expected Content-Range 'bytes 6-9/10', got {tail.header('content-range')!r}")
+
+        clamped = client.request("GET", f"/{bucket}/{nonempty_key}", headers={"Range": "bytes=-999"})
+        require_status(clamped, 206, "GET 10-byte object with clamped Range='bytes=-999'")
+        if clamped.body != payload:
+            raise CaseFailed(f"Range='bytes=-999' expected full 10B body, got {clamped.body!r}")
+        if clamped.header("content-range") != "bytes 0-9/10":
+            raise CaseFailed(f"Range='bytes=-999' expected Content-Range 'bytes 0-9/10', got {clamped.header('content-range')!r}")
+
+        return {
+            "bucket": bucket,
+            "empty_statuses": empty_statuses,
+            "inverted_status": inv.status,
+            "tail_content_range": tail.header("content-range"),
+            "clamped_content_range": clamped.header("content-range"),
+        }
+    finally:
+        _cleanup_bucket(client, bucket)
+
+
 CASES = {
     "S3C-1408": ("ConditionalIfMatchOnDeleteMarker", case_s3c_1408),
     "S3C-1409": ("PresignedPutHoistedMetaQuery", case_s3c_1409),
@@ -832,6 +896,7 @@ CASES = {
     "S3C-1417": ("ConditionalMpuCopyAndHeaders", case_s3c_1417),
     "S3C-1418": ("LargeXlMetaOver16MiBListing", case_s3c_1418),
     "S3C-1419": ("KilledMultipartAbortable", case_s3c_1419),
+    "S3C-1420": ("EmptyAndInvalidRangeReturns416", case_s3c_1420),
 }
 
 
