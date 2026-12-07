@@ -42,12 +42,15 @@ CASES = {
     "rebalance-restart": ("cold", "hot", "restart"),
     "rebalance-concurrent-versions": ("cold", "hot", "versions"),
     "ilm-hot-rebalance": ("cold", "hot", "complete"),
+    "ilm-hot-no-rebalance": ("cold", "hot", "none"),
     "tier-hot-rebalance": ("cold", "hot", "complete"),
+    "tier-hot-no-rebalance": ("cold", "hot", "none"),
     "replication-cold-rebalance": ("cold", "cold", "complete"),
+    "replication-cold-no-rebalance": ("cold", "cold", "none"),
     "all-features-hot-rebalance": ("cold", "hot", "complete"),
 }
 DEFAULT_CASES = tuple(CASES)[:6]
-RC_CASES = {"tier-hot-rebalance", "replication-cold-rebalance", "all-features-hot-rebalance"}
+RC_CASES = {name for name in CASES if name.startswith(("tier-", "replication-", "all-features-"))}
 
 
 def fields(document, names, label):

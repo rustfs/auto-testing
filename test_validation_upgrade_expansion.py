@@ -9,7 +9,7 @@ import unittest
 from unittest.mock import Mock, patch
 
 from scripts import resolve_upgrade_expansion as resolver
-from scripts.validation_pool.upgrade_expansion import DEFAULT_CASES, Artifact, Plan
+from scripts.validation_pool.upgrade_expansion import CASES, DEFAULT_CASES, RC_CASES, Artifact, Plan
 from scripts.validation_pool.upgrade_integrity import (
     Ledger, METADATA, NIL_UUID, Object, TAGS, Version, verify_object, verify_versions,
 )
@@ -32,6 +32,14 @@ class PlanTests(unittest.TestCase):
     def test_requires_an_explicit_cli_for_feature_cases(self):
         with self.assertRaisesRegex(AssertionError, "rc artifact"):
             Plan.load(EXAMPLE, ["tier-hot-rebalance"])
+
+    def test_each_feature_has_an_independent_no_rebalance_case(self):
+        for prefix in ("ilm-hot", "tier-hot", "replication-cold"):
+            with self.subTest(prefix=prefix):
+                self.assertEqual(CASES[f"{prefix}-rebalance"][2], "complete")
+                self.assertEqual(CASES[f"{prefix}-no-rebalance"][2], "none")
+                if not prefix.startswith("ilm"):
+                    self.assertIn(f"{prefix}-no-rebalance", RC_CASES)
 
     def test_rejects_the_mutable_nightly_package_alias(self):
         with TemporaryDirectory() as directory:
