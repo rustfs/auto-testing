@@ -23,6 +23,7 @@ from .upgrade_integrity import (
     MPU_ABORT_KEY, MPU_KEY, VERSIONED, WRITE_OPTIONS, Object, complete_upload, delete_noncurrent_version, delete_with_marker, expect_absent,
     overwrite_version, payload, put, seed, stream_digest, verify_current, verify_version_inventory, wait_fixture_write_quorum,
 )
+from .upgrade_admin_admission import ADMIN_ADMISSION_CASE, AdminAdmission, seed_integrity_source
 from .upgrade_features import Features, ScannerWindowUnavailable, inject_before_expansion, inject_before_upgrade, verify_recovery
 
 CASES = {
@@ -50,8 +51,10 @@ CASES = {
     "replication-cold-rebalance": ("cold", "cold", "complete"),
     "replication-cold-no-rebalance": ("cold", "cold", "none"),
     "all-features-hot-rebalance": ("cold", "hot", "complete"),
+    ADMIN_ADMISSION_CASE: ("cold", "none", "none"),
 }
 DEFAULT_CASES = tuple(CASES)[:6]
+FULL_CASES = tuple(name for name in CASES if name != ADMIN_ADMISSION_CASE)
 RC_CASES = {name for name in CASES if name.startswith(("tier-", "replication-", "all-features-"))}
 SCANNER_CASES = {"scanner-cold", "scanner-hot-rebalance"}
 TIER_CASES = {"tier-hot-rebalance", "tier-hot-no-rebalance", "all-features-hot-rebalance"}
@@ -662,7 +665,7 @@ def run_case(plan, name, source, target, rc, image, work, evidence, binary_diges
     )
     if features.peers:
         server_env["RUSTFS_OUTBOUND_ALLOW_ORIGINS"] = ",".join(f"http://node{node}:9000" for node in features.peers)
-    if defer_scanner:
+    if defer_scanner or name == ADMIN_ADMISSION_CASE:
         server_env["RUSTFS_SCANNER_ENABLED"] = "false"
     with pool.fixture(
         target, image, evidence, name, nodes, node_drives=nodes_drives, scratch=work, server_env=server_env,
@@ -678,6 +681,11 @@ def run_case(plan, name, source, target, rc, image, work, evidence, binary_diges
         with cluster.s3(existing[0]) as s3:
             count = max(plan.objects, plan.movement_objects) if rebalance in ("restart", "versions", "multiparts") else plan.objects
             ledger = seed(s3, count, plan.object_bytes, phases, node=existing[0], cover_abort=rebalance == "multiparts")
+        if name == ADMIN_ADMISSION_CASE:
+            # Pending-upload readback on the regular bucket can initialize
+            # metadata on older binaries. Use an independent Integrity bucket.
+            with cluster.s3(existing[0]) as s3:
+                seed_integrity_source(s3, ledger, phases, node=existing[0])
         delete_keys = {node: f"rolling-delete/node{node}" for node in existing} if upgrade == "rolling" else {}
         if delete_keys:
             with cluster.s3(existing[0]) as s3:
@@ -691,6 +699,7 @@ def run_case(plan, name, source, target, rc, image, work, evidence, binary_diges
             features.activate_tier(cluster, existing[0], ledger, plan.timeout, "source")
         ledger.checkpoint(cluster, existing, "source")
         features.checkpoint(cluster, existing, ledger, "source", plan.timeout)
+        admission = AdminAdmission(cluster, existing, ledger, plan.timeout) if name == ADMIN_ADMISSION_CASE else None
         stable_keys = tuple(key for key in ledger.plain[pool.BUCKET] if key.startswith("before/"))
         source_allocations = allocations[:plan.existing_pools]
         original_formats, original_locations = placements(cluster, source_allocations, stable_keys, "source")
@@ -701,6 +710,8 @@ def run_case(plan, name, source, target, rc, image, work, evidence, binary_diges
         phases["current"] = "upgrade"
         if defer_scanner:
             cluster.server_env["RUSTFS_SCANNER_ENABLED"] = "true"
+        if admission is not None:
+            cluster.server_env.update(RUSTFS_SHARD_INTEGRITY_WRITE="true", RUSTFS_SHARD_INTEGRITY_FLEET_CONFIRMED="true")
         if upgrade != "fresh":
             groups_to_upgrade = (existing,) if upgrade == "cold" else tuple((node,) for node in existing)
             for group in groups_to_upgrade:
@@ -752,6 +763,10 @@ def run_case(plan, name, source, target, rc, image, work, evidence, binary_diges
             phases["current"] = "bucket-metadata-after-upgrade"
             refresh_bucket_metadata(cluster, active, ledger)
             phases["bucket-metadata-after-upgrade"] = {"pass": True}
+        if admission is not None:
+            phases["current"] = "legacy-admin-admission"
+            wait_fixture_write_quorum(cluster, active, "admin-admission")
+            admission.run(phases)
         features.checkpoint(cluster, existing, ledger, "target-original-layout", plan.timeout)
         phases["current"] = "pre-expansion-fault"
         try:
@@ -824,6 +839,8 @@ def run_case(plan, name, source, target, rc, image, work, evidence, binary_diges
         cluster.wait_ready(active)
         verify_binaries(cluster, active_digests, "full-restart")
         ledger.record_checkpoint(cluster, active, "full-restart", phases)
+        if admission is not None:
+            admission.record_phase(phases, "admin-restart-identities", admission.verify_after_restart)
         features.checkpoint(cluster, active, ledger, "full-restart", plan.timeout)
         final_formats, final_locations = placements(cluster, allocations, stable_keys, "full-restart")
         pool.require(final_formats == formats, "Restart changed persisted disk or pool identity")

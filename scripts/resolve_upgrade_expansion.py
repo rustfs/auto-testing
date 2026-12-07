@@ -69,7 +69,7 @@ def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--from-version", required=True)
     parser.add_argument("--to-version", required=True)
-    parser.add_argument("--coverage", choices=("core", "full"), default="full")
+    parser.add_argument("--coverage", choices=("core", "full", "legacy-admin-admission"), default="full")
     parser.add_argument("--output-dir", required=True, type=Path)
     args = parser.parse_args(argv)
     args.output_dir.mkdir(parents=True, exist_ok=False)
@@ -77,10 +77,13 @@ def main(argv=None):
     plan["source"] = version(args.from_version, args.output_dir, "source")
     plan["target"] = version(args.to_version, args.output_dir, "target")
     if args.coverage == "full":
-        from .validation_pool.upgrade_expansion import CASES
+        from .validation_pool.upgrade_expansion import FULL_CASES
 
-        plan["cases"] = list(CASES)
+        plan["cases"] = list(FULL_CASES)
         plan["rc"] = release(f"v{CLI_VERSION}", "rustfs/cli")
+    elif args.coverage == "legacy-admin-admission":
+        plan["cases"] = [args.coverage]
+        plan["contexts"] = ["original"]
     (args.output_dir / "plan.json").write_text(json.dumps(plan, indent=2) + "\n", encoding="utf-8")
     return 0
 

@@ -16,6 +16,7 @@ The GitHub-hosted auto-testing job provisions independent loop-backed ext4 drive
 | `scanner-hot-rebalance`, `scanner-cold` | Kill the Scanner owner after observing an active cycle, then require a new publication and readable objects. |
 | `rebalance-restart`, `rebalance-concurrent-versions` | Restart the owner after observing non-zero active movement, or overwrite, remove a specific version and create a delete marker during movement. Require exact post-move inventory and contents. |
 | `rebalance-multipart-fence` | Read both source-created uploads by ID during actual movement. Require retryable fencing for UploadPart, UploadPartCopy, Complete and Abort. After movement, abort one upload and complete the other with a full readback. |
+| `legacy-admin-admission` | On original disks, verify read-only requests preserve bucket identities. Complete the first administrator Heal and Integrity migration, read the original and migrated data, and verify identity and job state after restart. Select this companion using `coverage: legacy-admin-admission` for target binaries that provide the Integrity API. |
 | `ilm-hot-*`, `tier-hot-*`, `replication-cold-*`, `all-features-hot-rebalance` | Lifecycle expiry with a surviving control, transition and restore using an independent tier, and bucket replication with an independent peer and outage backlog. The separate feature cases exercise both Rebalance choices. |
 
 Each case seeds its own source-version data. Checkpoints cover the source, each upgrade step, each appended pool, fault and recovery stages, background convergence, full restart and completion of the multipart upload started on the source. Every active node must return the exact paginated current object and version inventories. The oracle checks delete markers, HEAD, full streaming SHA-256, range responses, metadata and tags. Older releases can list the S3 null version as the nil UUID. Receipts record that wire alias and require a complete read through both selectors. Success requires all selected cases and their evidence. Only the explicitly expiring fixture key may disappear during its active ILM window.
@@ -54,6 +55,8 @@ python3 -B -m scripts.validation_pool.upgrade_expansion \
 ```
 
 Repeat `--case` to select individual cases. A custom JSON plan can use a verified local `path` or an immutable HTTPS `url` for either version. Supported formats are `zip`, `tar.gz`, `deb`, and `binary`. Supply the SHA-256 and release version or full source commit. `pools` contains the ordered existing and appended layouts, and `existing_pools` specifies where expansion begins. Set `objects`, `object_bytes`, and `timeout_seconds` for the fixture and recovery window. Cases requiring an active Rebalance window use `movement_objects`, which defaults to 128. Use a larger data fixture when movement finishes before the required fault or mutation window.
+
+To resolve just the admin companion, add `--coverage legacy-admin-admission` to the resolver command. The source writes its ordinary format. Only the isolated target fixture enables Integrity writes. Save the physical sidecar observations and admin responses with the per-node full-object receipts.
 
 ## Run Aliyun on demand
 

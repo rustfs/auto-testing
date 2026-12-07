@@ -13,8 +13,11 @@ from botocore.awsrequest import AWSRequest
 from botocore.exceptions import ClientError
 
 from scripts import resolve_upgrade_expansion as resolver
+from scripts.validation_pool.upgrade_admin_admission import (
+    ADMIN_ADMISSION_CASE, INTEGRITY_BUCKET, MIGRATED_KEY, SOURCE_KEY, AdminAdmission,
+)
 from scripts.validation_pool.upgrade_expansion import (
-    CASES, DEFAULT_CASES, RC_CASES, Artifact, Plan, attempt_rebalance_delete, exercise_multipart_fence,
+    CASES, DEFAULT_CASES, FULL_CASES, RC_CASES, Artifact, Plan, attempt_rebalance_delete, exercise_multipart_fence,
     retry_rebalance_delete, rolling_delete, run_attempt, verify_aborted_upload,
 )
 from scripts.validation_pool.upgrade_features import Features, REPL_BUCKET
@@ -42,6 +45,29 @@ class PlanTests(unittest.TestCase):
     def test_requires_an_explicit_cli_for_feature_cases(self):
         with self.assertRaisesRegex(AssertionError, "rc artifact"):
             Plan.load(EXAMPLE, ["tier-hot-rebalance"])
+
+    @patch.object(resolver, "release")
+    @patch.object(resolver, "version")
+    def test_legacy_management_is_a_separate_configurable_case(self, version, release):
+        example = json.loads(EXAMPLE.read_text())
+        version.side_effect = lambda selector, directory, role: example[role]
+        release.return_value = {"version": resolver.CLI_VERSION}
+        with TemporaryDirectory() as directory:
+            for coverage in ("full", ADMIN_ADMISSION_CASE):
+                output = Path(directory) / coverage
+                resolver.main([
+                    "--from-version", "1.0.0-beta.11", "--to-version", "nightly",
+                    "--output-dir", str(output), "--coverage", coverage,
+                ])
+            full = json.loads((Path(directory) / "full/plan.json").read_text())
+            companion = json.loads((Path(directory) / f"{ADMIN_ADMISSION_CASE}/plan.json").read_text())
+        self.assertEqual(full["cases"], list(FULL_CASES))
+        self.assertEqual(full["rc"], release.return_value)
+        self.assertNotIn(ADMIN_ADMISSION_CASE, full["cases"])
+        self.assertEqual(companion["cases"], [ADMIN_ADMISSION_CASE])
+        self.assertEqual(companion["contexts"], ["original"])
+        self.assertNotIn(ADMIN_ADMISSION_CASE, RC_CASES)
+        release.assert_called_once()
 
     def test_each_feature_has_an_independent_no_rebalance_case(self):
         for prefix in ("ilm-hot", "tier-hot", "replication-cold"):
@@ -101,6 +127,30 @@ class PlanTests(unittest.TestCase):
             manifest = json.loads((Path(directory) / result["nightly_manifest"]).read_text())
         self.assertEqual(manifest["source_sha"], "a" * 40)
         resolve.assert_called_once_with(1, 2)
+
+
+class AdminAdmissionTests(unittest.TestCase):
+    def test_completed_job_with_a_failed_item_cannot_claim_a_migrated_object(self):
+        identity = "0547eb4b-afce-4bc8-a023-fd7905956fff"
+        job = "697cd6f7-c253-4f58-b4d0-522a7ed3562c"
+        expected = Object.from_bytes(b"legacy object")
+        ledger = Ledger(plain={INTEGRITY_BUCKET: {SOURCE_KEY: expected}})
+        with TemporaryDirectory() as directory:
+            cluster = Mock(node_drives={1: (1,)})
+            cluster.data.return_value = Path(directory)
+            admission = AdminAdmission(cluster, (1,), ledger, 1)
+            with (
+                patch.object(admission, "require_incarnation", return_value=identity),
+                patch.object(admission, "json", side_effect=[
+                    {"new_writes_enabled_here": True},
+                    {"state": "paused", "bucket_incarnation": identity, "id": job},
+                    {},
+                    {"state": "complete", "results": [{"state": "conflict"}]},
+                ]),
+                self.assertRaisesRegex(AssertionError, "did not complete its only item"),
+            ):
+                admission.migrate()
+        self.assertNotIn(MIGRATED_KEY, ledger.plain[INTEGRITY_BUCKET])
 
 
 class IntegrityTests(unittest.TestCase):

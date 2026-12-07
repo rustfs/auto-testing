@@ -14,11 +14,11 @@ on:
         default: nightly
         type: string
       coverage:
-        description: Full matrix or healthy upgrade and expansion cases
+        description: Full matrix, healthy upgrade and expansion, or legacy admin admission
         required: true
         default: full
         type: choice
-        options: [full, core]
+        options: [full, core, legacy-admin-admission]
   pull_request:
     paths:
       - .github/workflows/rustfs-upgrade-expansion.yml
