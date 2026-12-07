@@ -92,6 +92,7 @@ class IntegrityTests(unittest.TestCase):
             self.assertEqual(call.kwargs["VersionId"], "version")
 
     def test_same_length_corruption_fails_full_get(self):
+        self.s3.head_object.return_value["Metadata"] = {}
         self.s3.get_object.return_value = {"Body": BytesIO(b"x" * len(self.data))}
         with self.assertRaisesRegex(AssertionError, "full GET differs"):
             verify_object(self.s3, "bucket", "key", self.item)

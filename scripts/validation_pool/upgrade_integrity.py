@@ -59,17 +59,12 @@ def stream_digest(reply):
     return size, digest.hexdigest()
 
 
-def verify_object(s3, bucket, key, expected, version=None, *, metadata=True, tags=True):
+def verify_object(s3, bucket, key, expected, version=None, *, tags=True):
     args = {"Bucket": bucket, "Key": key}
     if version is not None:
         args["VersionId"] = version
     head = s3.head_object(**args)
     require(head["ContentLength"] == expected.size, f"{bucket}/{key}@{version}: HEAD length differs")
-    if metadata:
-        require(
-            head.get("Metadata") == METADATA and head.get("ContentType") == "application/octet-stream",
-            f"{bucket}/{key}@{version}: metadata differs",
-        )
     size, digest = stream_digest(s3.get_object(**args))
     require((size, digest) == (expected.size, expected.sha256), f"{bucket}/{key}@{version}: full GET differs")
     if expected.size > RANGE_START:
@@ -85,6 +80,13 @@ def verify_object(s3, bucket, key, expected, version=None, *, metadata=True, tag
             actual == (end - RANGE_START + 1, expected.range_sha256),
             f"{bucket}/{key}@{version}: Range GET differs",
         )
+    user_metadata, content_type = head.get("Metadata"), head.get("ContentType")
+    require(
+        user_metadata == METADATA and content_type == "application/octet-stream",
+        f"{bucket}/{key}@{version}: metadata differs after body verification "
+        f"(keys={sorted(user_metadata or {})!r}, fixture={(user_metadata or {}).get('fixture')!r}, "
+        f"content_type={content_type!r})",
+    )
     if tags:
         require(s3.get_object_tagging(**args).get("TagSet") == TAGS, f"{bucket}/{key}@{version}: tags differ")
 
