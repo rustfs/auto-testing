@@ -59,7 +59,7 @@ def stream_digest(reply):
     return size, digest.hexdigest()
 
 
-def verify_object(s3, bucket, key, expected, version=None, *, tags=True):
+def verify_object(s3, bucket, key, expected, version=None, *, tags=True, replica_metadata=None):
     args = {"Bucket": bucket, "Key": key}
     if version is not None:
         args["VersionId"] = version
@@ -80,15 +80,22 @@ def verify_object(s3, bucket, key, expected, version=None, *, tags=True):
             actual == (end - RANGE_START + 1, expected.range_sha256),
             f"{bucket}/{key}@{version}: Range GET differs",
         )
+    if tags:
+        require(s3.get_object_tagging(**args).get("TagSet") == TAGS, f"{bucket}/{key}@{version}: tags differ")
     user_metadata, content_type = head.get("Metadata"), head.get("ContentType")
+    if (
+        replica_metadata is not None and isinstance(user_metadata, dict)
+        and user_metadata.keys() == METADATA.keys() | {"crc32"}
+        and all(user_metadata[name] == value for name, value in METADATA.items())
+    ):
+        replica_metadata.append({"key": key, "versionId": version, "extraKey": "crc32"})
+        user_metadata = {name: user_metadata[name] for name in METADATA}
     require(
         user_metadata == METADATA and content_type == "application/octet-stream",
         f"{bucket}/{key}@{version}: metadata differs after body verification "
         f"(keys={sorted(user_metadata or {})!r}, fixture={(user_metadata or {}).get('fixture')!r}, "
         f"content_type={content_type!r})",
     )
-    if tags:
-        require(s3.get_object_tagging(**args).get("TagSet") == TAGS, f"{bucket}/{key}@{version}: tags differ")
 
 
 def list_pages(s3, operation, bucket, expected_count):
@@ -115,6 +122,7 @@ class Ledger:
     versioning: dict[str, str] = field(default_factory=dict)
     lifecycle: dict[str, list[dict]] = field(default_factory=dict)
     replication: dict[str, dict] = field(default_factory=dict)
+    bucket_tags: dict[str, list[dict]] = field(default_factory=dict)
     expiry_pending: dict[str, dict[str, Object]] = field(default_factory=dict)
     upload_id: str | None = None
     parts: list[dict] = field(default_factory=list)
@@ -142,6 +150,8 @@ class Ledger:
                 s3.get_bucket_replication(Bucket=bucket).get("ReplicationConfiguration") == config,
                 f"{bucket}: replication rules differ",
             )
+        for bucket, tags in self.bucket_tags.items():
+            require(s3.get_bucket_tagging(Bucket=bucket).get("TagSet") == tags, f"{bucket}: bucket tags differ")
         if self.upload_id:
             actual = s3.list_parts(Bucket=BUCKET, Key=MPU_KEY, UploadId=self.upload_id).get("Parts", [])
             require(
@@ -192,7 +202,7 @@ def verify_current(s3, bucket, records, *, read=True, optional=None):
     return len(selected)
 
 
-def verify_versions(s3, bucket, versions):
+def verify_versions(s3, bucket, versions, *, replica_metadata=None):
     actual = []
     aliases = {}
     for page in list_pages(s3, "list_object_versions", bucket, len(versions)):
@@ -218,13 +228,14 @@ def verify_versions(s3, bucket, versions):
     for row in versions:
         if row.data is not None:
             legacy_alias = aliases.get(row.key) if row.version_id == "null" else None
-            verify_object(s3, bucket, row.key, row.data, row.version_id, tags=legacy_alias is None)
+            verify_object(s3, bucket, row.key, row.data, row.version_id, tags=legacy_alias is None,
+                          replica_metadata=replica_metadata)
             if legacy_alias is not None:
-                verify_object(s3, bucket, row.key, row.data, legacy_alias)
+                verify_object(s3, bucket, row.key, row.data, legacy_alias, replica_metadata=replica_metadata)
         elif row.latest:
             expect_absent(s3, bucket, row.key)
     for key, data in current.items():
-        verify_object(s3, bucket, key, data)
+        verify_object(s3, bucket, key, data, replica_metadata=replica_metadata)
     return aliases
 
 

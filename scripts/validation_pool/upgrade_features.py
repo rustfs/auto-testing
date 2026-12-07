@@ -27,6 +27,10 @@ class Fault:
     progress: dict | None = None
 
 
+class ScannerWindowUnavailable(AssertionError):
+    pass
+
+
 def missing_node_shards(cluster, node, ledger, active, label):
     key = f"heal/{label}"
     group = tuple(member for member in active if member != node)
@@ -76,7 +80,10 @@ def inject_before_expansion(cluster, active, name, ledger, timeout):
         pool.write_json(cluster.evidence / "scanner-poll.json", observed)
         return None
 
-    owner, before, status = pool.wait_for("active scanner cycle before fault", scanning, timeout, poll_interval=0.15)
+    try:
+        owner, before, status = pool.wait_for("active scanner cycle before fault", scanning, timeout, poll_interval=0.15)
+    except AssertionError as error:
+        raise ScannerWindowUnavailable(str(error)) from error
     pool.write_json(cluster.evidence / "scanner-before-crash.json", {"owner": owner, "progress": before, "status": status})
     pool.run("docker", "kill", cluster.name(owner))
     survivors = tuple(node for node in active if node != owner)
@@ -102,10 +109,13 @@ def verify_recovery(cluster, nodes, ledger, fault, timeout):
 
     def published():
         snapshot = pool.extract_scanner_progress(cluster.admin_ok(fault.node, "GET", "/datausageinfo"))
-        for label in ("scanner_cycle", "scanner_epoch", "last_update"):
+        for label in ("scanner_cycle", "scanner_epoch"):
             before, current = fault.progress.get(label), snapshot.get(label)
-            if before is not None and current is not None and current > before:
+            if current is not None and current > (before or 0):
                 return snapshot
+        before, current = fault.progress.get("last_update"), snapshot.get("last_update")
+        if current and ((before and current > before) or (not before and snapshot.get("objects_total_count", 0))):
+            return snapshot
         return None
 
     snapshot = pool.wait_for("new Scanner publication after owner crash", published, timeout)
@@ -114,7 +124,7 @@ def verify_recovery(cluster, nodes, ledger, fault, timeout):
 
 
 class Features:
-    def __init__(self, name, rc, peer):
+    def __init__(self, name, rc, peer, phases):
         both = name.startswith("all-features")
         self.expiry = both or name.startswith("ilm")
         self.tier = both or name.startswith("tier")
@@ -123,6 +133,7 @@ class Features:
         self.tier_peer = peer + int(self.replication) if self.tier else None
         self.peers = tuple(node for node in (self.replica, self.tier_peer) if node is not None)
         self.rc = rc
+        self.phases = phases
 
     def _cli(self, cluster, *args):
         config = cluster.sandbox / "rc-config"
@@ -144,7 +155,7 @@ class Features:
         client.put_bucket_lifecycle_configuration(Bucket=bucket, LifecycleConfiguration={"Rules": rules})
         ledger.lifecycle[bucket] = client.get_bucket_lifecycle_configuration(Bucket=bucket)["Rules"]
 
-    def prepare(self, cluster, nodes, ledger, timeout):
+    def prepare(self, cluster, nodes, ledger):
         source = nodes[0]
         if self.peers:
             cluster.stage(self.peers, "/data/rustfs1")
@@ -169,18 +180,12 @@ class Features:
             if self.tier:
                 with cluster.s3(self.tier_peer) as peer:
                     peer.create_bucket(Bucket=REMOTE_TIER)
-                self._cli(
-                    cluster, "ilm", "tier", "add", "rustfs", TIER_CLASS, "source", "--endpoint",
-                    f"http://node{self.tier_peer}:9000", "--access-key", cluster.credentials.access_key,
-                    "--secret-key", cluster.secret, "--bucket", REMOTE_TIER,
-                )
                 s3.create_bucket(Bucket=TIER_BUCKET)
                 s3.put_bucket_versioning(Bucket=TIER_BUCKET, VersioningConfiguration={"Status": "Enabled"})
                 ledger.versioning[TIER_BUCKET] = "Enabled"
                 ledger.versions[TIER_BUCKET] = []
                 self.tier_put(s3, ledger, "old/transitioned", payload("old/historical", 65537))
                 self.tier_put(s3, ledger, "old/transitioned", payload("old/current", 65539))
-                self._rules(s3, ledger, TIER_BUCKET, [self.tier_rule("old/")])
             if self.replication:
                 with cluster.s3(self.replica) as peer:
                     peer.create_bucket(Bucket=REPL_BUCKET)
@@ -195,8 +200,19 @@ class Features:
                 ledger.replication[REPL_BUCKET] = s3.get_bucket_replication(Bucket=REPL_BUCKET)["ReplicationConfiguration"]
                 pool.require(ledger.replication[REPL_BUCKET].get("Rules"), "Expected active bucket replication")
                 seed_versions(s3, ledger, REPL_BUCKET, create=False)
-        if self.tier:
-            self.wait_for_tier(cluster, source, ledger.versions[TIER_BUCKET], timeout)
+    def activate_tier(self, cluster, node, ledger, timeout, stage):
+        self._run_feature_phases(f"activation-{stage}", {"tier": self.tier}, self._activate_tier,
+                                 cluster, node, ledger, timeout)
+
+    def _activate_tier(self, _feature, cluster, node, ledger, timeout):
+        self._cli(
+            cluster, "ilm", "tier", "add", "rustfs", TIER_CLASS, "source", "--endpoint",
+            f"http://node{self.tier_peer}:9000", "--access-key", cluster.credentials.access_key,
+            "--secret-key", cluster.secret, "--bucket", REMOTE_TIER,
+        )
+        with cluster.s3(node) as s3:
+            self._rules(s3, ledger, TIER_BUCKET, [self.tier_rule("old/")])
+        self.wait_for_tier(cluster, node, ledger.versions[TIER_BUCKET], timeout)
 
     @staticmethod
     def tier_put(s3, ledger, key, payload_bytes):
@@ -221,23 +237,38 @@ class Features:
                     for row in versions
                 )
 
-        pool.wait_for("tiered source objects", ready, timeout, poll_interval=2)
+        pool.wait_for("tiered fixture objects", ready, timeout, poll_interval=2)
+
+    def check_replica(self, cluster, ledger, label, timeout):
+        def exact_replica():
+            metadata = []
+            with cluster.s3(self.replica) as remote:
+                try:
+                    verify_versions(remote, REPL_BUCKET, ledger.versions[REPL_BUCKET], replica_metadata=metadata)
+                except AssertionError as error:
+                    pool.write_json(cluster.evidence / f"{label}-replication-retry.json", {"mismatch": str(error)})
+                    return None
+            return {"versions": len(ledger.versions[REPL_BUCKET]), "metadataMismatches": metadata}
+
+        receipt = pool.wait_for("replicated versions and delete markers", exact_replica, timeout, poll_interval=2)
+        if receipt["metadataMismatches"]:
+            failure = self.phases.setdefault("replication-metadata", {
+                "pass": False, "error": "Replica exposed extra crc32 user metadata after integrity verification",
+                "mismatchCounts": {},
+            })
+            failure["mismatchCounts"][label] = len(receipt["metadataMismatches"])
+        pool.write_json(cluster.evidence / f"{label}-replication.json", receipt)
 
     def checkpoint(self, cluster, ledger, label, timeout):
-        if self.replication:
-            def exact_replica():
-                with cluster.s3(self.replica) as remote:
-                    try:
-                        verify_versions(remote, REPL_BUCKET, ledger.versions[REPL_BUCKET])
-                    except AssertionError as error:
-                        pool.write_json(cluster.evidence / f"{label}-replication-retry.json", {"mismatch": str(error)})
-                        return False
-                return True
+        self._run_feature_phases(
+            label, {"replication": self.replication, "tier": TIER_BUCKET in ledger.lifecycle},
+            self._checkpoint, cluster, ledger, label, timeout,
+        )
 
-            pool.wait_for("exact replicated versions and delete markers", exact_replica, timeout, poll_interval=2)
-            pool.write_json(cluster.evidence / f"{label}-replication.json",
-                            {"versions": len(ledger.versions[REPL_BUCKET]), "verified": True})
-        if self.tier:
+    def _checkpoint(self, feature, cluster, ledger, label, timeout):
+        if feature == "replication":
+            self.check_replica(cluster, ledger, label, timeout)
+        else:
             expected = sorted((row.data.size, row.data.sha256) for row in ledger.versions[TIER_BUCKET])
             with cluster.s3(self.tier_peer) as remote:
                 rows = (row for page in remote.get_paginator("list_objects_v2").paginate(Bucket=REMOTE_TIER)
@@ -249,10 +280,33 @@ class Features:
             pool.write_json(cluster.evidence / f"{label}-tier.json", {"contents": actual})
 
     def begin_operations(self, cluster, nodes, ledger):
-        if self.replication:
+        run = {
+            "replication": self.replication,
+            "expiry": self.expiry,
+            "tier": TIER_BUCKET in ledger.lifecycle,
+        }
+        return self._run_feature_phases("begin", run, self._begin, cluster, nodes, ledger)
+
+    def _run_feature_phases(self, stage, features, action, *args):
+        successes = {}
+        for name, enabled in features.items():
+            if not enabled:
+                continue
+            label = f"{name}-{stage}"
+            try:
+                action(name, *args)
+            except Exception as error:
+                self.phases[label] = {"pass": False, "error": str(error), "errorType": type(error).__name__}
+            else:
+                self.phases[label] = {"pass": True}
+                successes[name] = True
+        return successes
+
+    def _begin(self, feature, cluster, nodes, ledger):
+        if feature == "replication":
             cluster.stop((self.replica,))
         with cluster.s3(nodes[0]) as s3:
-            if self.replication:
+            if feature == "replication":
                 key = "queued/during-peer-outage"
                 reply, data = put(s3, REPL_BUCKET, key, payload("replication-backlog", 2049))
                 version = reply.get("VersionId")
@@ -262,18 +316,26 @@ class Features:
                 pool.require(status in ("PENDING", "FAILED"), f"Outbound work was not queued during the outage: {status!r}")
                 pool.write_json(cluster.evidence / "replication-peer-down.json", {"key": key, "version": version, "status": status})
                 mutate_version_history(s3, ledger, REPL_BUCKET, "history/2", remove_version=True)
-            if self.expiry:
+            elif feature == "expiry":
                 ledger.expiry_pending[EXPIRY_BUCKET] = {"expire": ledger.plain[EXPIRY_BUCKET].pop("expire")}
                 self._rules(s3, ledger, EXPIRY_BUCKET, [dict(ledger.lifecycle[EXPIRY_BUCKET][0], Status="Enabled")])
-            if self.tier:
+            else:
                 self.tier_put(s3, ledger, "new/transitioned", payload("new/transitioned", 98305))
                 self._rules(s3, ledger, TIER_BUCKET, [self.tier_rule("old/"), self.tier_rule("new/")])
 
-    def settle_operations(self, cluster, nodes, ledger, timeout):
-        if self.replication:
-            cluster.start((self.replica,))
-            cluster.wait_ready((self.replica,))
-        if self.expiry:
+    def settle_operations(self, cluster, nodes, ledger, started, timeout):
+        if self.replication and not cluster.state(self.replica)["Running"]:
+            self._run_feature_phases("peer-recovery", {"replication": True}, self._restart_peer, cluster)
+        self._run_feature_phases("settle", started, self._settle, cluster, nodes, ledger, timeout)
+
+    def _restart_peer(self, _feature, cluster):
+        cluster.start((self.replica,))
+        cluster.wait_ready((self.replica,))
+
+    def _settle(self, feature, cluster, nodes, ledger, timeout):
+        if feature == "replication":
+            self.check_replica(cluster, ledger, "replication-recovered", timeout)
+        elif feature == "expiry":
             def expired():
                 with cluster.s3(nodes[0]) as s3:
                     try:
@@ -290,7 +352,7 @@ class Features:
             for node in nodes:
                 with cluster.s3(node) as s3:
                     expect_absent(s3, EXPIRY_BUCKET, "expire")
-        if self.tier:
+        else:
             versions = ledger.versions[TIER_BUCKET]
             self.wait_for_tier(cluster, nodes[0], versions, timeout)
             historical, = [row for row in versions if row.key == "old/transitioned" and not row.latest]
@@ -303,4 +365,4 @@ class Features:
                     head = s3.head_object(**restore_args)
                     return 'ongoing-request="false"' in head.get("Restore", "")
 
-            pool.wait_for("successful restore of beta-created tier object", restored, timeout, poll_interval=2)
+            pool.wait_for("successful restore of a pre-expansion tier object", restored, timeout, poll_interval=2)

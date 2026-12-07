@@ -11,7 +11,7 @@ from unittest.mock import Mock, patch
 from botocore.exceptions import ClientError
 
 from scripts import resolve_upgrade_expansion as resolver
-from scripts.validation_pool.upgrade_expansion import CASES, DEFAULT_CASES, RC_CASES, Artifact, Plan, rolling_delete
+from scripts.validation_pool.upgrade_expansion import CASES, DEFAULT_CASES, RC_CASES, Artifact, Plan, rolling_delete, run_attempt
 from scripts.validation_pool.upgrade_features import Features
 from scripts.validation_pool.upgrade_integrity import (
     Ledger, METADATA, NIL_UUID, Object, TAGS, Version, verify_object, verify_versions,
@@ -43,6 +43,32 @@ class PlanTests(unittest.TestCase):
                 self.assertEqual(CASES[f"{prefix}-no-rebalance"][2], "none")
                 if not prefix.startswith("ilm"):
                     self.assertIn(f"{prefix}-no-rebalance", RC_CASES)
+
+    def test_diagnostic_only_context_must_apply_to_every_selected_case(self):
+        document = json.loads(EXAMPLE.read_text())
+        document["contexts"] = ["scanner-after-upgrade"]
+        with TemporaryDirectory() as directory:
+            path = Path(directory) / "plan.json"
+            path.write_text(json.dumps(document))
+            self.assertEqual(Plan.load(path, ["scanner-cold"]).contexts, ("scanner-after-upgrade",))
+            with self.assertRaisesRegex(AssertionError, "context must apply"):
+                Plan.load(path, ["rolling-upgrade"])
+
+    @patch("scripts.validation_pool.upgrade_expansion.run_case")
+    def test_failed_phase_remains_failed_after_multipart_completion(self, run_case):
+        def completed(*args, phases, **kwargs):
+            phases.update({
+                "current": "multipart-completion",
+                "rebalance": {"pass": False, "error": "incarnation unavailable"},
+                "multipart-completion": {"pass": True},
+            })
+            return {"nodeCount": 8}
+
+        run_case.side_effect = completed
+        result = run_attempt(None, "cold-rebalance", None, None, None, None, None, None, {}, "original")
+        self.assertFalse(result["pass"])
+        self.assertTrue(result["phases"]["multipart-completion"]["pass"])
+        self.assertIn("incarnation unavailable", result["error"])
 
     def test_rejects_the_mutable_nightly_package_alias(self):
         with TemporaryDirectory() as directory:
@@ -97,6 +123,19 @@ class IntegrityTests(unittest.TestCase):
         with self.assertRaisesRegex(AssertionError, "full GET differs"):
             verify_object(self.s3, "bucket", "key", self.item)
 
+    def test_replica_reports_extra_crc32_after_payload_and_tag_checks(self):
+        self.s3.head_object.return_value["Metadata"] = METADATA | {"crc32": "test-value"}
+        self.s3.get_object.side_effect = lambda **kwargs: (
+            {"Body": BytesIO(self.data[1:64]), "ContentRange": "bytes 1-63/100",
+             "ResponseMetadata": {"HTTPStatusCode": 206}} if "Range" in kwargs else {"Body": BytesIO(self.data)}
+        )
+        observed = []
+        verify_object(self.s3, "bucket", "key", self.item, "version", replica_metadata=observed)
+        self.assertEqual(observed, [{"key": "key", "versionId": "version", "extraKey": "crc32"}])
+        self.s3.get_object_tagging.assert_called_once()
+        with self.assertRaisesRegex(AssertionError, "metadata differs"):
+            verify_object(self.s3, "bucket", "key", self.item, "version")
+
     def test_duplicate_version_across_pages_fails_before_readback(self):
         row = {"Key": "key", "VersionId": "id", "IsLatest": True, "Size": len(self.data)}
         self.s3.get_paginator.return_value.paginate.return_value = [{"Versions": [row]}, {"Versions": [row]}]
@@ -142,7 +181,7 @@ class IntegrityTests(unittest.TestCase):
             cluster = Mock(sandbox=Path(directory), network="fixture-network", image="fixture-image", secret="secret")
             with patch("scripts.validation_pool.upgrade_features.subprocess.run") as run:
                 run.return_value = Mock(returncode=0, stdout="", stderr="")
-                Features("tier-hot-rebalance", Path("/test/rc"), 9)._cli(cluster, "alias", "set", "source", "http://node1:9000")
+                Features("tier-hot-rebalance", Path("/test/rc"), 9, {})._cli(cluster, "alias", "set", "source", "http://node1:9000")
         command = run.call_args.args[0]
         self.assertEqual(command[command.index("--network") + 1], "fixture-network")
         self.assertIn("http://node1:9000", command)

@@ -23,7 +23,7 @@ from .upgrade_integrity import (
     VERSIONED, WRITE_OPTIONS, Object, complete_upload, expect_absent, mutate_version_history, payload, put,
     seed, stream_digest, verify_current,
 )
-from .upgrade_features import Features, inject_before_expansion, inject_before_upgrade, verify_recovery
+from .upgrade_features import Features, ScannerWindowUnavailable, inject_before_expansion, inject_before_upgrade, verify_recovery
 
 CASES = {
     "upgrade-only": ("cold", "none", "none"),
@@ -52,6 +52,22 @@ CASES = {
 }
 DEFAULT_CASES = tuple(CASES)[:6]
 RC_CASES = {name for name in CASES if name.startswith(("tier-", "replication-", "all-features-"))}
+SCANNER_CASES = {"scanner-cold", "scanner-hot-rebalance"}
+TIER_CASES = {"tier-hot-rebalance", "tier-hot-no-rebalance", "all-features-hot-rebalance"}
+CONTEXTS = ("original", "scanner-after-upgrade", "tier-after-upgrade", "bucket-metadata-after-upgrade", "fresh-target")
+
+
+def follow_up_contexts(name):
+    if CASES[name][0] == "fresh":
+        return
+    if name in SCANNER_CASES:
+        yield "scanner-after-upgrade"
+    if name in TIER_CASES:
+        yield "tier-after-upgrade"
+    if CASES[name][2] != "none" and name not in SCANNER_CASES | TIER_CASES:
+        yield "bucket-metadata-after-upgrade"
+    if CASES[name][2] != "none" or name in SCANNER_CASES | TIER_CASES or name in RC_CASES:
+        yield "fresh-target"
 
 
 def fields(document, names, label):
@@ -184,17 +200,27 @@ class Plan:
     objects: int
     object_bytes: int
     timeout: int
+    contexts: tuple[str, ...]
 
     @classmethod
     def load(cls, path, selection):
         config = json.loads(path.read_text(encoding="utf-8"))
         fields(config, {
             "source", "target", "rc", "pools", "existing_pools", "cases", "objects", "object_bytes", "timeout_seconds",
+            "contexts",
         }, "plan")
         cases = selection or config.get("cases", DEFAULT_CASES)
         pool.require(isinstance(cases, (list, tuple)) and cases and all(
             isinstance(case, str) and case in CASES for case in cases
         ) and len(cases) == len(set(cases)), f"Invalid or repeated case names: {cases}")
+        contexts = config.get("contexts", list(CONTEXTS))
+        pool.require(
+            isinstance(contexts, list) and contexts and all(isinstance(context, str) and context in CONTEXTS for context in contexts)
+            and len(contexts) == len(set(contexts)), f"Invalid or repeated test contexts: {contexts}",
+        )
+        pool.require(all(
+            "original" in contexts or set(follow_up_contexts(name)).intersection(contexts) for name in cases
+        ), "At least one selected context must apply to each case")
         profiles = config.get("pools", [{"nodes": 4, "drives": 4, "parity": 4}] * 2)
         pool.require(isinstance(profiles, list), "pools must be an ordered list")
         for profile in profiles:
@@ -215,7 +241,7 @@ class Plan:
             Artifact.parse(config["source"], path.parent), Artifact.parse(config["target"], path.parent), rc,
             scenario, existing, tuple(cases), integer(config.get("objects", 8), 4, "objects"),
             integer(config.get("object_bytes", 2 * 1024 * 1024 + 65536), 2 * 1024 * 1024 + 1, "object_bytes"),
-            integer(config.get("timeout_seconds", 240), 1, "timeout_seconds"),
+            integer(config.get("timeout_seconds", 240), 1, "timeout_seconds"), tuple(contexts),
         )
 
 
@@ -369,20 +395,29 @@ def move(cluster, nodes, mode, ledger, timeout):
     def moving():
         document = status()
         pool.require(not rebalance_complete(document, operation), f"Rebalance completed before the {mode} window")
-        return rebalance_active(document, operation, require_progress=True)
+        return document if rebalance_active(document, operation, require_progress=True) else None
 
     if mode == "restart":
         initial = cluster.admin_ok(coordinator, "POST", "/rebalance/start")
         operation = initial["id"]
-
-        pool.wait_for("active rebalance with movement", moving, timeout)
+        pool.write_json(cluster.evidence / "rebalance-start.json", initial)
+        before = pool.wait_for("active rebalance with movement", moving, timeout)
+        process = cluster.processes((coordinator,))[coordinator]
+        pool.write_json(cluster.evidence / "rebalance-before-restart.json", {
+            "node": coordinator, "process": process, "status": before,
+        })
         survivors = tuple(node for node in nodes if node != coordinator)
-        cluster.stop((coordinator,))
+        pool.run("docker", "kill", cluster.name(coordinator))
         try:
             ledger.checkpoint(cluster, survivors, "rebalance-owner-stopped")
         finally:
             cluster.start((coordinator,))
         cluster.wait_ready(nodes)
+        restarted = cluster.processes((coordinator,))[coordinator]
+        pool.require(restarted != process, "Rebalance restart did not replace the process")
+        pool.write_json(cluster.evidence / "rebalance-after-restart.json", {
+            "node": coordinator, "process": restarted, "operationId": operation,
+        })
         ledger.checkpoint(cluster, nodes, "rebalance-owner-restarted")
         pool.wait_for("recovered rebalance", lambda: rebalance_complete(status(), operation), timeout)
     else:
@@ -393,10 +428,12 @@ def move(cluster, nodes, mode, ledger, timeout):
             operation = initial["id"]
             pool.write_json(cluster.evidence / "rebalance-start.json", initial)
             if mode == "versions":
-                pool.wait_for("active movement before version operations", moving, timeout)
+                before = pool.wait_for("active movement before version operations", moving, timeout)
                 with cluster.s3(nodes[-1]) as s3:
                     mutate_version_history(s3, ledger, VERSIONED, "history/2", remove_version=True)
-                pool.require(moving(), "Version operations did not finish during active movement")
+                after = moving()
+                pool.require(after, "Version operations did not finish during active movement")
+                pool.write_json(cluster.evidence / "rebalance-version-window.json", {"before": before, "after": after})
             pool.wait_for("rebalance with positive completed movement", lambda: rebalance_complete(status(), operation), timeout)
             traffic["end"] = time.monotonic()
         drop_live_keys(cluster, nodes, ledger)
@@ -404,8 +441,22 @@ def move(cluster, nodes, mode, ledger, timeout):
     return operation
 
 
-def run_case(plan, name, source, target, rc, image, work, evidence, binary_digests):
+def refresh_bucket_metadata(cluster, nodes, ledger):
+    # This diagnostic uses the same public bucket-config mutation path as a client.
+    tags = [{"Key": "upgrade-recovery-context", "Value": "bucket-metadata-after-upgrade"}]
+    with cluster.s3(nodes[0]) as s3:
+        for bucket in sorted(ledger.plain.keys() | ledger.versions.keys()):
+            s3.put_bucket_tagging(Bucket=bucket, Tagging={"TagSet": tags})
+            ledger.bucket_tags[bucket] = tags
+    ledger.checkpoint(cluster, nodes, "bucket-metadata-after-upgrade")
+
+
+def run_case(plan, name, source, target, rc, image, work, evidence, binary_digests, *, context, phases):
     upgrade, expansion, rebalance = CASES[name]
+    if context == "fresh-target":
+        upgrade = "fresh"
+    defer_tier = context == "tier-after-upgrade"
+    defer_scanner = context == "scanner-after-upgrade" or (defer_tier and name != "all-features-hot-rebalance")
     allocations = plan.scenario.pool_allocations()
     if expansion == "none":
         allocations = allocations[:plan.existing_pools]
@@ -419,7 +470,7 @@ def run_case(plan, name, source, target, rc, image, work, evidence, binary_diges
     if plan.existing_pools == 1 and profiles[0].total_drives == 1:
         source_volumes = profiles[0].startup()
     nodes_drives = plan.scenario.node_drives()
-    features = Features(name, rc, len(all_nodes) + 1)
+    features = Features(name, rc, len(all_nodes) + 1, phases)
     nodes_drives.update({node: (1,) for node in features.peers})
     nodes = all_nodes + features.peers
     server_env = (
@@ -428,9 +479,12 @@ def run_case(plan, name, source, target, rc, image, work, evidence, binary_diges
     )
     if features.peers:
         server_env["RUSTFS_OUTBOUND_ALLOW_ORIGINS"] = ",".join(f"http://node{node}:9000" for node in features.peers)
+    if defer_scanner:
+        server_env["RUSTFS_SCANNER_ENABLED"] = "false"
     with pool.fixture(
         target, image, evidence, name, nodes, node_drives=nodes_drives, scratch=work, server_env=server_env,
     ) as cluster:
+        phases["current"] = "source-data"
         cluster.stage(existing, source_volumes, profiles[0].stripe_width, parity)
         cluster.start_new(existing, binary=target if upgrade == "fresh" else source)
         cluster.wait_ready(existing)
@@ -447,7 +501,10 @@ def run_case(plan, name, source, target, rc, image, work, evidence, binary_diges
                     _, ledger.plain[pool.BUCKET][key] = put(s3, pool.BUCKET, key, payload(key, 257))
         if features.peers or features.expiry:
             ledger.checkpoint(cluster, existing, "source-before-features")
-        features.prepare(cluster, existing, ledger, plan.timeout)
+        phases["current"] = "source-features"
+        features.prepare(cluster, existing, ledger)
+        if not defer_tier:
+            features.activate_tier(cluster, existing[0], ledger, plan.timeout, "source")
         ledger.checkpoint(cluster, existing, "source")
         features.checkpoint(cluster, ledger, "source", plan.timeout)
         stable_keys = tuple(key for key in ledger.plain[pool.BUCKET] if key.startswith("before/"))
@@ -456,6 +513,9 @@ def run_case(plan, name, source, target, rc, image, work, evidence, binary_diges
         fault = inject_before_upgrade(cluster, existing, name, ledger)
         rejected_deletes = []
         accepted_deletes = []
+        phases["current"] = "upgrade"
+        if defer_scanner:
+            cluster.server_env["RUSTFS_SCANNER_ENABLED"] = "true"
         if upgrade != "fresh":
             groups_to_upgrade = (existing,) if upgrade == "cold" else tuple((node,) for node in existing)
             for group in groups_to_upgrade:
@@ -500,8 +560,21 @@ def run_case(plan, name, source, target, rc, image, work, evidence, binary_diges
         ledger.checkpoint(cluster, active, "target-original-layout")
         formats, located = placements(cluster, source_allocations, stable_keys, "target-original-layout")
         pool.require(formats == original_formats and located == original_locations, "Upgrade changed original disk or pool identity")
+        if defer_tier:
+            phases["current"] = "target-tier-activation"
+            features.activate_tier(cluster, existing[0], ledger, plan.timeout, "target")
+        if context == "bucket-metadata-after-upgrade":
+            phases["current"] = "bucket-metadata-after-upgrade"
+            refresh_bucket_metadata(cluster, active, ledger)
+            phases["bucket-metadata-after-upgrade"] = {"pass": True}
         features.checkpoint(cluster, ledger, "target-original-layout", plan.timeout)
-        fault = inject_before_expansion(cluster, active, name, ledger, plan.timeout)
+        phases["current"] = "pre-expansion-fault"
+        try:
+            fault = inject_before_expansion(cluster, active, name, ledger, plan.timeout)
+        except ScannerWindowUnavailable as error:
+            phases["pre-expansion-fault"] = {"pass": False, "error": str(error)}
+            fault = None
+        phases["current"] = "expansion"
         if name == "hot-reject-and-retry":
             reject_bad_topology(cluster, active, source_volumes, profiles[0].stripe_width, ledger)
         for index in range(plan.existing_pools, len(allocations)):
@@ -516,9 +589,13 @@ def run_case(plan, name, source, target, rc, image, work, evidence, binary_diges
             pool.require(located == original_locations, "Expansion moved historical data before Rebalance")
             features.checkpoint(cluster, ledger, f"expand-p{index + 1}", plan.timeout)
 
+        phases["current"] = "post-expansion-heal"
         if fault and fault.kind == "heal":
             verify_recovery(cluster, active, ledger, fault, plan.timeout)
-        features.begin_operations(cluster, active, ledger)
+        phases["current"] = "feature-workload"
+        started_features = features.begin_operations(cluster, active, ledger)
+        phases["current"] = "rebalance"
+        operation = None
         try:
             operation = move(cluster, active, rebalance, ledger, plan.timeout) if rebalance != "none" else None
         except Exception as error:
@@ -527,14 +604,25 @@ def run_case(plan, name, source, target, rc, image, work, evidence, binary_diges
                 ledger.checkpoint(cluster, active, "rebalance-failed")
             except Exception as integrity_error:
                 raise AssertionError(f"{error}; failure-state integrity check also failed: {integrity_error}") from error
-            raise
-        features.settle_operations(cluster, active, ledger, plan.timeout)
+            phases["rebalance"] = {"pass": False, "error": str(error)}
+        else:
+            if rebalance != "none":
+                phases["rebalance"] = {"pass": True, "operationId": operation}
+        phases["current"] = "feature-convergence"
+        features.settle_operations(cluster, active, ledger, started_features, plan.timeout)
         if fault and fault.kind == "scanner":
-            verify_recovery(cluster, active, ledger, fault, plan.timeout)
+            phases["current"] = "scanner-recovery"
+            try:
+                verify_recovery(cluster, active, ledger, fault, plan.timeout)
+            except Exception as error:
+                phases["scanner-recovery"] = {"pass": False, "error": str(error)}
+            else:
+                phases["scanner-recovery"] = {"pass": True}
+        phases["current"] = "post-expansion-integrity"
         if operation:
             _, moved = placements(cluster, allocations, stable_keys, "rebalanced")
             pool.require(moved != original_locations, "Rebalance reported movement without moving any historical sample")
-        else:
+        elif rebalance == "none":
             _, located = placements(cluster, allocations, stable_keys, "without-rebalance")
             pool.require(located == original_locations, "Historical placement changed without Rebalance")
             if expansion != "none":
@@ -542,6 +630,7 @@ def run_case(plan, name, source, target, rc, image, work, evidence, binary_diges
         ledger.checkpoint(cluster, active, "background-settled")
         features.checkpoint(cluster, ledger, "background-settled", plan.timeout)
 
+        phases["current"] = "full-restart"
         cluster.stop(active)
         cluster.start(active)
         cluster.wait_ready(active)
@@ -550,14 +639,37 @@ def run_case(plan, name, source, target, rc, image, work, evidence, binary_diges
         features.checkpoint(cluster, ledger, "full-restart", plan.timeout)
         final_formats, final_locations = placements(cluster, allocations, stable_keys, "full-restart")
         pool.require(final_formats == formats, "Restart changed persisted disk or pool identity")
-        if not operation:
+        if rebalance == "none":
             pool.require(final_locations == original_locations, "Restart moved historical data without Rebalance")
             if expansion != "none":
                 verify_rebalance_idle(cluster, active, "full-restart")
+        phases["current"] = "multipart-completion"
         with cluster.s3(active[-1]) as s3:
             complete_upload(s3, ledger)
         ledger.checkpoint(cluster, active, "multipart-completed")
+        phases["multipart-completion"] = {"pass": True}
         return {"rebalanceId": operation, "nodeCount": len(active), "poolCount": len(allocations)}
+
+
+def run_attempt(plan, name, source, target, rc, image, work, evidence, binary_digests, context):
+    phases = {"current": "fixture"}
+    result = {
+        "context": context,
+        "seedArtifact": "target" if context == "fresh-target" or CASES[name][0] == "fresh" else "source",
+        "phases": phases,
+    }
+    try:
+        result.update(run_case(plan, name, source, target, rc, image, work, evidence, binary_digests,
+                               context=context, phases=phases))
+    except Exception as error:
+        phases[phases["current"]] = {"pass": False, "error": str(error), "errorType": type(error).__name__}
+    finally:
+        result["lastPhase"] = phases.pop("current")
+    failures = [(phase, row["error"]) for phase, row in phases.items() if not row["pass"]]
+    result["pass"] = not failures
+    if failures:
+        result["error"] = "; ".join(f"{phase}: {error}" for phase, error in failures)
+    return result
 
 
 def main(argv=None):
@@ -592,7 +704,7 @@ def main(argv=None):
     except (KeyError, TypeError, OSError, ValueError, AssertionError) as error:
         parser.error(str(error))
 
-    report = {"schema": 1, "pass": False, "plan": asdict(plan), "cases": {}}
+    report = {"schema": 2, "pass": False, "plan": asdict(plan), "cases": {}}
     try:
         with tempfile.TemporaryDirectory(prefix="rustfs-upgrade-artifacts-", dir=work) as directory:
             root = Path(directory)
@@ -605,17 +717,27 @@ def main(argv=None):
             rc = None
             if plan.rc:
                 rc, report["rc"] = plan.rc.prepare(root / "cli", image, "rc", cache=cache)
+            digests = {role: report[role]["binarySha256"] for role in ("source", "target")}
             for name in plan.cases:
-                print(f"{name}: START", flush=True)
-                try:
-                    digests = {role: report[role]["binarySha256"] for role in ("source", "target")}
-                    row = run_case(plan, name, source, target, rc, image, work, evidence, digests)
-                    report["cases"][name] = {"pass": True, **row}
-                except Exception as error:
-                    report["cases"][name] = {"pass": False, "error": str(error), "errorType": type(error).__name__}
-                print(f"{name}: {report['cases'][name]}", flush=True)
-                pool.write_json(evidence / "report.json", report)
-        report["pass"] = all(report["cases"][name]["pass"] for name in plan.cases)
+                row = {"pass": False, "continuations": {}}
+                report["cases"][name] = row
+                for context in ("original", *follow_up_contexts(name)):
+                    if context not in plan.contexts or (context != "original" and row["pass"]):
+                        continue
+                    if (context == "bucket-metadata-after-upgrade" and "original" in plan.contexts
+                            and "bucket incarnation metadata is not authoritative" not in row.get("error", "")):
+                        continue
+                    print(f"{name} [{context}]: START", flush=True)
+                    output = evidence if context == "original" else evidence / "continuations" / context
+                    output.mkdir(parents=True, exist_ok=True)
+                    attempt = run_attempt(plan, name, source, target, rc, image, work, output, digests, context)
+                    if context == "original":
+                        row.update(attempt)
+                    else:
+                        row["continuations"][context] = attempt
+                    print(f"{name} [{context}]: {attempt}", flush=True)
+                    pool.write_json(evidence / "report.json", report)
+        report["pass"] = "original" in plan.contexts and all(report["cases"][name]["pass"] for name in plan.cases)
     except Exception as error:
         report["error"] = str(error)
         print(str(error), file=sys.stderr)
