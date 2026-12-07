@@ -73,12 +73,18 @@ def run_upgrade(runner, ssh, scp, target):
     evidence = runner.logs / "upgrade"
     runner.life.state["test"] = "running"
     runner.life.journal.save()
+    download = [*scp, "-r", f"{target}:{base}/evidence", str(evidence)]
     try:
         command = f"set -eu; {entry} --artifact-cache cache --scratch {base} --evidence-dir evidence"
         runner.run_command([*ssh, command], "upgrade-suite.log", runner.remaining(14400) - 90)
-    finally:
-        runner.run_command([*scp, "-r", f"{target}:{base}/evidence", str(evidence)],
-                           "upgrade-evidence-download.log", 80)
+    except Exception:
+        try:
+            runner.run_command(download, "upgrade-evidence-download.log", 80)
+        except Exception as error:
+            runner.life.state["upgrade_evidence_error"] = str(error)
+            runner.life.journal.save()
+        raise
+    runner.run_command(download, "upgrade-evidence-download.log", 80)
     report = json.loads((evidence / "report.json").read_text(encoding="utf-8"))
     if report.get("pass") is not True or not report.get("cases"):
         raise ValueError("The ECS upgrade suite did not produce passing case evidence.")

@@ -16,6 +16,10 @@ SUSPENDED = "upgrade-suspended"
 LIFECYCLE = "upgrade-lifecycle"
 METADATA = {"fixture": "upgrade-expansion"}
 TAGS = [{"Key": "fixture", "Value": "retained"}]
+WRITE_OPTIONS = {
+    "ContentType": "application/octet-stream", "Metadata": METADATA,
+    "Tagging": urlencode({row["Key"]: row["Value"] for row in TAGS}),
+}
 MPU_KEY = "multipart/pending"
 RANGE_START = 1
 RANGE_LENGTH = 63
@@ -41,10 +45,7 @@ def payload(key, size):
 
 
 def put(s3, bucket, key, data):
-    reply = s3.put_object(
-        Bucket=bucket, Key=key, Body=data, ContentType="application/octet-stream",
-        Metadata=METADATA, Tagging=urlencode({row["Key"]: row["Value"] for row in TAGS}),
-    )
+    reply = s3.put_object(Bucket=bucket, Key=key, Body=data, **WRITE_OPTIONS)
     return reply, Object.from_bytes(data)
 
 

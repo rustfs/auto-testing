@@ -8,8 +8,10 @@ from tempfile import TemporaryDirectory
 import unittest
 from unittest.mock import Mock, patch
 
+from botocore.exceptions import ClientError
+
 from scripts import resolve_upgrade_expansion as resolver
-from scripts.validation_pool.upgrade_expansion import CASES, DEFAULT_CASES, RC_CASES, Artifact, Plan
+from scripts.validation_pool.upgrade_expansion import CASES, DEFAULT_CASES, RC_CASES, Artifact, Plan, rolling_delete
 from scripts.validation_pool.upgrade_integrity import (
     Ledger, METADATA, NIL_UUID, Object, TAGS, Version, verify_object, verify_versions,
 )
@@ -121,3 +123,14 @@ class IntegrityTests(unittest.TestCase):
                     Ledger().checkpoint(cluster, (1, 2), "upgrade")
             report = json.loads((cluster.evidence / "upgrade-integrity.json").read_text())
         self.assertEqual(report, {"1": {"error": "corruption"}, "2": {"verifiedObjectsAndVersions": 9}})
+
+    def test_protocol_rejection_is_accepted_only_while_versions_are_mixed(self):
+        cluster = Mock()
+        cluster.s3.return_value = nullcontext(self.s3)
+        self.s3.delete_object.side_effect = ClientError({
+            "Error": {"Code": "ServiceUnavailable", "Message": "A participant lacks this protocol version"},
+            "ResponseMetadata": {"HTTPStatusCode": 503},
+        }, "DeleteObject")
+        self.assertEqual(rolling_delete(cluster, 1, "retained", mixed=True)["status"], 503)
+        with self.assertRaises(ClientError):
+            rolling_delete(cluster, 1, "retained", mixed=False)

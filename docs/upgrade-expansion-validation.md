@@ -8,7 +8,7 @@ The GitHub-hosted auto-testing job provisions independent loop-backed ext4 drive
 
 | Cases | Exercise |
 | --- | --- |
-| `upgrade-only`, `rolling-upgrade` | Original media, full-stop upgrade, mixed-version writes and reads on surviving nodes, full-service restart. |
+| `upgrade-only`, `rolling-upgrade` | Original media, full-stop upgrade, and mixed-version reads, writes and DELETE. Record protocol-version refusals during mixed operation, verify the object is still readable, and retry the deletion after every node is upgraded. |
 | `hot-no-rebalance`, `hot-rebalance`, `cold-no-rebalance`, `cold-rebalance` | The four independent expansion branches, persisted boot topology, new-pool placement and historical placement or actual migration. |
 | `hot-reject-and-retry` | Reject mismatched geometry, cancel maintenance, verify data and retry a valid hot expansion. |
 | `fresh-target-control` | Expansion and Rebalance on the target binary with a fresh dataset. |

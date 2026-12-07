@@ -20,7 +20,8 @@ from . import expansion_gate as pool
 from .expansion_disk import capture_object, capture_pools
 from .pool_status import rebalance_active, rebalance_complete
 from .upgrade_integrity import (
-    VERSIONED, complete_upload, mutate_version_history, payload, put, seed, stream_digest, verify_current,
+    VERSIONED, WRITE_OPTIONS, Object, complete_upload, expect_absent, mutate_version_history, payload, put,
+    seed, stream_digest, verify_current,
 )
 from .upgrade_features import Features, inject_before_expansion, inject_before_upgrade, verify_recovery
 
@@ -247,6 +248,28 @@ def verify_rebalance_idle(cluster, nodes, label):
     )
 
 
+def rolling_delete(cluster, node, key, *, mixed):
+    with cluster.s3(node) as s3:
+        try:
+            reply = s3.delete_object(Bucket=pool.BUCKET, Key=key)
+        except ClientError as error:
+            detail = error.response["Error"]
+            if (
+                mixed and error.response["ResponseMetadata"]["HTTPStatusCode"] == 503
+                and detail.get("Code") == "ServiceUnavailable" and "protocol version" in detail.get("Message", "")
+            ):
+                return {"key": key, "status": 503, "detail": detail}
+            raise
+        return {"key": key, "status": reply["ResponseMetadata"]["HTTPStatusCode"]}
+
+
+def assert_rolling_deletes(cluster, nodes, keys):
+    for node in nodes:
+        with cluster.s3(node) as s3:
+            for key in keys:
+                expect_absent(s3, pool.BUCKET, key)
+
+
 def drop_live_keys(cluster, nodes, ledger, *, allow_unwritten=False):
     with cluster.s3(nodes[0]) as s3:
         for node in nodes:
@@ -415,6 +438,11 @@ def run_case(plan, name, source, target, rc, image, work, evidence, binary_diges
         with cluster.s3(existing[0]) as s3:
             count = max(plan.objects, 128) if rebalance in ("restart", "versions") else plan.objects
             ledger = seed(s3, count, plan.object_bytes)
+        delete_keys = {node: f"rolling-delete/node{node}" for node in existing} if upgrade == "rolling" else {}
+        if delete_keys:
+            with cluster.s3(existing[0]) as s3:
+                for key in delete_keys.values():
+                    _, ledger.plain[pool.BUCKET][key] = put(s3, pool.BUCKET, key, payload(key, 257))
         features.prepare(cluster, existing, ledger, plan.timeout)
         ledger.checkpoint(cluster, existing, "source")
         features.checkpoint(cluster, ledger, "source", plan.timeout)
@@ -422,6 +450,8 @@ def run_case(plan, name, source, target, rc, image, work, evidence, binary_diges
         source_allocations = allocations[:plan.existing_pools]
         original_formats, original_locations = placements(cluster, source_allocations, stable_keys, "source")
         fault = inject_before_upgrade(cluster, existing, name, ledger)
+        rejected_deletes = []
+        accepted_deletes = []
         if upgrade != "fresh":
             groups_to_upgrade = (existing,) if upgrade == "cold" else tuple((node,) for node in existing)
             for group in groups_to_upgrade:
@@ -429,18 +459,37 @@ def run_case(plan, name, source, target, rc, image, work, evidence, binary_diges
                 if upgrade == "rolling":
                     survivors = tuple(node for node in existing if node not in group)
                     anchor = "before/000"
-                    with pool.live_io(cluster, survivors, anchor, ledger.plain[pool.BUCKET][anchor].sha256, label) as traffic:
+                    with pool.live_io(
+                        cluster, survivors, anchor, ledger.plain[pool.BUCKET][anchor].sha256,
+                        label, write_options=WRITE_OPTIONS,
+                    ) as traffic:
                         traffic["begin"] = time.monotonic()
                         cluster.replace_binary(group, target, label)
                         cluster.wait_ready(existing)
                         traffic["end"] = time.monotonic()
-                    drop_live_keys(cluster, survivors, ledger)
+                    for node in survivors:
+                        ledger.plain[pool.BUCKET][f"live/node{node}"] = Object.from_bytes(f"node{node} live mutation".encode())
+                    key = delete_keys[group[0]]
+                    receipt = rolling_delete(cluster, group[0], key, mixed=group[0] != existing[-1])
+                    pool.write_json(cluster.evidence / f"{label}-delete.json", receipt)
+                    if receipt["status"] == 503:
+                        rejected_deletes.append(key)
+                    else:
+                        ledger.plain[pool.BUCKET].pop(key)
+                        accepted_deletes.append(key)
                 else:
                     cluster.replace_binary(group, target, label)
                     cluster.wait_ready(existing)
                 active_digests.update(dict.fromkeys(group, target_digest))
                 verify_binaries(cluster, active_digests, label)
                 ledger.checkpoint(cluster, existing, label)
+        if delete_keys:
+            retried = [rolling_delete(cluster, existing[-1], key, mixed=False) for key in rejected_deletes]
+            for key in rejected_deletes:
+                ledger.plain[pool.BUCKET].pop(key)
+            accepted_deletes.extend(rejected_deletes)
+            assert_rolling_deletes(cluster, existing, accepted_deletes)
+            pool.write_json(cluster.evidence / "rolling-delete-retry.json", retried)
         if fault:
             verify_recovery(cluster, existing, ledger, fault, plan.timeout)
         active = existing

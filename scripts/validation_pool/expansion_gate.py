@@ -1331,10 +1331,11 @@ def cutover_covered(samples, begin: float, end: float) -> bool:
 
 
 @contextmanager
-def live_io(cluster, nodes, known_key: str, digest: str, label: str = "hot-traffic"):
+def live_io(cluster, nodes, known_key: str, digest: str, label: str = "hot-traffic", *, write_options=None):
     stop = threading.Event()
     stop_at: list[float] = []
     ready = [threading.Event() for _ in nodes]
+    write_options = write_options or {}
 
     def exercise(node: int, sampled: threading.Event):
         recorded = []
@@ -1350,7 +1351,7 @@ def live_io(cluster, nodes, known_key: str, digest: str, label: str = "hot-traff
                 key = f"live/node{node}"
                 payload = f"node{node} live mutation".encode()
                 try:
-                    s3.put_object(Bucket=BUCKET, Key=key, Body=payload)
+                    s3.put_object(Bucket=BUCKET, Key=key, Body=payload, **write_options)
                 except ClientError as error:
                     err = error.response.get("Error", {})
                     is_cutover_fence = (
