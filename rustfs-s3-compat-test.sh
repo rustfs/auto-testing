@@ -389,8 +389,20 @@ EOF
     [ "${waited}" -lt "${SERVICE_TIMEOUT}" ] || die "S3 endpoint ${ENDPOINT} not ready"
 
     # rc alias (named "local" to match the backlog #2024 table) and AWS env.
-    rc alias set local "${ENDPOINT}" "${ACCESS_KEY}" "${SECRET_KEY}" >/dev/null 2>&1 \
-      || die "rc alias set failed for ${ENDPOINT}"
+    # Retry briefly after /minio/health/live returns 200 to absorb the fresh-format
+    # credential initialization window (5xx Service error).
+    local rc_attempts="${RC_ALIAS_RETRIES:-24}" rc_delay="${RC_ALIAS_RETRY_DELAY:-5}" rc_try=1
+    while :; do
+      if rc alias set local "${ENDPOINT}" "${ACCESS_KEY}" "${SECRET_KEY}" >/dev/null 2>&1; then
+        break
+      fi
+      if [ "${rc_try}" -ge "${rc_attempts}" ]; then
+        die "rc alias set failed for ${ENDPOINT} after ${rc_attempts} attempts"
+      fi
+      warn "rc alias set failed for ${ENDPOINT} (attempt ${rc_try}/${rc_attempts}); retrying in ${rc_delay}s"
+      rc_try=$((rc_try + 1))
+      sleep "${rc_delay}"
+    done
     export AWS_ACCESS_KEY_ID="${ACCESS_KEY}"
     export AWS_SECRET_ACCESS_KEY="${SECRET_KEY}"
     export AWS_DEFAULT_REGION="${REGION}"
@@ -3990,9 +4002,23 @@ tf.close()
 PY
   aws_run s3api put-object --bucket "snw110-b1" --key "b.tar" --body "${TEST_TMP}/snw110-big.tar" \
     --metadata '{"snowball-auto-extract":"true"}'
-  assert_aws_fails_with "InvalidRequest|QuotaExceeded|quota|InvalidArgument" || { echo "over-quota extract accepted"; return 1; }
+  if printf '%s' "${AWS_OUT}" | grep -qi 'IncompleteBody'; then
+    echo "over-quota extract misclassified as IncompleteBody: ${AWS_OUT}"
+    return 1
+  fi
+  assert_aws_fails_with "InvalidRequest|QuotaExceeded|quota|InvalidArgument" || { echo "over-quota extract accepted or wrong error: ${AWS_OUT}"; return 1; }
   aws_run s3api head-object --bucket "snw110-b1" --key "big.txt"
   assert_aws_fails_with "404|NoSuchKey" || { echo "partial entries stored after quota rejection"; return 1; }
+  # quota violations must remain fatal even when snowball-ignore-errors is enabled
+  aws_run s3api put-object --bucket "snw110-b1" --key "c.tar" --body "${TEST_TMP}/snw110-big.tar" \
+    --metadata '{"snowball-auto-extract":"true","snowball-ignore-errors":"true"}'
+  if printf '%s' "${AWS_OUT}" | grep -qi 'IncompleteBody'; then
+    echo "over-quota ignore-errors extract misclassified as IncompleteBody: ${AWS_OUT}"
+    return 1
+  fi
+  assert_aws_fails_with "InvalidRequest|QuotaExceeded|quota|InvalidArgument" || { echo "over-quota extract bypassed with ignore-errors: ${AWS_OUT}"; return 1; }
+  aws_run s3api head-object --bucket "snw110-b1" --key "big.txt"
+  assert_aws_fails_with "404|NoSuchKey" || { echo "over-quota entry stored with ignore-errors"; return 1; }
   rc_run quota clear "local/snw110-b1"
   rm_bucket "snw110-b1"
 }
