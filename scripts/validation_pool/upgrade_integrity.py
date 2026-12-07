@@ -408,10 +408,14 @@ def create_fixture_bucket(s3, bucket, phases, *, node):
                 "pass": False, "error": "Fixture CreateBucket returned HTTP 503", "failures": [],
             })
             response = error.response["ResponseMetadata"]
+            headers = response.get("HTTPHeaders", {})
             receipt = {
                 "node": node, "bucket": bucket, "at": datetime.now(timezone.utc).isoformat(),
-                "status": response["HTTPStatusCode"], "requestId": response.get("RequestId"),
+                "status": response["HTTPStatusCode"],
+                "requestId": response.get("RequestId") or headers.get("x-amz-request-id"),
                 "code": error.response["Error"].get("Code"), "message": error.response["Error"].get("Message"),
+                "readinessPending": headers.get("x-rustfs-readiness-pending"),
+                "retryAfter": headers.get("retry-after"), "contentType": headers.get("content-type"),
             }
             failure["failures"].append(receipt)
             try:

@@ -496,8 +496,10 @@ class IntegrityTests(unittest.TestCase):
     def test_create_bucket_503_records_the_result_before_retrying(self):
         phases = {}
         self.s3.create_bucket.side_effect = ClientError(
-            {"ResponseMetadata": {"HTTPStatusCode": 503, "RequestId": "create-request"},
-             "Error": {"Code": "ServiceUnavailable"}}, "CreateBucket"
+            {"ResponseMetadata": {"HTTPStatusCode": 503, "HTTPHeaders": {
+                "x-amz-request-id": "create-request", "x-rustfs-readiness-pending": "startup_finalization",
+                "retry-after": "5", "content-type": "text/plain; charset=utf-8",
+            }}, "Error": {"Code": "ServiceUnavailable"}}, "CreateBucket"
         )
         self.s3.head_bucket.return_value = {"ResponseMetadata": {"HTTPStatusCode": 200}}
         create_fixture_bucket(self.s3, "fixture", phases, node=4)
@@ -505,6 +507,8 @@ class IntegrityTests(unittest.TestCase):
         self.assertFalse(phases["fixture-create-bucket"]["pass"])
         receipt = phases["fixture-create-bucket"]["failures"][0]
         self.assertEqual((receipt["node"], receipt["requestId"], receipt["headBucketStatus"]), (4, "create-request", 200))
+        self.assertEqual((receipt["readinessPending"], receipt["retryAfter"], receipt["contentType"]),
+                         ("startup_finalization", "5", "text/plain; charset=utf-8"))
         self.assertIn("at", receipt)
 
     def test_multipart_fence_preserves_both_uploads_and_verifies_abort_separately(self):
