@@ -377,14 +377,33 @@ class Features:
         receipt = pool.wait_for("full read of the version queued during the peer outage", readable, timeout, poll_interval=2)
         self._record_replica(cluster, "replication-backlog-recovered", receipt)
 
+    def _retry_replica_deletes(self, cluster, nodes, ledger, timeout):
+        def verified_source():
+            for node in nodes:
+                try:
+                    with cluster.s3(node) as s3:
+                        verify_versions(s3, REPL_BUCKET, ledger.versions[REPL_BUCKET])
+                except ClientError as error:
+                    if error.response["ResponseMetadata"]["HTTPStatusCode"] != 503:
+                        raise
+                else:
+                    return node
+            return None
+
+        # A lost response to a marker creation must not produce a second marker.
+        # Reconcile the affected bucket before replaying the remaining requests.
+        node = pool.wait_for("source replication inventory before retrying deletes", verified_source, timeout)
+        with cluster.s3(node) as s3:
+            self._delete_replica_versions(s3, ledger)
+            verify_versions(s3, REPL_BUCKET, ledger.versions[REPL_BUCKET])
+        pool.write_json(cluster.evidence / "replication-delete-retry.json", {"verifiedSourceNode": node})
+
     def _settle(self, feature, cluster, nodes, ledger, timeout):
         if feature == "replication":
             self._run_feature_phases("backlog-read", {"replication": True}, self._verify_replica_backlog,
                                      cluster, ledger, timeout)
             if self.replica_pending_deletes:
-                ledger.checkpoint(cluster, nodes, "replication-before-delete-retry")
-                with cluster.s3(nodes[0]) as s3:
-                    self._delete_replica_versions(s3, ledger)
+                self._retry_replica_deletes(cluster, nodes, ledger, timeout)
             self.check_replica(cluster, ledger, "replication-recovered", timeout)
         elif feature == "expiry":
             def expired():

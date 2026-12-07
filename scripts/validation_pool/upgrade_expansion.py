@@ -199,6 +199,7 @@ class Plan:
     cases: tuple[str, ...]
     objects: int
     object_bytes: int
+    movement_objects: int
     timeout: int
     contexts: tuple[str, ...]
 
@@ -207,7 +208,7 @@ class Plan:
         config = json.loads(path.read_text(encoding="utf-8"))
         fields(config, {
             "source", "target", "rc", "pools", "existing_pools", "cases", "objects", "object_bytes", "timeout_seconds",
-            "contexts",
+            "contexts", "movement_objects",
         }, "plan")
         cases = selection or config.get("cases", DEFAULT_CASES)
         pool.require(isinstance(cases, (list, tuple)) and cases and all(
@@ -241,6 +242,7 @@ class Plan:
             Artifact.parse(config["source"], path.parent), Artifact.parse(config["target"], path.parent), rc,
             scenario, existing, tuple(cases), integer(config.get("objects", 8), 4, "objects"),
             integer(config.get("object_bytes", 2 * 1024 * 1024 + 65536), 2 * 1024 * 1024 + 1, "object_bytes"),
+            integer(config.get("movement_objects", 128), 4, "movement_objects"),
             integer(config.get("timeout_seconds", 240), 1, "timeout_seconds"), tuple(contexts),
         )
 
@@ -518,7 +520,7 @@ def run_case(plan, name, source, target, rc, image, work, evidence, binary_diges
         active_digests = dict.fromkeys(existing, target_digest if upgrade == "fresh" else binary_digests["source"])
         verify_binaries(cluster, active_digests, "source")
         with cluster.s3(existing[0]) as s3:
-            count = max(plan.objects, 128) if rebalance in ("restart", "versions") else plan.objects
+            count = max(plan.objects, plan.movement_objects) if rebalance in ("restart", "versions") else plan.objects
             ledger = seed(s3, count, plan.object_bytes, phases)
         delete_keys = {node: f"rolling-delete/node{node}" for node in existing} if upgrade == "rolling" else {}
         if delete_keys:

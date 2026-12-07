@@ -44,7 +44,7 @@ python3 -B -m scripts.validation_pool.upgrade_expansion \
   --config resolved-upgrade/plan.json --evidence-dir upgrade-evidence
 ```
 
-Repeat `--case` to select individual cases. A custom JSON plan can use a verified local `path` or an immutable HTTPS `url` for either version. Supported formats are `zip`, `tar.gz`, `deb`, and `binary`. Supply the SHA-256 and release version or full source commit. `pools` contains the ordered existing and appended layouts, and `existing_pools` specifies where expansion begins. Set `objects`, `object_bytes`, and `timeout_seconds` for the fixture and recovery window. Use a larger data fixture when a movement finishes before its required crash injection.
+Repeat `--case` to select individual cases. A custom JSON plan can use a verified local `path` or an immutable HTTPS `url` for either version. Supported formats are `zip`, `tar.gz`, `deb`, and `binary`. Supply the SHA-256 and release version or full source commit. `pools` contains the ordered existing and appended layouts, and `existing_pools` specifies where expansion begins. Set `objects`, `object_bytes`, and `timeout_seconds` for the fixture and recovery window. The restart and concurrent version cases also accept `movement_objects`, which defaults to 128. Use a larger data fixture when a movement finishes before the required fault or mutation window.
 
 ## Run Aliyun on demand
 
