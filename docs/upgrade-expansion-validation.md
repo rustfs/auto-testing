@@ -1,8 +1,8 @@
 # Upgrade and expansion validation
 
-Run **RustFS Upgrade and Expansion** in GitHub Actions with `from_version` and `to_version`. Use release tags such as `1.0.0-beta.11` or `1.0.7`. Use `nightly` for the latest successful scheduled main build, `nightly:<run>:<attempt>` for a specific attempt, or `nightly@<40-character-commit>` for an exact main build. The workflow resolves the pair once. Both environments consume the same plan artifact and verify the package bytes before starting a server. The full matrix is the default.
+Run **RustFS Upgrade and Expansion** in GitHub Actions with `from_version` and `to_version`. Use release tags such as `1.0.0-beta.11` or `1.0.7`. Use `nightly` for the latest successful scheduled main build, `nightly:<run>:<attempt>` for a specific attempt, or `nightly@<40-character-commit>` for an exact main build. The workflow resolves the pair and publishes it as `resolved-upgrade`. Reuse that artifact for the separate Aliyun run so both environments verify the same package bytes. The full matrix is the default.
 
-The GitHub-hosted auto-testing job provisions independent loop-backed ext4 drives. The Aliyun job provisions a separate ECS Spot machine and runs the same multi-node fixture there. The processes in each job share one Linux host. The jobs exercise distributed RustFS processes and independent drive filesystems. Cross-machine failure domains need separate fleet coverage.
+The GitHub-hosted auto-testing job provisions independent loop-backed ext4 drives. For an Aliyun run, the existing controller provisions a separate ECS Spot machine and runs the same multi-node fixture there. Each run exercises distributed RustFS processes and independent drive filesystems on a single Linux host. Cross-machine failure domains need separate fleet coverage.
 
 ## Case coverage
 
@@ -36,13 +36,11 @@ python3 -B -m scripts.validation_pool.upgrade_expansion \
 
 Repeat `--case` to select individual cases. A custom JSON plan can use a verified local `path` or an immutable HTTPS `url` for either version. Supported formats are `zip`, `tar.gz`, `deb`, and `binary`. Supply the SHA-256 and release version or full source commit. `pools` contains the ordered existing and appended layouts, and `existing_pools` specifies where expansion begins. Set `objects`, `object_bytes`, and `timeout_seconds` for the fixture and recovery window. Use a larger data fixture when a movement finishes before its required crash injection.
 
-## Enable and run Aliyun
+## Run Aliyun on demand
 
-Configure a trusted Linux or macOS control host as a self-hosted Actions runner with the `rustfs-aliyun-upgrade` label. Install Alibaba Cloud CLI and Session Manager there and configure a dedicated RAM profile. Set the repository variable `ALIYUN_UPGRADE_RUN_CONFIG` to the approved Spot YAML path on that controller. Protect the `rustfs-aliyun-upgrade` environment and runner from untrusted workflows. The cloud job accepts default-branch dispatches.
+On a control host with Alibaba Cloud CLI, Session Manager, and a dedicated RAM profile, download and unpack `resolved-upgrade` from the auto-testing run. If starting from version selectors, run the resolver above once and reuse its output across both environments.
 
-Set explicit hourly and per-run budgets, ECS auto-release deadline, and `run.artifact_transport: public-download` in the Spot config. Allow enough bootstrap time to fetch packages, Docker and the fixture image. The controller checks the estimate, runs ECS DryRun before provisioning, uses temporary outbound access for bootstrap, and removes it before tests. The existing controller retains its cleanup journal and verifies resource release including after a failing test. Keep time between the configured instance deadline and the CI job timeout for recovery and evidence upload.
-
-The same pinned plan can be used from the controller directly.
+Set explicit hourly and per-run budgets, ECS auto-release deadline, and `run.artifact_transport: public-download` in the Spot config. Allow enough bootstrap time to fetch packages, Docker and the fixture image. The controller checks the estimate, runs ECS DryRun before provisioning, uses temporary outbound access for bootstrap, and removes it before tests. It retains its cleanup journal and verifies resource release including after a failing test.
 
 ```sh
 rustfs-spot run --suite upgrade-expansion --topology 1x4 \
@@ -50,4 +48,4 @@ rustfs-spot run --suite upgrade-expansion --topology 1x4 \
   --testing-repo "$PWD" --results-dir aliyun-evidence
 ```
 
-Download `upgrade-auto-testing` and `upgrade-aliyun` from a completed run. Inspect the report and phase receipts for the actual binaries, object populations and failure stage. The ECS controller copies `upgrade-report.json` first and then fetches the compressed phase receipts and logs in `upgrade-evidence.tar.gz`. Check `run-state.json` for resource release. An absent or failing result in either environment leaves the pair unqualified.
+Download `upgrade-auto-testing` from Actions and inspect the separate Aliyun results directory. The report and phase receipts identify the actual binaries, object populations and failure stage. The ECS controller copies `upgrade-report.json` first and then fetches the compressed phase receipts and logs in `upgrade-evidence.tar.gz`. Check `run-state.json` for resource release. An absent or failing result in either environment leaves the pair unqualified.
