@@ -35,6 +35,17 @@ def package_inputs(settings):
     return files
 
 
+def collect_evidence(runner, ssh, scp, target, base):
+    report = runner.logs / "upgrade-report.json"
+    runner.run_command([*scp, f"{target}:{base}/evidence/report.json", str(report)], "upgrade-report-download.log", 20)
+    runner.run_command([*ssh, f"tar -czf {base}/evidence.tar.gz -C {base} evidence"], "upgrade-evidence-pack.log", 45)
+    runner.run_command(
+        [*scp, f"{target}:{base}/evidence.tar.gz", str(runner.logs / "upgrade-evidence.tar.gz")],
+        "upgrade-evidence-download.log", 100,
+    )
+    return report
+
+
 def run_upgrade(runner, ssh, scp, target):
     """Separate time-bounded public bootstrap from private test execution."""
     archive = runner.private / "upgrade-suite.tar.gz"
@@ -70,23 +81,21 @@ def run_upgrade(runner, ssh, scp, target):
         )
         runner.life.journal.save()
 
-    evidence = runner.logs / "upgrade"
     runner.life.state["test"] = "running"
     runner.life.journal.save()
-    download = [*scp, "-r", f"{target}:{base}/evidence", str(evidence)]
     try:
         command = f"set -eu; {entry} --artifact-cache cache --scratch {base} --evidence-dir evidence"
-        runner.run_command([*ssh, command], "upgrade-suite.log", runner.remaining(14400) - 90)
+        runner.run_command([*ssh, command], "upgrade-suite.log", runner.remaining(14400) - 180)
     except Exception:
         try:
-            runner.run_command(download, "upgrade-evidence-download.log", 80)
+            collect_evidence(runner, ssh, scp, target, base)
         except Exception as error:
             runner.life.state["upgrade_evidence_error"] = str(error)
             runner.life.journal.save()
         raise
-    runner.run_command(download, "upgrade-evidence-download.log", 80)
-    report = json.loads((evidence / "report.json").read_text(encoding="utf-8"))
+    report_path = collect_evidence(runner, ssh, scp, target, base)
+    report = json.loads(report_path.read_text(encoding="utf-8"))
     if report.get("pass") is not True or not report.get("cases"):
         raise ValueError("The ECS upgrade suite did not produce passing case evidence.")
-    runner.life.state.update(test="passed", upgrade_report="upgrade/report.json")
+    runner.life.state.update(test="passed", upgrade_report=report_path.name)
     runner.life.journal.save()

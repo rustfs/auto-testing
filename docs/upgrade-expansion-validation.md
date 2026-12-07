@@ -50,4 +50,4 @@ rustfs-spot run --suite upgrade-expansion --topology 1x4 \
   --testing-repo "$PWD" --results-dir aliyun-evidence
 ```
 
-Download `upgrade-auto-testing` and `upgrade-aliyun` from a completed run. Inspect `report.json` and the case phase receipts for the actual binaries, object populations and failure stage. For ECS, also inspect `run-state.json` and the release verification before starting another run. An absent or failing result in either environment leaves the pair unqualified.
+Download `upgrade-auto-testing` and `upgrade-aliyun` from a completed run. Inspect the report and phase receipts for the actual binaries, object populations and failure stage. The ECS controller copies `upgrade-report.json` first and then fetches the compressed phase receipts and logs in `upgrade-evidence.tar.gz`. Check `run-state.json` for resource release. An absent or failing result in either environment leaves the pair unqualified.

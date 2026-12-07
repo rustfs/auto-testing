@@ -17,6 +17,7 @@ from rustfs_spot.lifecycle import RESOURCE
 from rustfs_spot.run import approved_quote, destroy, execute_run
 from rustfs_spot.run_config import check_programs
 from rustfs_spot.topology import parse_topology
+from rustfs_spot.upgrade import collect_evidence
 
 
 REGION = "cn-hongkong"
@@ -336,6 +337,15 @@ class BootstrapTests(unittest.TestCase):
         for invocation in [*upload.call_args_list, launch.call_args]:
             self.assertIn(control_option, invocation.args[0])
             self.assertIn("ProxyCommand=false", invocation.args[0])
+
+    def test_upgrade_evidence_downloads_report_before_archive(self):
+        runner = Mock(logs=Path("output"))
+        report = collect_evidence(runner, ["ssh"], ["scp"], "host", "/suite")
+        self.assertEqual(report, Path("output/upgrade-report.json"))
+        calls = [call.args[0] for call in runner.run_command.call_args_list]
+        self.assertEqual(calls[0][1], "host:/suite/evidence/report.json")
+        self.assertIn("tar -czf", calls[1][1])
+        self.assertEqual(calls[2][1], "host:/suite/evidence.tar.gz")
 
     def test_failed_artifact_download_resets_public_bandwidth(self):
         life = Mock(resources={"instance": "i-1234", "security_group": "sg-1234"}, state={})
