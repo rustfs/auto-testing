@@ -117,7 +117,13 @@ class Features:
         config = cluster.sandbox / "rc-config"
         config.mkdir(exist_ok=True)
         completed = subprocess.run(
-            [str(self.rc), *args], env=os.environ | {"RC_CONFIG_DIR": str(config)},
+            [
+                "docker", "run", "--rm", "--pull=never", "--network", cluster.network,
+                "--user", f"{os.getuid()}:{os.getgid()}",
+                "--mount", f"type=bind,source={self.rc},target=/opt/rc,readonly",
+                "--mount", f"type=bind,source={config},target=/rc-config",
+                "--env", "RC_CONFIG_DIR=/rc-config", "--entrypoint", "/opt/rc", cluster.image, *args,
+            ],
             capture_output=True, text=True, timeout=60, check=False,
         )
         text = (completed.stdout + completed.stderr).replace(cluster.secret, "[REDACTED]")
@@ -137,7 +143,7 @@ class Features:
             if self.replica is not None:
                 aliases.append(("peer", self.replica))
             for name, node in aliases:
-                self._cli(cluster, "alias", "set", name, cluster.endpoint(node),
+                self._cli(cluster, "alias", "set", name, f"http://node{node}:9000",
                           cluster.credentials.access_key, cluster.secret)
         with cluster.s3(source) as s3:
             if self.expiry:

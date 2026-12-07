@@ -12,6 +12,7 @@ from botocore.exceptions import ClientError
 
 from scripts import resolve_upgrade_expansion as resolver
 from scripts.validation_pool.upgrade_expansion import CASES, DEFAULT_CASES, RC_CASES, Artifact, Plan, rolling_delete
+from scripts.validation_pool.upgrade_features import Features
 from scripts.validation_pool.upgrade_integrity import (
     Ledger, METADATA, NIL_UUID, Object, TAGS, Version, verify_object, verify_versions,
 )
@@ -134,3 +135,13 @@ class IntegrityTests(unittest.TestCase):
         self.assertEqual(rolling_delete(cluster, 1, "retained", mixed=True)["status"], 503)
         with self.assertRaises(ClientError):
             rolling_delete(cluster, 1, "retained", mixed=False)
+
+    def test_feature_client_joins_the_servers_network(self):
+        with TemporaryDirectory() as directory:
+            cluster = Mock(sandbox=Path(directory), network="fixture-network", image="fixture-image", secret="secret")
+            with patch("scripts.validation_pool.upgrade_features.subprocess.run") as run:
+                run.return_value = Mock(returncode=0, stdout="", stderr="")
+                Features("tier-hot-rebalance", Path("/test/rc"), 9)._cli(cluster, "alias", "set", "source", "http://node1:9000")
+        command = run.call_args.args[0]
+        self.assertEqual(command[command.index("--network") + 1], "fixture-network")
+        self.assertIn("http://node1:9000", command)

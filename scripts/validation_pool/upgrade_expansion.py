@@ -443,6 +443,8 @@ def run_case(plan, name, source, target, rc, image, work, evidence, binary_diges
             with cluster.s3(existing[0]) as s3:
                 for key in delete_keys.values():
                     _, ledger.plain[pool.BUCKET][key] = put(s3, pool.BUCKET, key, payload(key, 257))
+        if features.peers or features.expiry:
+            ledger.checkpoint(cluster, existing, "source-before-features")
         features.prepare(cluster, existing, ledger, plan.timeout)
         ledger.checkpoint(cluster, existing, "source")
         features.checkpoint(cluster, ledger, "source", plan.timeout)
