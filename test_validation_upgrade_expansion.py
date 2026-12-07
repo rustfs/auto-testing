@@ -14,7 +14,8 @@ from scripts import resolve_upgrade_expansion as resolver
 from scripts.validation_pool.upgrade_expansion import CASES, DEFAULT_CASES, RC_CASES, Artifact, Plan, rolling_delete, run_attempt
 from scripts.validation_pool.upgrade_features import Features
 from scripts.validation_pool.upgrade_integrity import (
-    Ledger, METADATA, NIL_UUID, Object, TAGS, Version, mutate_version_history, verify_object, verify_versions,
+    Ledger, METADATA, NIL_UUID, Object, TAGS, Version, delete_noncurrent_version, overwrite_version, verify_object,
+    verify_versions,
 )
 
 ROOT = Path(__file__).resolve().parent
@@ -156,8 +157,9 @@ class IntegrityTests(unittest.TestCase):
         self.s3.delete_object.side_effect = ClientError({
             "Error": {"Code": "ServiceUnavailable"}, "ResponseMetadata": {"HTTPStatusCode": 503},
         }, "DeleteObject")
+        overwrite_version(self.s3, ledger, "bucket", "key")
         with self.assertRaises(ClientError):
-            mutate_version_history(self.s3, ledger, "bucket", "key", remove_version=True)
+            delete_noncurrent_version(self.s3, ledger, "bucket", "key", "first")
         self.assertEqual([(row.version_id, row.latest) for row in ledger.versions["bucket"]],
                          [("first", False), ("current", False), ("new", True)])
 

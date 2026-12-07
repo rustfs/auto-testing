@@ -386,12 +386,3 @@ def delete_with_marker(s3, ledger, bucket, key):
     require(marker.get("DeleteMarker") is True and marker.get("VersionId"), "Concurrent deletion omitted a marker")
     rows[:] = [replace(row, latest=False) if row.key == key else row for row in rows]
     rows.append(Version(key, marker["VersionId"], True, None))
-
-
-def mutate_version_history(s3, ledger, bucket, key, *, remove_version):
-    prior = [row for row in ledger.versions[bucket] if row.key == key]
-    overwrite_version(s3, ledger, bucket, key)
-    if remove_version:
-        deleted = next(row for row in prior if row.data is not None and not row.latest)
-        delete_noncurrent_version(s3, ledger, bucket, key, deleted.version_id)
-    delete_with_marker(s3, ledger, bucket, key)

@@ -20,8 +20,8 @@ from . import expansion_gate as pool
 from .expansion_disk import capture_object, capture_pools
 from .pool_status import rebalance_active, rebalance_complete
 from .upgrade_integrity import (
-    VERSIONED, WRITE_OPTIONS, Object, complete_upload, expect_absent, mutate_version_history, payload, put,
-    seed, stream_digest, verify_current,
+    VERSIONED, WRITE_OPTIONS, Object, complete_upload, delete_noncurrent_version, delete_with_marker, expect_absent,
+    overwrite_version, payload, put, seed, stream_digest, verify_current,
 )
 from .upgrade_features import Features, ScannerWindowUnavailable, inject_before_expansion, inject_before_upgrade, verify_recovery
 
@@ -447,8 +447,21 @@ def move(cluster, nodes, joining, mode, ledger, timeout, phases):
         operation = start()
         before = pool.wait_for("active movement before version operations", moving, timeout, poll_interval=0.10)
         pool.write_json(cluster.evidence / "rebalance-before-version-operations.json", before)
+        key = "history/2"
+        deleted = next(row for row in ledger.versions[VERSIONED] if row.key == key and row.data is not None and not row.latest)
         with cluster.s3(nodes[-1]) as s3:
-            mutate_version_history(s3, ledger, VERSIONED, "history/2", remove_version=True)
+            actions = (
+                ("rebalance-overwrite", overwrite_version, (key,)),
+                ("rebalance-version-delete", delete_noncurrent_version, (key, deleted.version_id)),
+                ("rebalance-delete-marker", delete_with_marker, ("history/1",)),
+            )
+            for phase, action, args in actions:
+                try:
+                    action(s3, ledger, VERSIONED, *args)
+                except (AssertionError, ClientError) as error:
+                    phases[phase] = {"pass": False, "error": str(error)}
+                else:
+                    phases[phase] = {"pass": True}
         after = moving()
         pool.require(after, "Version operations did not finish during active movement")
         pool.write_json(cluster.evidence / "rebalance-version-window.json", {"before": before, "after": after})
