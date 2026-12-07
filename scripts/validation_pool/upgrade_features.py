@@ -1,5 +1,6 @@
 """Feature workloads and faults that span the upgrade fixture's checkpoints."""
 
+from contextlib import nullcontext
 from dataclasses import dataclass, replace
 from datetime import datetime, timezone
 import os
@@ -9,8 +10,8 @@ from botocore.exceptions import ClientError
 
 from . import expansion_gate as pool
 from .upgrade_integrity import (
-    Version, create_fixture_bucket, delete_noncurrent_version, delete_with_marker, expect_absent, overwrite_version,
-    payload, put, seed_versions, stream_digest, verify_object, verify_versions,
+    Version, create_fixture_bucket, delete_noncurrent_version, delete_with_marker, expect_absent, local_object_reads, overwrite_version,
+    payload, put, seed_versions, stream_digest, verify_object, verify_version_inventory, verify_versions,
 )
 
 EXPIRY_BUCKET = "upgrade-expiry"
@@ -20,6 +21,23 @@ REPL_BUCKET = "upgrade-replication"
 REPL_HISTORY_KEY = "history/2"
 REPL_OUTAGE_KEY = "queued/during-peer-outage"
 TIER_CLASS = "UPGRADEWARM"
+
+
+def marker_read_receipt(s3, operation, key):
+    read = s3.head_object if operation == "HeadObject" else s3.get_object
+    try:
+        reply = read(Bucket=REPL_BUCKET, Key=key)
+    except ClientError as error:
+        reply = error.response
+    metadata = reply["ResponseMetadata"]
+    headers = metadata.get("HTTPHeaders", {})
+    receipt = {"status": metadata["HTTPStatusCode"], "requestId": metadata.get("RequestId"),
+               "code": reply.get("Error", {}).get("Code"),
+               "versionId": reply.get("VersionId") or headers.get("x-amz-version-id"),
+               "deleteMarker": reply.get("DeleteMarker", headers.get("x-amz-delete-marker"))}
+    if "Body" in reply:
+        receipt["size"], receipt["sha256"] = stream_digest(reply)
+    return receipt
 
 
 @dataclass(frozen=True)
@@ -246,18 +264,76 @@ class Features:
         pool.wait_for("tiered fixture objects", ready, timeout, poll_interval=2)
 
     def check_replica(self, cluster, ledger, label, timeout):
+        versions = ledger.versions[REPL_BUCKET]
+
         def exact_replica():
             properties = []
-            with cluster.s3(self.replica) as remote:
+            with cluster.s3(self.replica) as remote, local_object_reads(remote):
                 try:
-                    verify_versions(remote, REPL_BUCKET, ledger.versions[REPL_BUCKET], replica_properties=properties)
-                except AssertionError as error:
-                    pool.write_json(cluster.evidence / f"{label}-replication-retry.json", {"mismatch": str(error)})
+                    verify_versions(remote, REPL_BUCKET, versions, replica_properties=properties)
+                except (AssertionError, ClientError) as error:
+                    if isinstance(error, ClientError) and error.response["ResponseMetadata"]["HTTPStatusCode"] not in (404, 503):
+                        raise
+                    pool.write_json(cluster.evidence / f"{label}-replication-retry.json", {
+                        "targetNode": self.replica, "mismatch": str(error),
+                    })
                     return None
-            return {"versions": len(ledger.versions[REPL_BUCKET]), "propertyMismatches": properties}
+            return {"targetNode": self.replica, "versions": len(versions), "propertyMismatches": properties,
+                    "verifiedObjectsAndVersions": sum(row.data is not None for row in versions)}
 
-        receipt = pool.wait_for("replicated versions and delete markers", exact_replica, timeout, poll_interval=2)
+        try:
+            receipt = pool.wait_for("replicated versions, delete markers, and payloads on the target", exact_replica,
+                                    timeout, poll_interval=2)
+        except AssertionError:
+            self._record_unconverged_payloads(cluster, label, versions)
+            raise
         self._record_replica(cluster, label, receipt)
+
+    def _record_unconverged_payloads(self, cluster, label, versions):
+        checks = []
+        with cluster.s3(self.replica) as remote, local_object_reads(remote):
+            for row in versions:
+                if row.data is None:
+                    continue
+                check = {"key": row.key, "versionId": row.version_id, "propertyMismatches": []}
+                checks.append(check)
+                try:
+                    verify_object(remote, REPL_BUCKET, row.key, row.data, row.version_id,
+                                  replica_properties=check["propertyMismatches"])
+                except Exception as error:
+                    check["error"] = str(error)
+                else:
+                    check.update(size=row.data.size, sha256=row.data.sha256)
+        pool.write_json(cluster.evidence / f"{label}-replication-unconverged-payloads.json", {
+            "targetNode": self.replica, "objects": checks,
+        })
+
+    def _check_source_marker_reads(self, route, cluster, nodes, ledger, label):
+        markers = [row for row in ledger.versions[REPL_BUCKET] if row.latest and row.data is None]
+        receipts, failures = {}, []
+        for node in nodes:
+            checks = receipts[node] = []
+            with cluster.s3(node) as s3:
+                access = local_object_reads(s3) if route == "replication-local-reads" else nullcontext()
+                with access:
+                    for marker in markers:
+                        reads = {"key": marker.key, "expectedMarkerVersionId": marker.version_id}
+                        checks.append(reads)
+                        for operation in ("HeadObject", "GetObject"):
+                            try:
+                                receipt = marker_read_receipt(s3, operation, marker.key)
+                            except Exception as error:
+                                receipt = {"error": str(error)}
+                            reads[operation] = receipt
+                            if receipt.get("status") != 404 or receipt.get("code") == "NoSuchBucket":
+                                observed = receipt.get("error") or f"HTTP {receipt['status']}"
+                                failures.append(f"node{node} {marker.key} {operation}: {observed}")
+        pool.write_json(cluster.evidence / f"{label}-{route}.json", receipts)
+        pool.require(not failures, f"{route}: expected current delete markers to hide objects: {', '.join(failures)}")
+
+    def _check_replication_source(self, cluster, nodes, ledger, label):
+        self._run_feature_phases(label, {"replication-local-reads": True, "replication-proxy-reads": True},
+                                 self._check_source_marker_reads, cluster, nodes, ledger, label)
 
     def _record_replica(self, cluster, label, receipt):
         if receipt["propertyMismatches"]:
@@ -268,14 +344,16 @@ class Features:
             failure["mismatchCounts"][label] = len(receipt["propertyMismatches"])
         pool.write_json(cluster.evidence / f"{label}-replication.json", receipt)
 
-    def checkpoint(self, cluster, ledger, label, timeout):
+    def checkpoint(self, cluster, nodes, ledger, label, timeout):
+        if self.replication:
+            self._check_replication_source(cluster, nodes, ledger, label)
         self._run_feature_phases(
-            label, {"replication": self.replication, "tier": TIER_BUCKET in ledger.lifecycle},
+            label, {"replication-target-convergence": self.replication, "tier": TIER_BUCKET in ledger.lifecycle},
             self._checkpoint, cluster, ledger, label, timeout,
         )
 
     def _checkpoint(self, feature, cluster, ledger, label, timeout):
-        if feature == "replication":
+        if feature == "replication-target-convergence":
             self.check_replica(cluster, ledger, label, timeout)
         else:
             expected = sorted((row.data.size, row.data.sha256) for row in ledger.versions[TIER_BUCKET])
@@ -365,7 +443,7 @@ class Features:
         def readable():
             properties = []
             try:
-                with cluster.s3(self.replica) as s3:
+                with cluster.s3(self.replica) as s3, local_object_reads(s3):
                     verify_object(s3, REPL_BUCKET, queued.key, queued.data, queued.version_id, replica_properties=properties)
             except ClientError as error:
                 if error.response["ResponseMetadata"]["HTTPStatusCode"] != 404:
@@ -377,12 +455,12 @@ class Features:
         receipt = pool.wait_for("full read of the version queued during the peer outage", readable, timeout, poll_interval=2)
         self._record_replica(cluster, "replication-backlog-recovered", receipt)
 
-    def _retry_replica_deletes(self, cluster, nodes, ledger, timeout):
+    def _retry_replica_deletes(self, _feature, cluster, nodes, ledger, timeout):
         def verified_source():
             for node in nodes:
                 try:
                     with cluster.s3(node) as s3:
-                        verify_versions(s3, REPL_BUCKET, ledger.versions[REPL_BUCKET])
+                        verify_version_inventory(s3, REPL_BUCKET, ledger.versions[REPL_BUCKET], key=REPL_HISTORY_KEY)
                 except ClientError as error:
                     if error.response["ResponseMetadata"]["HTTPStatusCode"] != 503:
                         raise
@@ -391,20 +469,22 @@ class Features:
             return None
 
         # A lost response to a marker creation must not produce a second marker.
-        # Reconcile the affected bucket before replaying the remaining requests.
+        # Reconcile the affected key before replaying the remaining requests.
         node = pool.wait_for("source replication inventory before retrying deletes", verified_source, timeout)
         with cluster.s3(node) as s3:
             self._delete_replica_versions(s3, ledger)
-            verify_versions(s3, REPL_BUCKET, ledger.versions[REPL_BUCKET])
+            verify_version_inventory(s3, REPL_BUCKET, ledger.versions[REPL_BUCKET], key=REPL_HISTORY_KEY)
         pool.write_json(cluster.evidence / "replication-delete-retry.json", {"verifiedSourceNode": node})
 
     def _settle(self, feature, cluster, nodes, ledger, timeout):
         if feature == "replication":
             self._run_feature_phases("backlog-read", {"replication": True}, self._verify_replica_backlog,
                                      cluster, ledger, timeout)
-            if self.replica_pending_deletes:
-                self._retry_replica_deletes(cluster, nodes, ledger, timeout)
-            self.check_replica(cluster, ledger, "replication-recovered", timeout)
+            self._run_feature_phases("retry", {"replication-source-delete": bool(self.replica_pending_deletes)},
+                                     self._retry_replica_deletes, cluster, nodes, ledger, timeout)
+            self._check_replication_source(cluster, nodes, ledger, "peer-recovered")
+            self._run_feature_phases("peer-recovered", {"replication-target-convergence": True},
+                                     self._checkpoint, cluster, ledger, "replication-recovered", timeout)
         elif feature == "expiry":
             def expired():
                 with cluster.s3(nodes[0]) as s3:

@@ -21,7 +21,7 @@ from .expansion_disk import capture_object, capture_pools
 from .pool_status import rebalance_active, rebalance_complete
 from .upgrade_integrity import (
     VERSIONED, WRITE_OPTIONS, Object, complete_upload, delete_noncurrent_version, delete_with_marker, expect_absent,
-    overwrite_version, payload, put, seed, stream_digest, verify_current,
+    overwrite_version, payload, put, seed, stream_digest, verify_current, verify_version_inventory,
 )
 from .upgrade_features import Features, ScannerWindowUnavailable, inject_before_expansion, inject_before_upgrade, verify_recovery
 
@@ -384,6 +384,37 @@ def reject_bad_topology(cluster, active, volumes, width, ledger):
     ledger.checkpoint(cluster, active, "after-rejected-expansion")
 
 
+def attempt_rebalance_delete(s3, ledger, action, args, stage, attempts):
+    try:
+        reply = action(s3, ledger, VERSIONED, *args)
+    except ClientError as error:
+        metadata = error.response["ResponseMetadata"]
+        attempts.append({"stage": stage, "status": metadata["HTTPStatusCode"],
+                         "requestId": metadata.get("RequestId"), "code": error.response["Error"]["Code"]})
+        if metadata["HTTPStatusCode"] != 503:
+            raise
+        return False
+    metadata = reply["ResponseMetadata"]
+    attempts.append({"stage": stage, "status": metadata["HTTPStatusCode"], "requestId": metadata.get("RequestId"),
+                     "versionId": reply.get("VersionId"), "deleteMarker": reply.get("DeleteMarker")})
+    return True
+
+
+def retry_rebalance_delete(s3, ledger, action, args, attempts, timeout):
+    def retry():
+        # A delete-marker request without a version ID must be replayed only
+        # when the original request demonstrably left the key unchanged.
+        try:
+            verify_version_inventory(s3, VERSIONED, ledger.versions[VERSIONED], key=args[0])
+        except ClientError as error:
+            if error.response["ResponseMetadata"]["HTTPStatusCode"] != 503:
+                raise
+            return False
+        return attempt_rebalance_delete(s3, ledger, action, args, "after-rebalance", attempts)
+
+    pool.wait_for(f"delete retry for {VERSIONED}/{args[0]} after Rebalance", retry, timeout)
+
+
 def move(cluster, nodes, joining, mode, ledger, timeout, phases):
     coordinator = nodes[0]
     anchor = "before/000"
@@ -449,23 +480,53 @@ def move(cluster, nodes, joining, mode, ledger, timeout, phases):
         pool.write_json(cluster.evidence / "rebalance-before-version-operations.json", before)
         key = "history/2"
         deleted = next(row for row in ledger.versions[VERSIONED] if row.key == key and row.data is not None and not row.latest)
-        with cluster.s3(nodes[-1]) as s3:
-            actions = (
-                ("rebalance-overwrite", overwrite_version, (key,)),
-                ("rebalance-version-delete", delete_noncurrent_version, (key, deleted.version_id)),
-                ("rebalance-delete-marker", delete_with_marker, ("history/1",)),
-            )
-            for phase, action, args in actions:
+        deletes = (
+            ("rebalance-version-delete", delete_noncurrent_version, (key, deleted.version_id)),
+            ("rebalance-delete-marker", delete_with_marker, ("history/1",)),
+        )
+        pending = []
+        receipts = {phase: {"key": args[0], "requestedVersionId": args[1] if len(args) > 1 else None, "attempts": []}
+                    for phase, _, args in deletes}
+        try:
+            with cluster.s3(nodes[-1]) as s3:
                 try:
-                    action(s3, ledger, VERSIONED, *args)
+                    overwrite_version(s3, ledger, VERSIONED, key)
                 except (AssertionError, ClientError) as error:
-                    phases[phase] = {"pass": False, "error": str(error)}
+                    phases["rebalance-overwrite"] = {"pass": False, "error": str(error)}
                 else:
-                    phases[phase] = {"pass": True}
-        after = moving()
-        pool.require(after, "Version operations did not finish during active movement")
-        pool.write_json(cluster.evidence / "rebalance-version-window.json", {"before": before, "after": after})
-        pool.wait_for("rebalance with positive completed movement", lambda: rebalance_complete(status(), operation), timeout)
+                    phases["rebalance-overwrite"] = {"pass": True}
+                for phase, action, args in deletes:
+                    try:
+                        accepted = attempt_rebalance_delete(s3, ledger, action, args, "active-rebalance", receipts[phase]["attempts"])
+                    except (AssertionError, ClientError) as error:
+                        phases[phase] = {"pass": False, "error": str(error)}
+                    else:
+                        if accepted:
+                            phases[phase] = {"pass": True, "retried": False}
+                        else:
+                            pending.append((phase, action, args))
+                            phases[phase] = {"pass": False, "error": "HTTP 503 awaiting verified post-Rebalance retry"}
+            try:
+                after = moving()
+                pool.require(after, "Version operations did not finish during active movement")
+            except AssertionError as error:
+                phases["rebalance-version-window"] = {"pass": False, "error": str(error)}
+            else:
+                phases["rebalance-version-window"] = {"pass": True}
+                pool.write_json(cluster.evidence / "rebalance-version-window.json", {"before": before, "after": after})
+            pool.wait_for("rebalance with positive completed movement", lambda: rebalance_complete(status(), operation), timeout)
+            if pending:
+                ledger.record_checkpoint(cluster, nodes, "rebalance-before-delete-retries", phases)
+                with cluster.s3(nodes[-1]) as s3:
+                    for phase, action, args in pending:
+                        try:
+                            retry_rebalance_delete(s3, ledger, action, args, receipts[phase]["attempts"], timeout)
+                        except (AssertionError, ClientError) as error:
+                            phases[phase] = {"pass": False, "error": str(error), "retried": True}
+                        else:
+                            phases[phase] = {"pass": True, "retried": True}
+        finally:
+            pool.write_json(cluster.evidence / "rebalance-version-deletes.json", receipts)
     else:
         with pool.live_io(cluster, nodes, anchor, ledger.plain[pool.BUCKET][anchor].sha256, "rebalance-traffic") as traffic:
             traffic["begin"] = time.monotonic()
@@ -542,7 +603,7 @@ def run_case(plan, name, source, target, rc, image, work, evidence, binary_diges
         if not defer_tier:
             features.activate_tier(cluster, existing[0], ledger, plan.timeout, "source")
         ledger.checkpoint(cluster, existing, "source")
-        features.checkpoint(cluster, ledger, "source", plan.timeout)
+        features.checkpoint(cluster, existing, ledger, "source", plan.timeout)
         stable_keys = tuple(key for key in ledger.plain[pool.BUCKET] if key.startswith("before/"))
         source_allocations = allocations[:plan.existing_pools]
         original_formats, original_locations = placements(cluster, source_allocations, stable_keys, "source")
@@ -604,7 +665,7 @@ def run_case(plan, name, source, target, rc, image, work, evidence, binary_diges
             phases["current"] = "bucket-metadata-after-upgrade"
             refresh_bucket_metadata(cluster, active, ledger)
             phases["bucket-metadata-after-upgrade"] = {"pass": True}
-        features.checkpoint(cluster, ledger, "target-original-layout", plan.timeout)
+        features.checkpoint(cluster, existing, ledger, "target-original-layout", plan.timeout)
         phases["current"] = "pre-expansion-fault"
         try:
             fault = inject_before_expansion(cluster, active, name, ledger, plan.timeout, phases)
@@ -624,7 +685,7 @@ def run_case(plan, name, source, target, rc, image, work, evidence, binary_diges
             formats, located = placements(cluster, allocations[:index + 1], stable_keys, f"expand-p{index + 1}")
             pool.require(formats[:plan.existing_pools] == original_formats, "Expansion changed original disk identities")
             pool.require(located == original_locations, "Expansion moved historical data before Rebalance")
-            features.checkpoint(cluster, ledger, f"expand-p{index + 1}", plan.timeout)
+            features.checkpoint(cluster, active, ledger, f"expand-p{index + 1}", plan.timeout)
 
         phases["current"] = "post-expansion-heal"
         if fault and fault.kind == "heal":
@@ -668,7 +729,7 @@ def run_case(plan, name, source, target, rc, image, work, evidence, binary_diges
             if expansion != "none":
                 verify_rebalance_idle(cluster, active, "without-rebalance")
         ledger.record_checkpoint(cluster, active, "background-settled", phases)
-        features.checkpoint(cluster, ledger, "background-settled", plan.timeout)
+        features.checkpoint(cluster, active, ledger, "background-settled", plan.timeout)
 
         phases["current"] = "full-restart"
         cluster.stop(active)
@@ -676,7 +737,7 @@ def run_case(plan, name, source, target, rc, image, work, evidence, binary_diges
         cluster.wait_ready(active)
         verify_binaries(cluster, active_digests, "full-restart")
         ledger.record_checkpoint(cluster, active, "full-restart", phases)
-        features.checkpoint(cluster, ledger, "full-restart", plan.timeout)
+        features.checkpoint(cluster, active, ledger, "full-restart", plan.timeout)
         final_formats, final_locations = placements(cluster, allocations, stable_keys, "full-restart")
         pool.require(final_formats == formats, "Restart changed persisted disk or pool identity")
         if rebalance == "none":

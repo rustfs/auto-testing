@@ -8,13 +8,18 @@ from tempfile import TemporaryDirectory
 import unittest
 from unittest.mock import Mock, patch
 
+from botocore.awsrequest import AWSRequest
+
 from botocore.exceptions import ClientError
 
 from scripts import resolve_upgrade_expansion as resolver
-from scripts.validation_pool.upgrade_expansion import CASES, DEFAULT_CASES, RC_CASES, Artifact, Plan, rolling_delete, run_attempt
-from scripts.validation_pool.upgrade_features import Features
+from scripts.validation_pool.upgrade_expansion import (
+    CASES, DEFAULT_CASES, RC_CASES, Artifact, Plan, attempt_rebalance_delete, retry_rebalance_delete, rolling_delete, run_attempt,
+)
+from scripts.validation_pool.upgrade_features import Features, REPL_BUCKET
 from scripts.validation_pool.upgrade_integrity import (
-    Ledger, METADATA, NIL_UUID, Object, TAGS, Version, delete_noncurrent_version, overwrite_version, verify_object,
+    Ledger, METADATA, NIL_UUID, Object, TAGS, VERSIONED, Version, delete_noncurrent_version, delete_with_marker,
+    local_object_reads, overwrite_version, verify_object,
     verify_versions,
 )
 
@@ -210,6 +215,88 @@ class IntegrityTests(unittest.TestCase):
         self.assertEqual(rolling_delete(cluster, 1, "retained", mixed=True)["status"], 503)
         with self.assertRaises(ClientError):
             rolling_delete(cluster, 1, "retained", mixed=False)
+
+    def test_rebalance_503_delete_retries_the_exact_version_after_inventory_check(self):
+        old = Version("key", "old", False, self.item)
+        current = Version("key", "current", True, self.item)
+        ledger = Ledger(versions={VERSIONED: [old, current]})
+        self.s3.delete_object.side_effect = [
+            ClientError({"ResponseMetadata": {"HTTPStatusCode": 503}, "Error": {"Code": "SlowDown"}}, "DeleteObject"),
+            {"ResponseMetadata": {"HTTPStatusCode": 204}, "VersionId": "old"},
+        ]
+        self.s3.get_paginator.return_value.paginate.return_value = [{"Versions": [
+            {"Key": row.key, "VersionId": row.version_id, "IsLatest": row.latest, "Size": row.data.size}
+            for row in (old, current)
+        ]}]
+        attempts = []
+        self.assertFalse(attempt_rebalance_delete(self.s3, ledger, delete_noncurrent_version, ("key", "old"),
+                                                  "active-rebalance", attempts))
+        self.assertEqual(ledger.versions[VERSIONED], [old, current])
+        retry_rebalance_delete(self.s3, ledger, delete_noncurrent_version, ("key", "old"), attempts, 0)
+        self.assertEqual(ledger.versions[VERSIONED], [current])
+        self.assertEqual([(row["stage"], row["status"]) for row in attempts],
+                         [("active-rebalance", 503), ("after-rebalance", 204)])
+        self.assertTrue(all(call.kwargs["VersionId"] == "old" for call in self.s3.delete_object.call_args_list))
+
+    def test_marker_is_not_replayed_if_inventory_shows_a_commit_after_503(self):
+        ledger = Ledger(versions={VERSIONED: [Version("key", "current", True, self.item)]})
+        self.s3.get_paginator.return_value.paginate.return_value = [{
+            "Versions": [{"Key": "key", "VersionId": "current", "IsLatest": False, "Size": self.item.size}],
+            "DeleteMarkers": [{"Key": "key", "VersionId": "committed", "IsLatest": True}],
+        }]
+        with self.assertRaisesRegex(AssertionError, "inventory differs"):
+            retry_rebalance_delete(self.s3, ledger, delete_with_marker, ("key",), [], 0)
+        self.s3.delete_object.assert_not_called()
+
+    def test_local_read_header_is_signed_only_for_the_scoped_get_and_head(self):
+        request = AWSRequest(method="GET", url="https://test.invalid/bucket/key")
+        with self.assertRaisesRegex(RuntimeError, "test"):
+            with local_object_reads(self.s3):
+                registrations = self.s3.meta.events.register.call_args_list
+                self.assertEqual([call.args[0] for call in registrations],
+                                 ["before-sign.s3.HeadObject", "before-sign.s3.GetObject"])
+                registrations[1].args[1](request)
+                self.assertEqual(request.headers["x-rustfs-source-proxy-request"], "false")
+                raise RuntimeError("test")
+        self.assertEqual(self.s3.meta.events.unregister.call_args_list, registrations)
+
+    def test_source_proxy_failure_preserves_local_and_target_checks(self):
+        phases = {}
+        features = Features("replication-cold-no-rebalance", None, 5, phases)
+        ledger = Ledger(versions={REPL_BUCKET: [Version("key", "marker", True, None)]})
+        cluster = Mock()
+        cluster.s3.return_value = nullcontext(self.s3)
+        missing = ClientError({"ResponseMetadata": {"HTTPStatusCode": 404}, "Error": {"Code": "NoSuchKey"}}, "read")
+        self.s3.head_object.side_effect = [missing, missing]
+        self.s3.get_object.side_effect = [missing, {"ResponseMetadata": {"HTTPStatusCode": 200}, "Body": BytesIO(self.data)}]
+        with TemporaryDirectory() as directory:
+            cluster.evidence = Path(directory)
+            with patch.object(features, "check_replica") as target:
+                features.checkpoint(cluster, (1,), ledger, "restart", 0)
+                target.assert_called_once_with(cluster, ledger, "restart", 0)
+            receipt = json.loads((cluster.evidence / "restart-replication-proxy-reads.json").read_text())["1"][0]
+        self.assertTrue(phases["replication-local-reads-restart"]["pass"])
+        self.assertFalse(phases["replication-proxy-reads-restart"]["pass"])
+        self.assertTrue(phases["replication-target-convergence-restart"]["pass"])
+        self.assertEqual(receipt["GetObject"]["sha256"], self.item.sha256)
+
+    def test_target_inventory_failure_retains_exact_version_readbacks(self):
+        features = Features("replication-cold-no-rebalance", None, 5, {})
+        ledger = Ledger(versions={REPL_BUCKET: [Version("key", "version", True, self.item)]})
+        cluster = Mock()
+        cluster.s3.return_value = nullcontext(self.s3)
+        self.s3.get_paginator.return_value.paginate.return_value = [{}]
+        self.s3.get_object.side_effect = [
+            {"Body": BytesIO(self.data)}, {"Body": BytesIO(self.data[1:64]), "ContentRange": "bytes 1-63/100",
+                                         "ResponseMetadata": {"HTTPStatusCode": 206}},
+        ]
+        with TemporaryDirectory() as directory:
+            cluster.evidence = Path(directory)
+            with self.assertRaisesRegex(AssertionError, "Timed out"):
+                features.check_replica(cluster, ledger, "target", 0)
+            receipt = json.loads((cluster.evidence / "target-replication-unconverged-payloads.json").read_text())
+        self.assertEqual(receipt["objects"][0]["sha256"], self.item.sha256)
+        self.assertEqual(self.s3.get_object.call_count, 2)
 
     def test_feature_client_joins_the_servers_network(self):
         with TemporaryDirectory() as directory:

@@ -1,7 +1,7 @@
 """S3 integrity ledger shared by every upgrade and expansion checkpoint."""
 
 from collections import Counter
-from contextlib import closing
+from contextlib import closing, contextmanager, nullcontext
 from dataclasses import asdict, dataclass, field, replace
 import hashlib
 import json
@@ -106,9 +106,25 @@ def verify_object(s3, bucket, key, expected, version=None, *, tags=True, replica
         require(observed_tags == TAGS, f"{bucket}/{key}@{version}: tags differ")
 
 
-def list_pages(s3, operation, bucket, expected_count):
+@contextmanager
+def local_object_reads(s3):
+    # RustFS treats the presence of this signed header as a request to skip read proxying.
+    def disable_proxy(request, **_):
+        request.headers["x-rustfs-source-proxy-request"] = "false"
+
+    events = ("before-sign.s3.HeadObject", "before-sign.s3.GetObject")
+    for event in events:
+        s3.meta.events.register(event, disable_proxy)
+    try:
+        yield
+    finally:
+        for event in events:
+            s3.meta.events.unregister(event, disable_proxy)
+
+
+def list_pages(s3, operation, bucket, expected_count, **params):
     for ordinal, page in enumerate(
-        s3.get_paginator(operation).paginate(Bucket=bucket, PaginationConfig={"PageSize": 2}),
+        s3.get_paginator(operation).paginate(Bucket=bucket, PaginationConfig={"PageSize": 2}, **params),
         start=1,
     ):
         require(ordinal <= expected_count + 1, f"{bucket}: excessive pages for {operation}")
@@ -144,7 +160,8 @@ class Ledger:
                 s3.get_bucket_versioning(Bucket=bucket).get("Status") == self.versioning[bucket],
                 f"{bucket}: versioning status differs",
             )
-            aliases = verify_versions(s3, bucket, versions)
+            with local_object_reads(s3) if bucket in self.replication else nullcontext():
+                aliases = verify_versions(s3, bucket, versions)
             if aliases and version_aliases is not None:
                 version_aliases[bucket] = aliases
             verified += sum(version.data is not None for version in versions)
@@ -222,27 +239,36 @@ def verify_current(s3, bucket, records, *, read=True, optional=None):
     return len(selected)
 
 
-def verify_versions(s3, bucket, versions, *, replica_properties=None):
+def verify_version_inventory(s3, bucket, versions, *, key=None):
     actual = []
     aliases = {}
-    for page in list_pages(s3, "list_object_versions", bucket, len(versions)):
+    selected = versions if key is None else [row for row in versions if row.key == key]
+    params = {} if key is None else {"Prefix": key}
+    for page in list_pages(s3, "list_object_versions", bucket, len(versions), **params):
         for field, marker in (("Versions", False), ("DeleteMarkers", True)):
             for row in page.get(field, []):
-                key, version = row["Key"], row["VersionId"]
+                name, version = row["Key"], row["VersionId"]
+                if key is not None and name != key:
+                    continue
                 if version == NIL_UUID:
                     # Older servers serialize a null version as the nil UUID.
-                    aliases[key] = version
+                    aliases[name] = version
                     version = "null"
-                actual.append((key, version, row["IsLatest"], marker, row.get("Size")))
+                actual.append((name, version, row["IsLatest"], marker, row.get("Size")))
     expected = Counter(
         (row.key, row.version_id, row.latest, row.data is None, row.data.size if row.data else None)
-        for row in versions
+        for row in selected
     )
     observed = Counter(actual)
     if observed != expected:
         missing = list((expected - observed).elements())[:12]
         unexpected = list((observed - expected).elements())[:12]
         raise AssertionError(f"{bucket}: version or delete-marker inventory differs. Missing {missing!r}. Unexpected {unexpected!r}.")
+    return aliases
+
+
+def verify_versions(s3, bucket, versions, *, replica_properties=None):
+    aliases = verify_version_inventory(s3, bucket, versions)
     current = {row.key: row.data for row in versions if row.latest and row.data is not None}
     verify_current(s3, bucket, current, read=False)
     for row in versions:
@@ -376,8 +402,9 @@ def overwrite_version(s3, ledger, bucket, key):
 def delete_noncurrent_version(s3, ledger, bucket, key, version):
     rows = ledger.versions[bucket]
     row = next(row for row in rows if row.key == key and row.version_id == version and not row.latest)
-    s3.delete_object(Bucket=bucket, Key=key, VersionId=version)
+    reply = s3.delete_object(Bucket=bucket, Key=key, VersionId=version)
     rows.remove(row)
+    return reply
 
 
 def delete_with_marker(s3, ledger, bucket, key):
@@ -386,3 +413,4 @@ def delete_with_marker(s3, ledger, bucket, key):
     require(marker.get("DeleteMarker") is True and marker.get("VersionId"), "Concurrent deletion omitted a marker")
     rows[:] = [replace(row, latest=False) if row.key == key else row for row in rows]
     rows.append(Version(key, marker["VersionId"], True, None))
+    return marker
