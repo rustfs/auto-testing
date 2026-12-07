@@ -82,7 +82,9 @@ def main(argv=None):
         plan["cases"] = list(FULL_CASES)
         plan["rc"] = release(f"v{CLI_VERSION}", "rustfs/cli")
     elif args.coverage == "legacy-admin-admission":
-        plan["cases"] = [args.coverage]
+        from .validation_pool.upgrade_admin_admission import LEGACY_MANAGEMENT_CASES
+
+        plan["cases"] = list(LEGACY_MANAGEMENT_CASES)
         plan["contexts"] = ["original"]
     (args.output_dir / "plan.json").write_text(json.dumps(plan, indent=2) + "\n", encoding="utf-8")
     return 0

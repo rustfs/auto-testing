@@ -13,8 +13,9 @@ from botocore.awsrequest import AWSRequest
 from botocore.exceptions import ClientError
 
 from scripts import resolve_upgrade_expansion as resolver
+from scripts.validation_pool import upgrade_admin_admission
 from scripts.validation_pool.upgrade_admin_admission import (
-    ADMIN_ADMISSION_CASE, INTEGRITY_BUCKET, MIGRATED_KEY, SOURCE_KEY, AdminAdmission,
+    ADMIN_ADMISSION_CASE, INTEGRITY_BUCKET, LEGACY_DECOMMISSION_CASE, MIGRATED_KEY, SOURCE_KEY, AdminAdmission,
 )
 from scripts.validation_pool.upgrade_expansion import (
     CASES, DEFAULT_CASES, FULL_CASES, RC_CASES, Artifact, Plan, attempt_rebalance_delete, exercise_multipart_fence,
@@ -63,10 +64,10 @@ class PlanTests(unittest.TestCase):
             companion = json.loads((Path(directory) / f"{ADMIN_ADMISSION_CASE}/plan.json").read_text())
         self.assertEqual(full["cases"], list(FULL_CASES))
         self.assertEqual(full["rc"], release.return_value)
-        self.assertNotIn(ADMIN_ADMISSION_CASE, full["cases"])
-        self.assertEqual(companion["cases"], [ADMIN_ADMISSION_CASE])
+        self.assertTrue({ADMIN_ADMISSION_CASE, LEGACY_DECOMMISSION_CASE}.isdisjoint(full["cases"]))
+        self.assertEqual(companion["cases"], [ADMIN_ADMISSION_CASE, LEGACY_DECOMMISSION_CASE])
         self.assertEqual(companion["contexts"], ["original"])
-        self.assertNotIn(ADMIN_ADMISSION_CASE, RC_CASES)
+        self.assertTrue({ADMIN_ADMISSION_CASE, LEGACY_DECOMMISSION_CASE}.isdisjoint(RC_CASES))
         release.assert_called_once()
 
     def test_each_feature_has_an_independent_no_rebalance_case(self):
@@ -130,6 +131,38 @@ class PlanTests(unittest.TestCase):
 
 
 class AdminAdmissionTests(unittest.TestCase):
+    def test_decommission_rejection_keeps_old_pool_and_checks_all_readbacks(self):
+        with TemporaryDirectory() as directory:
+            root = Path(directory)
+            cluster = Mock(node_drives={1: (1,), 2: (1,)}, evidence=root)
+            cluster.data.side_effect = lambda node: root / f"node{node}"
+            cluster.admin.return_value = (500, {"message": "missing bucket incarnation"})
+            for bucket in (VERSIONED, INTEGRITY_BUCKET):
+                metadata = cluster.data(1) / "rustfs1/.rustfs.sys/buckets" / bucket / ".metadata.bin/xl.meta"
+                metadata.parent.mkdir(parents=True)
+                metadata.write_bytes(b"source fixture")
+            ledger = Mock(uploads={})
+            admission = AdminAdmission(cluster, (1,), ledger, 1, case=LEGACY_DECOMMISSION_CASE)
+            phases = {}
+            nodes = (1, 2)
+            with (
+                patch.object(upgrade_admin_admission, "complete_upload"),
+                patch.object(upgrade_admin_admission, "capture_pools"),
+                patch.object(upgrade_admin_admission, "capture_object", return_value={"poolIndex": 0}),
+                patch.object(upgrade_admin_admission, "wait_fixture_write_quorum"),
+            ):
+                result = admission.run_decommission(nodes, [None, None], ["source", "destination"], phases)
+
+            self.assertFalse(phases["decommission-move"]["pass"])
+            self.assertIn("HTTP 500", phases["decommission-move"]["error"])
+            self.assertEqual(result["poolCount"], 2)
+            cluster.stage.assert_not_called()
+            cluster.start.assert_called_once_with(nodes)
+            self.assertEqual(
+                [record.args[1:3] for record in ledger.record_checkpoint.call_args_list],
+                [(nodes, "decommission-before"), (nodes, "decommission-after"), (nodes, "decommission-restart")],
+            )
+
     def test_completed_job_with_a_failed_item_cannot_claim_a_migrated_object(self):
         identity = "0547eb4b-afce-4bc8-a023-fd7905956fff"
         job = "697cd6f7-c253-4f58-b4d0-522a7ed3562c"

@@ -6,10 +6,14 @@ from urllib.parse import urlencode
 from uuid import UUID
 
 from . import expansion_gate as pool
-from .upgrade_integrity import VERSIONED, create_fixture_bucket, payload, put
+from .expansion_disk import capture_object, capture_pools
+from .pool_status import decommission_complete
+from .upgrade_integrity import VERSIONED, complete_upload, create_fixture_bucket, payload, put, wait_fixture_write_quorum
 
 
 ADMIN_ADMISSION_CASE = "legacy-admin-admission"
+LEGACY_DECOMMISSION_CASE = "legacy-decommission"
+LEGACY_MANAGEMENT_CASES = (ADMIN_ADMISSION_CASE, LEGACY_DECOMMISSION_CASE)
 INTEGRITY_BUCKET = "upgrade-integrity"
 SOURCE_KEY = "source"
 MIGRATED_KEY = "migrated"
@@ -21,12 +25,25 @@ def seed_integrity_source(s3, ledger, phases, *, node):
     ledger.plain[INTEGRITY_BUCKET] = {SOURCE_KEY: expected}
 
 
+def bucket_metadata_on_disk(cluster, nodes, name):
+    observed = {VERSIONED: {}, INTEGRITY_BUCKET: {}}
+    for node in nodes:
+        for drive in cluster.node_drives[node]:
+            root = cluster.data(node) / f"rustfs{drive}" / ".rustfs.sys" / "buckets"
+            for bucket in observed:
+                metadata = root / bucket / name / "xl.meta"
+                if metadata.is_file():
+                    observed[bucket][f"node{node}/drive{drive}"] = pool.sha256(metadata)
+    return observed
+
+
 class AdminAdmission:
-    def __init__(self, cluster, nodes, ledger, timeout):
+    def __init__(self, cluster, nodes, ledger, timeout, *, case=ADMIN_ADMISSION_CASE):
         self.cluster = cluster
         self.nodes = nodes
         self.ledger = ledger
         self.timeout = timeout
+        self.case = case
         self.receipts = {
             "sourceMetadata": self.metadata_on_disk(".metadata.bin"),
             "sourceSidecars": self.metadata_on_disk(".bucket-incarnation"),
@@ -35,16 +52,8 @@ class AdminAdmission:
         self.initial_incarnations = {}
         self.incarnations = {}
 
-    def metadata_on_disk(self, name):
-        observed = {VERSIONED: {}, INTEGRITY_BUCKET: {}}
-        for node in self.nodes:
-            for drive in self.cluster.node_drives[node]:
-                root = self.cluster.data(node) / f"rustfs{drive}" / ".rustfs.sys" / "buckets"
-                for bucket in observed:
-                    metadata = root / bucket / name / "xl.meta"
-                    if metadata.is_file():
-                        observed[bucket][f"node{node}/drive{drive}"] = pool.sha256(metadata)
-        return observed
+    def metadata_on_disk(self, name, *, nodes=None):
+        return bucket_metadata_on_disk(self.cluster, self.nodes if nodes is None else nodes, name)
 
     def admin(self, label, method, path, body=None, *, node=None):
         request_node = self.nodes[0] if node is None else node
@@ -85,16 +94,17 @@ class AdminAdmission:
             f"{label}: heal did not complete with full coverage",
         )
 
-    def incarnation_from_inventory(self, bucket, phase):
+    def incarnation_from_inventory(self, bucket, phase, *, nodes=None):
         path = f"/integrity/{bucket}/inventory?limit=1"
+        nodes = self.nodes if nodes is None else nodes
         observed = {}
-        for node in self.nodes:
+        for node in nodes:
             report = self.json(f"{phase}-{bucket}-node{node}", "GET", path, node=node)
             identity = UUID(report["bucket_incarnation"])
             pool.require(identity.int != 0, f"{bucket} on node{node}: nil bucket incarnation")
             observed[node] = str(identity)
         pool.require(len(set(observed.values())) == 1, f"{bucket}: nodes disagree on the bucket incarnation")
-        return observed[self.nodes[0]]
+        return observed[nodes[0]]
 
     def inventory(self, bucket):
         if self.receipts["beforeOperations"][bucket]:
@@ -164,7 +174,7 @@ class AdminAdmission:
             "Restart verification requires both admitted identities and a completed Integrity migration",
         )
 
-    def record_phase(self, phases, label, operation):
+    def record_phase(self, phases, label, operation, *, nodes=None):
         try:
             operation()
         except Exception as error:
@@ -172,20 +182,19 @@ class AdminAdmission:
         else:
             phases[label] = {"pass": True}
         finally:
-            self.receipts.setdefault("sidecarsAfter", {})[label] = self.metadata_on_disk(".bucket-incarnation")
-            pool.write_json(self.cluster.evidence / "legacy-admin-admission.json", self.receipts)
+            self.receipts.setdefault("sidecarsAfter", {})[label] = self.metadata_on_disk(".bucket-incarnation", nodes=nodes)
+            pool.write_json(self.cluster.evidence / f"{self.case}.json", self.receipts)
+
+    def verify_original_disk(self):
+        self.receipts["beforeOperations"] = self.metadata_on_disk(".bucket-incarnation")
+        for bucket in (VERSIONED, INTEGRITY_BUCKET):
+            pool.require(self.receipts["sourceMetadata"][bucket], f"{bucket}: source metadata fixture is missing")
+            pool.require(
+                bool(self.receipts["sourceSidecars"][bucket]) == bool(self.receipts["beforeOperations"][bucket]),
+                f"{bucket}: sidecar presence changed before the management probe",
+            )
 
     def run(self, phases):
-        self.receipts["beforeOperations"] = self.metadata_on_disk(".bucket-incarnation")
-
-        def original_disk_state():
-            for bucket in (VERSIONED, INTEGRITY_BUCKET):
-                pool.require(self.receipts["sourceMetadata"][bucket], f"{bucket}: source metadata fixture is missing")
-                pool.require(
-                    bool(self.receipts["sourceSidecars"][bucket]) == bool(self.receipts["beforeOperations"][bucket]),
-                    f"{bucket}: sidecar presence changed before the management probe",
-                )
-
         def preserve_sidecars(operation):
             try:
                 operation()
@@ -195,7 +204,7 @@ class AdminAdmission:
                     "Read-only management changed sidecars",
                 )
 
-        self.record_phase(phases, "admin-source-disk-state", original_disk_state)
+        self.record_phase(phases, "admin-source-disk-state", self.verify_original_disk)
         for label, operation in (
             ("admin-heal-dry-run", lambda: preserve_sidecars(lambda: self.heal(dry_run=True))),
             ("admin-inventory-versioned", lambda: preserve_sidecars(lambda: self.inventory(VERSIONED))),
@@ -205,3 +214,80 @@ class AdminAdmission:
         ):
             self.record_phase(phases, label, operation)
             self.ledger.record_checkpoint(self.cluster, self.nodes, f"{label}-readback", phases)
+
+    def run_decommission(self, nodes, allocations, volumes, phases):
+        cluster = self.cluster
+        ledger = self.ledger
+        roots = cluster.disk_roots(allocations)
+        buckets = (VERSIONED, INTEGRITY_BUCKET)
+        anchors = ((pool.BUCKET, "before/000"), (VERSIONED, "history/0"), (INTEGRITY_BUCKET, SOURCE_KEY))
+
+        def locations():
+            formats = capture_pools(roots)
+            return {
+                f"{bucket}/{key}": capture_object(roots, bucket, key, formats=formats)["poolIndex"]
+                for bucket, key in anchors
+            }
+
+        def finish_original_upload():
+            with cluster.s3(self.nodes[0]) as s3:
+                complete_upload(s3, ledger)
+
+        def move():
+            pool.require(not ledger.uploads, "Finish the fixture upload before decommission begins")
+            before = self.receipts["placementBefore"] = locations()
+            pool.require(all(index == 0 for index in before.values()), "An original object is missing from the source pool")
+            for bucket in buckets:
+                if self.receipts["beforeOperations"][bucket]:
+                    self.initial_incarnations[bucket] = self.incarnation_from_inventory(bucket, "before-decommission", nodes=nodes)
+            wait_fixture_write_quorum(cluster, nodes, "pre-decommission")
+            status, _ = self.admin("start-decommission", "POST", "/pools/decommission?pool=0&by-id=true")
+            pool.require(status == 200, f"First decommission request returned HTTP {status}")
+            ledger.record_checkpoint(cluster, nodes, "decommission-admitted", phases)
+
+            def settled():
+                complete = []
+                for node in nodes:
+                    report = self.json(f"decommission-status-node{node}", "GET", "/decommission/status", node=node)
+                    complete.append(decommission_complete(report, 0))
+                return all(complete)
+
+            pool.wait_for("Decommission with nonzero completed movement", settled, self.timeout)
+            after = self.receipts["placementAfter"] = locations()
+            pool.require(all(index > 0 for index in after.values()), "An original object retains source pool metadata or shards")
+            sidecars = self.metadata_on_disk(".bucket-incarnation", nodes=nodes)
+            for bucket in buckets:
+                identity = self.incarnation_from_inventory(bucket, "after-decommission", nodes=nodes)
+                pool.require(self.initial_incarnations.get(bucket, identity) == identity, f"{bucket}: bucket identity changed")
+                pool.require(sidecars[bucket], f"{bucket}: decommission left no durable sidecar")
+                self.incarnations[bucket] = identity
+
+        self.record_phase(phases, "decommission-source-disk-state", self.verify_original_disk)
+        self.record_phase(phases, "decommission-old-upload", finish_original_upload)
+        ledger.record_checkpoint(cluster, nodes, "decommission-before", phases)
+        self.record_phase(phases, "decommission-move", move, nodes=nodes)
+        ledger.record_checkpoint(cluster, nodes, "decommission-after", phases)
+
+        moved = phases["decommission-move"]["pass"]
+        remaining = tuple(node for node in nodes if node not in self.nodes) if moved else nodes
+        cluster.stop(nodes)
+        if moved:
+            profiles = tuple(profile for _, profile in allocations[1:])
+            retained_volumes = " ".join(volumes[1:])
+            cluster.stage(remaining, retained_volumes, profiles[0].stripe_width, profiles[0].parity)
+        cluster.start(remaining)
+        cluster.wait_ready(remaining)
+        ledger.record_checkpoint(cluster, remaining, "decommission-restart", phases)
+        if moved:
+            def verify_retirement():
+                pool.geometry(cluster, remaining, profiles, "decommission-retired", retained_volumes)
+                for bucket in buckets:
+                    actual = self.incarnation_from_inventory(bucket, "retired", nodes=remaining)
+                    pool.require(actual == self.incarnations[bucket], f"{bucket}: retired topology changed the bucket identity")
+                with cluster.s3(remaining[0]) as s3:
+                    key = "after-retirement/new-write"
+                    _, ledger.plain[pool.BUCKET][key] = put(s3, pool.BUCKET, key, payload(key, 2049))
+
+            self.record_phase(phases, "decommission-retirement", verify_retirement, nodes=remaining)
+            ledger.record_checkpoint(cluster, remaining, "decommission-retirement-readback", phases)
+        return {"rebalanceId": None, "nodeCount": len(remaining), "poolCount": len(allocations) - int(moved)}
