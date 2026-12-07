@@ -14,7 +14,7 @@ from scripts import resolve_upgrade_expansion as resolver
 from scripts.validation_pool.upgrade_expansion import CASES, DEFAULT_CASES, RC_CASES, Artifact, Plan, rolling_delete, run_attempt
 from scripts.validation_pool.upgrade_features import Features
 from scripts.validation_pool.upgrade_integrity import (
-    Ledger, METADATA, NIL_UUID, Object, TAGS, Version, verify_object, verify_versions,
+    Ledger, METADATA, NIL_UUID, Object, TAGS, Version, mutate_version_history, verify_object, verify_versions,
 )
 
 ROOT = Path(__file__).resolve().parent
@@ -123,15 +123,20 @@ class IntegrityTests(unittest.TestCase):
         with self.assertRaisesRegex(AssertionError, "full GET differs"):
             verify_object(self.s3, "bucket", "key", self.item)
 
-    def test_replica_reports_extra_crc32_after_payload_and_tag_checks(self):
+    def test_replica_reports_extra_crc32_and_missing_tags_after_payload_checks(self):
         self.s3.head_object.return_value["Metadata"] = METADATA | {"crc32": "test-value"}
         self.s3.get_object.side_effect = lambda **kwargs: (
             {"Body": BytesIO(self.data[1:64]), "ContentRange": "bytes 1-63/100",
              "ResponseMetadata": {"HTTPStatusCode": 206}} if "Range" in kwargs else {"Body": BytesIO(self.data)}
         )
+        self.s3.get_object_tagging.return_value = {"TagSet": []}
         observed = []
-        verify_object(self.s3, "bucket", "key", self.item, "version", replica_metadata=observed)
-        self.assertEqual(observed, [{"key": "key", "versionId": "version", "extraKey": "crc32"}])
+        verify_object(self.s3, "bucket", "key", self.item, "version", replica_properties=observed)
+        self.assertEqual(observed, [
+            {"key": "key", "versionId": "version", "property": "metadata", "metadataKeys": ["crc32", "fixture"],
+             "fixtureValueMatches": True, "contentTypeMatches": True},
+            {"key": "key", "versionId": "version", "property": "tags", "tagKeys": []},
+        ])
         self.s3.get_object_tagging.assert_called_once()
         with self.assertRaisesRegex(AssertionError, "metadata differs"):
             verify_object(self.s3, "bucket", "key", self.item, "version")
@@ -142,6 +147,19 @@ class IntegrityTests(unittest.TestCase):
         with self.assertRaisesRegex(AssertionError, "inventory differs"):
             verify_versions(self.s3, "bucket", [Version("key", "id", True, self.item)])
         self.s3.get_object.assert_not_called()
+
+    def test_rejected_delete_does_not_discard_a_successful_overwrite(self):
+        ledger = Ledger(versions={"bucket": [
+            Version("key", "first", False, self.item), Version("key", "current", True, self.item),
+        ]})
+        self.s3.put_object.return_value = {"VersionId": "new"}
+        self.s3.delete_object.side_effect = ClientError({
+            "Error": {"Code": "ServiceUnavailable"}, "ResponseMetadata": {"HTTPStatusCode": 503},
+        }, "DeleteObject")
+        with self.assertRaises(ClientError):
+            mutate_version_history(self.s3, ledger, "bucket", "key", remove_version=True)
+        self.assertEqual([(row.version_id, row.latest) for row in ledger.versions["bucket"]],
+                         [("first", False), ("current", False), ("new", True)])
 
     def test_legacy_null_alias_still_requires_exact_version_readback(self):
         version = {"Key": "key", "VersionId": NIL_UUID, "IsLatest": True, "Size": len(self.data)}

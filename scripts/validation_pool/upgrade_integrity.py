@@ -5,6 +5,7 @@ from contextlib import closing
 from dataclasses import asdict, dataclass, field, replace
 import hashlib
 import json
+import time
 from urllib.parse import urlencode
 
 from botocore.exceptions import ClientError
@@ -59,7 +60,7 @@ def stream_digest(reply):
     return size, digest.hexdigest()
 
 
-def verify_object(s3, bucket, key, expected, version=None, *, tags=True, replica_metadata=None):
+def verify_object(s3, bucket, key, expected, version=None, *, tags=True, replica_properties=None):
     args = {"Bucket": bucket, "Key": key}
     if version is not None:
         args["VersionId"] = version
@@ -80,22 +81,29 @@ def verify_object(s3, bucket, key, expected, version=None, *, tags=True, replica
             actual == (end - RANGE_START + 1, expected.range_sha256),
             f"{bucket}/{key}@{version}: Range GET differs",
         )
-    if tags:
-        require(s3.get_object_tagging(**args).get("TagSet") == TAGS, f"{bucket}/{key}@{version}: tags differ")
     user_metadata, content_type = head.get("Metadata"), head.get("ContentType")
-    if (
-        replica_metadata is not None and isinstance(user_metadata, dict)
-        and user_metadata.keys() == METADATA.keys() | {"crc32"}
-        and all(user_metadata[name] == value for name, value in METADATA.items())
-    ):
-        replica_metadata.append({"key": key, "versionId": version, "extraKey": "crc32"})
-        user_metadata = {name: user_metadata[name] for name in METADATA}
-    require(
-        user_metadata == METADATA and content_type == "application/octet-stream",
-        f"{bucket}/{key}@{version}: metadata differs after body verification "
-        f"(keys={sorted(user_metadata or {})!r}, fixture={(user_metadata or {}).get('fixture')!r}, "
-        f"content_type={content_type!r})",
-    )
+    observed_tags = s3.get_object_tagging(**args).get("TagSet") if tags else TAGS
+    if replica_properties is not None:
+        if user_metadata != METADATA or content_type != "application/octet-stream":
+            replica_properties.append({
+                "key": key, "versionId": version, "property": "metadata",
+                "metadataKeys": sorted(user_metadata or {}),
+                "fixtureValueMatches": (user_metadata or {}).get("fixture") == METADATA["fixture"],
+                "contentTypeMatches": content_type == "application/octet-stream",
+            })
+        if observed_tags != TAGS:
+            replica_properties.append({
+                "key": key, "versionId": version, "property": "tags",
+                "tagKeys": sorted(row["Key"] for row in (observed_tags or [])),
+            })
+    else:
+        require(
+            user_metadata == METADATA and content_type == "application/octet-stream",
+            f"{bucket}/{key}@{version}: metadata differs after body verification "
+            f"(keys={sorted(user_metadata or {})!r}, fixture={(user_metadata or {}).get('fixture')!r}, "
+            f"content_type={content_type!r})",
+        )
+        require(observed_tags == TAGS, f"{bucket}/{key}@{version}: tags differ")
 
 
 def list_pages(s3, operation, bucket, expected_count):
@@ -202,7 +210,7 @@ def verify_current(s3, bucket, records, *, read=True, optional=None):
     return len(selected)
 
 
-def verify_versions(s3, bucket, versions, *, replica_metadata=None):
+def verify_versions(s3, bucket, versions, *, replica_properties=None):
     actual = []
     aliases = {}
     for page in list_pages(s3, "list_object_versions", bucket, len(versions)):
@@ -229,13 +237,13 @@ def verify_versions(s3, bucket, versions, *, replica_metadata=None):
         if row.data is not None:
             legacy_alias = aliases.get(row.key) if row.version_id == "null" else None
             verify_object(s3, bucket, row.key, row.data, row.version_id, tags=legacy_alias is None,
-                          replica_metadata=replica_metadata)
+                          replica_properties=replica_properties)
             if legacy_alias is not None:
-                verify_object(s3, bucket, row.key, row.data, legacy_alias, replica_metadata=replica_metadata)
+                verify_object(s3, bucket, row.key, row.data, legacy_alias, replica_properties=replica_properties)
         elif row.latest:
             expect_absent(s3, bucket, row.key)
     for key, data in current.items():
-        verify_object(s3, bucket, key, data, replica_metadata=replica_metadata)
+        verify_object(s3, bucket, key, data, replica_properties=replica_properties)
     return aliases
 
 
@@ -251,10 +259,29 @@ def expect_absent(s3, bucket, key):
             raise AssertionError(f"{bucket}/{key}: a deleted object is visible")
 
 
-def seed_versions(s3, ledger, bucket, *, suspended=False, create=True):
-    if create:
-        s3.create_bucket(Bucket=bucket)
-        s3.put_bucket_versioning(Bucket=bucket, VersioningConfiguration={"Status": "Enabled"})
+def create_fixture_bucket(s3, bucket, phases):
+    for attempt, wait in enumerate((1, 2, 4, 8, 0)):
+        try:
+            s3.create_bucket(Bucket=bucket)
+        except ClientError as error:
+            if attempt and error.response["Error"]["Code"] == "BucketAlreadyOwnedByYou":
+                s3.head_bucket(Bucket=bucket)
+                return
+            if error.response["ResponseMetadata"]["HTTPStatusCode"] != 503:
+                raise
+            failure = phases.setdefault("fixture-create-bucket", {
+                "pass": False, "error": "Fixture CreateBucket returned HTTP 503", "failures": [],
+            })
+            response = error.response["ResponseMetadata"]
+            failure["failures"].append({"bucket": bucket, "requestId": response.get("RequestId")})
+            if wait == 0:
+                raise
+            time.sleep(wait)
+        else:
+            return
+
+
+def seed_versions(s3, ledger, bucket, *, suspended=False):
     rows = ledger.versions.setdefault(bucket, [])
     ledger.versioning[bucket] = "Suspended" if suspended else "Enabled"
     for index in range(3):
@@ -277,16 +304,18 @@ def seed_versions(s3, ledger, bucket, *, suspended=False, create=True):
         rows.append(Version("history/0", "null", True, data))
 
 
-def seed(s3, count, object_bytes):
+def seed(s3, count, object_bytes, phases):
     ledger = Ledger(plain={BUCKET: {}, LIFECYCLE: {}})
-    s3.create_bucket(Bucket=BUCKET)
+    create_fixture_bucket(s3, BUCKET, phases)
     sizes = [("inline", 128), ("nested/UTF-8-对象", 32771)]
     sizes.extend((f"before/{index:03d}", object_bytes) for index in range(count))
     for key, size in sizes:
         _, ledger.plain[BUCKET][key] = put(s3, BUCKET, key, payload(key, size))
-    seed_versions(s3, ledger, VERSIONED)
-    seed_versions(s3, ledger, SUSPENDED, suspended=True)
-    s3.create_bucket(Bucket=LIFECYCLE)
+    for bucket in (VERSIONED, SUSPENDED):
+        create_fixture_bucket(s3, bucket, phases)
+        s3.put_bucket_versioning(Bucket=bucket, VersioningConfiguration={"Status": "Enabled"})
+        seed_versions(s3, ledger, bucket, suspended=bucket == SUSPENDED)
+    create_fixture_bucket(s3, LIFECYCLE, phases)
     s3.put_bucket_lifecycle_configuration(Bucket=LIFECYCLE, LifecycleConfiguration={"Rules": [{
         "ID": "future-expiration", "Filter": {"Prefix": "retained/"},
         "Status": "Enabled", "Expiration": {"Days": 30},
@@ -322,17 +351,35 @@ def complete_upload(s3, ledger):
     ledger.parts = []
 
 
-def mutate_version_history(s3, ledger, bucket, key, *, remove_version):
+def overwrite_version(s3, ledger, bucket, key):
     rows = ledger.versions[bucket]
     prior = [row for row in rows if row.key == key]
     reply, data = put(s3, bucket, key, payload(f"concurrent/{bucket}/{key}", 32775))
     version = reply.get("VersionId")
     require(version and version not in {row.version_id for row in prior}, "Concurrent overwrite omitted a distinct version")
-    if remove_version:
-        deleted = next(row for row in prior if row.data is not None and not row.latest)
-        s3.delete_object(Bucket=bucket, Key=key, VersionId=deleted.version_id)
-        rows.remove(deleted)
+    rows[:] = [replace(row, latest=False) if row.key == key else row for row in rows]
+    rows.append(Version(key, version, True, data))
+
+
+def delete_noncurrent_version(s3, ledger, bucket, key, version):
+    rows = ledger.versions[bucket]
+    row = next(row for row in rows if row.key == key and row.version_id == version and not row.latest)
+    s3.delete_object(Bucket=bucket, Key=key, VersionId=version)
+    rows.remove(row)
+
+
+def delete_with_marker(s3, ledger, bucket, key):
+    rows = ledger.versions[bucket]
     marker = s3.delete_object(Bucket=bucket, Key=key)
     require(marker.get("DeleteMarker") is True and marker.get("VersionId"), "Concurrent deletion omitted a marker")
     rows[:] = [replace(row, latest=False) if row.key == key else row for row in rows]
-    rows.extend((Version(key, version, False, data), Version(key, marker["VersionId"], True, None)))
+    rows.append(Version(key, marker["VersionId"], True, None))
+
+
+def mutate_version_history(s3, ledger, bucket, key, *, remove_version):
+    prior = [row for row in ledger.versions[bucket] if row.key == key]
+    overwrite_version(s3, ledger, bucket, key)
+    if remove_version:
+        deleted = next(row for row in prior if row.data is not None and not row.latest)
+        delete_noncurrent_version(s3, ledger, bucket, key, deleted.version_id)
+    delete_with_marker(s3, ledger, bucket, key)

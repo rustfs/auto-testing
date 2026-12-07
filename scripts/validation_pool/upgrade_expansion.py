@@ -382,7 +382,7 @@ def reject_bad_topology(cluster, active, volumes, width, ledger):
     ledger.checkpoint(cluster, active, "after-rejected-expansion")
 
 
-def move(cluster, nodes, mode, ledger, timeout):
+def move(cluster, nodes, joining, mode, ledger, timeout):
     coordinator = nodes[0]
     anchor = "before/000"
     operation = None
@@ -395,16 +395,28 @@ def move(cluster, nodes, mode, ledger, timeout):
     def moving():
         document = status()
         pool.require(not rebalance_complete(document, operation), f"Rebalance completed before the {mode} window")
-        return document if rebalance_active(document, operation, require_progress=True) else None
+        if not rebalance_active(document, operation, require_progress=False):
+            return None
+        if rebalance_active(document, operation, require_progress=True):
+            return {"status": document}
+        # The status checkpoint is periodic. A seeded key on a joining drive
+        # witnesses real movement before the first checkpoint on small fixtures.
+        moved = [
+            f"node{node}:{path.relative_to(cluster.data(node))}"
+            for node in joining
+            for path in cluster.data(node).glob(f"*/{pool.BUCKET}/{anchor}/xl.meta")
+            if path.is_file()
+        ]
+        return {"status": document, "destinationShards": moved} if moved else None
 
     if mode == "restart":
         initial = cluster.admin_ok(coordinator, "POST", "/rebalance/start")
         operation = initial["id"]
         pool.write_json(cluster.evidence / "rebalance-start.json", initial)
-        before = pool.wait_for("active rebalance with movement", moving, timeout)
+        before = pool.wait_for("active rebalance with movement", moving, timeout, poll_interval=0.10)
         process = cluster.processes((coordinator,))[coordinator]
         pool.write_json(cluster.evidence / "rebalance-before-restart.json", {
-            "node": coordinator, "process": process, "status": before,
+            "node": coordinator, "process": process, "movement": before,
         })
         survivors = tuple(node for node in nodes if node != coordinator)
         pool.run("docker", "kill", cluster.name(coordinator))
@@ -428,7 +440,7 @@ def move(cluster, nodes, mode, ledger, timeout):
             operation = initial["id"]
             pool.write_json(cluster.evidence / "rebalance-start.json", initial)
             if mode == "versions":
-                before = pool.wait_for("active movement before version operations", moving, timeout)
+                before = pool.wait_for("active movement before version operations", moving, timeout, poll_interval=0.10)
                 with cluster.s3(nodes[-1]) as s3:
                     mutate_version_history(s3, ledger, VERSIONED, "history/2", remove_version=True)
                 after = moving()
@@ -493,7 +505,7 @@ def run_case(plan, name, source, target, rc, image, work, evidence, binary_diges
         verify_binaries(cluster, active_digests, "source")
         with cluster.s3(existing[0]) as s3:
             count = max(plan.objects, 128) if rebalance in ("restart", "versions") else plan.objects
-            ledger = seed(s3, count, plan.object_bytes)
+            ledger = seed(s3, count, plan.object_bytes, phases)
         delete_keys = {node: f"rolling-delete/node{node}" for node in existing} if upgrade == "rolling" else {}
         if delete_keys:
             with cluster.s3(existing[0]) as s3:
@@ -597,7 +609,9 @@ def run_case(plan, name, source, target, rc, image, work, evidence, binary_diges
         phases["current"] = "rebalance"
         operation = None
         try:
-            operation = move(cluster, active, rebalance, ledger, plan.timeout) if rebalance != "none" else None
+            if rebalance != "none":
+                joining = tuple(node for node in active if node not in existing)
+                operation = move(cluster, active, joining, rebalance, ledger, plan.timeout)
         except Exception as error:
             try:
                 drop_live_keys(cluster, active, ledger, allow_unwritten=True)
