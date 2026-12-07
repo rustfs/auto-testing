@@ -160,6 +160,9 @@ class Ledger:
             )
         for bucket, tags in self.bucket_tags.items():
             require(s3.get_bucket_tagging(Bucket=bucket).get("TagSet") == tags, f"{bucket}: bucket tags differ")
+        return verified
+
+    def verify_pending_upload(self, s3):
         if self.upload_id:
             actual = s3.list_parts(Bucket=BUCKET, Key=MPU_KEY, UploadId=self.upload_id).get("Parts", [])
             require(
@@ -167,7 +170,6 @@ class Ledger:
                 == [(part["PartNumber"], part["ETag"], part["Size"]) for part in self.parts],
                 "Pending multipart upload lost or changed parts",
             )
-        return verified
 
     def checkpoint(self, cluster, nodes, label):
         receipts = {}
@@ -176,14 +178,16 @@ class Ledger:
         write_json(cluster.evidence / f"{label}-expected.json", expected)
         try:
             for node in nodes:
+                receipt = receipts[node] = {}
                 try:
                     aliases = {}
                     with cluster.s3(node) as s3:
-                        receipts[node] = {"verifiedObjectsAndVersions": self.verify_endpoint(s3, aliases)}
+                        receipt["verifiedObjectsAndVersions"] = self.verify_endpoint(s3, aliases)
                         if aliases:
-                            receipts[node]["versionWireAliases"] = aliases
+                            receipt["versionWireAliases"] = aliases
+                        self.verify_pending_upload(s3)
                 except Exception as error:
-                    receipts[node] = {"error": str(error)}
+                    receipt["error"] = str(error)
             require(receipts and all("error" not in row for row in receipts.values()), f"{label}: integrity failed: {receipts}")
         finally:
             write_json(report, receipts)

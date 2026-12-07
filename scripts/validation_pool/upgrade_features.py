@@ -18,6 +18,7 @@ TIER_BUCKET = "upgrade-tier"
 REMOTE_TIER = "upgrade-tier-remote"
 REPL_BUCKET = "upgrade-replication"
 REPL_HISTORY_KEY = "history/2"
+REPL_OUTAGE_KEY = "queued/during-peer-outage"
 TIER_CLASS = "UPGRADEWARM"
 
 
@@ -111,12 +112,14 @@ def verify_recovery(cluster, nodes, ledger, fault, timeout):
 
     def published():
         snapshot = pool.extract_scanner_progress(cluster.admin_ok(fault.node, "GET", "/datausageinfo"))
-        for label in ("scanner_cycle", "scanner_epoch"):
-            before, current = fault.progress.get(label), snapshot.get(label)
-            if current is not None and current > (before or 0):
-                return snapshot
-        before, current = fault.progress.get("last_update"), snapshot.get("last_update")
-        if current and ((before and current > before) or (not before and snapshot.get("objects_total_count", 0))):
+        before, current = fault.progress.get("scanner_cycle"), snapshot.get("scanner_cycle")
+        if current is not None and current > (before or 0):
+            return snapshot
+        before_update, current_update = fault.progress.get("last_update"), snapshot.get("last_update")
+        if current_update and (
+            (before_update and current_update > before_update)
+            or (not before_update and (snapshot.get("objects_total_count") or 0) > 0)
+        ):
             return snapshot
         return None
 
@@ -254,6 +257,9 @@ class Features:
             return {"versions": len(ledger.versions[REPL_BUCKET]), "propertyMismatches": properties}
 
         receipt = pool.wait_for("replicated versions and delete markers", exact_replica, timeout, poll_interval=2)
+        self._record_replica(cluster, label, receipt)
+
+    def _record_replica(self, cluster, label, receipt):
         if receipt["propertyMismatches"]:
             failure = self.phases.setdefault("replication-object-properties", {
                 "pass": False, "error": "Replica metadata or tags differ after inventory and payload verification",
@@ -310,7 +316,7 @@ class Features:
             cluster.stop((self.replica,))
         with cluster.s3(nodes[0]) as s3:
             if feature == "replication":
-                key = "queued/during-peer-outage"
+                key = REPL_OUTAGE_KEY
                 reply, data = put(s3, REPL_BUCKET, key, payload("replication-backlog", 2049))
                 version = reply.get("VersionId")
                 pool.require(version, "Backlog PUT omitted its version ID")
@@ -353,14 +359,33 @@ class Features:
                 delete_noncurrent_version(s3, ledger, REPL_BUCKET, REPL_HISTORY_KEY, version)
             self.replica_pending_deletes.pop(0)
 
+    def _verify_replica_backlog(self, _feature, cluster, ledger, timeout):
+        queued = next(row for row in ledger.versions[REPL_BUCKET] if row.key == REPL_OUTAGE_KEY)
+
+        def readable():
+            properties = []
+            try:
+                with cluster.s3(self.replica) as s3:
+                    verify_object(s3, REPL_BUCKET, queued.key, queued.data, queued.version_id, replica_properties=properties)
+            except ClientError as error:
+                if error.response["ResponseMetadata"]["HTTPStatusCode"] != 404:
+                    raise
+                return None
+            return {"versionId": queued.version_id, "size": queued.data.size, "sha256": queued.data.sha256,
+                    "propertyMismatches": properties}
+
+        receipt = pool.wait_for("full read of the version queued during the peer outage", readable, timeout, poll_interval=2)
+        self._record_replica(cluster, "replication-backlog-recovered", receipt)
+
     def _settle(self, feature, cluster, nodes, ledger, timeout):
         if feature == "replication":
-            self.check_replica(cluster, ledger, "replication-recovered", timeout)
+            self._run_feature_phases("backlog-read", {"replication": True}, self._verify_replica_backlog,
+                                     cluster, ledger, timeout)
             if self.replica_pending_deletes:
                 ledger.checkpoint(cluster, nodes, "replication-before-delete-retry")
                 with cluster.s3(nodes[0]) as s3:
                     self._delete_replica_versions(s3, ledger)
-                self.check_replica(cluster, ledger, "replication-delete-retry", timeout)
+            self.check_replica(cluster, ledger, "replication-recovered", timeout)
         elif feature == "expiry":
             def expired():
                 with cluster.s3(nodes[0]) as s3:

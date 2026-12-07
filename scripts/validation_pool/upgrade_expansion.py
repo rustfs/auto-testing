@@ -382,7 +382,16 @@ def reject_bad_topology(cluster, active, volumes, width, ledger):
     ledger.checkpoint(cluster, active, "after-rejected-expansion")
 
 
-def move(cluster, nodes, joining, mode, ledger, timeout):
+def check_integrity(ledger, cluster, nodes, label, phases):
+    try:
+        ledger.checkpoint(cluster, nodes, label)
+    except Exception as error:
+        phases[label] = {"pass": False, "error": str(error)}
+    else:
+        phases[label] = {"pass": True}
+
+
+def move(cluster, nodes, joining, mode, ledger, timeout, phases):
     coordinator = nodes[0]
     anchor = "before/000"
     operation = None
@@ -421,7 +430,7 @@ def move(cluster, nodes, joining, mode, ledger, timeout):
         survivors = tuple(node for node in nodes if node != coordinator)
         pool.run("docker", "kill", cluster.name(coordinator))
         try:
-            ledger.checkpoint(cluster, survivors, "rebalance-owner-stopped")
+            check_integrity(ledger, cluster, survivors, "rebalance-owner-stopped", phases)
         finally:
             cluster.start((coordinator,))
         cluster.wait_ready(nodes)
@@ -430,7 +439,7 @@ def move(cluster, nodes, joining, mode, ledger, timeout):
         pool.write_json(cluster.evidence / "rebalance-after-restart.json", {
             "node": coordinator, "process": restarted, "operationId": operation,
         })
-        ledger.checkpoint(cluster, nodes, "rebalance-owner-restarted")
+        check_integrity(ledger, cluster, nodes, "rebalance-owner-restarted", phases)
         pool.wait_for("recovered rebalance", lambda: rebalance_complete(status(), operation), timeout)
     else:
         with pool.live_io(cluster, nodes, anchor, ledger.plain[pool.BUCKET][anchor].sha256, "rebalance-traffic") as traffic:
@@ -449,7 +458,7 @@ def move(cluster, nodes, joining, mode, ledger, timeout):
             pool.wait_for("rebalance with positive completed movement", lambda: rebalance_complete(status(), operation), timeout)
             traffic["end"] = time.monotonic()
         drop_live_keys(cluster, nodes, ledger)
-    ledger.checkpoint(cluster, nodes, "rebalanced")
+    check_integrity(ledger, cluster, nodes, "rebalanced", phases)
     return operation
 
 
@@ -611,14 +620,12 @@ def run_case(plan, name, source, target, rc, image, work, evidence, binary_diges
         try:
             if rebalance != "none":
                 joining = tuple(node for node in active if node not in existing)
-                operation = move(cluster, active, joining, rebalance, ledger, plan.timeout)
+                operation = move(cluster, active, joining, rebalance, ledger, plan.timeout, phases)
         except Exception as error:
-            try:
-                drop_live_keys(cluster, active, ledger, allow_unwritten=True)
-                ledger.checkpoint(cluster, active, "rebalance-failed")
-            except Exception as integrity_error:
-                raise AssertionError(f"{error}; failure-state integrity check also failed: {integrity_error}") from error
             phases["rebalance"] = {"pass": False, "error": str(error)}
+            if rebalance != "restart":
+                drop_live_keys(cluster, active, ledger, allow_unwritten=True)
+            check_integrity(ledger, cluster, active, "rebalance-failed", phases)
         else:
             if rebalance != "none":
                 phases["rebalance"] = {"pass": True, "operationId": operation}
@@ -641,7 +648,7 @@ def run_case(plan, name, source, target, rc, image, work, evidence, binary_diges
             pool.require(located == original_locations, "Historical placement changed without Rebalance")
             if expansion != "none":
                 verify_rebalance_idle(cluster, active, "without-rebalance")
-        ledger.checkpoint(cluster, active, "background-settled")
+        check_integrity(ledger, cluster, active, "background-settled", phases)
         features.checkpoint(cluster, ledger, "background-settled", plan.timeout)
 
         phases["current"] = "full-restart"
@@ -649,7 +656,7 @@ def run_case(plan, name, source, target, rc, image, work, evidence, binary_diges
         cluster.start(active)
         cluster.wait_ready(active)
         verify_binaries(cluster, active_digests, "full-restart")
-        ledger.checkpoint(cluster, active, "full-restart")
+        check_integrity(ledger, cluster, active, "full-restart", phases)
         features.checkpoint(cluster, ledger, "full-restart", plan.timeout)
         final_formats, final_locations = placements(cluster, allocations, stable_keys, "full-restart")
         pool.require(final_formats == formats, "Restart changed persisted disk or pool identity")

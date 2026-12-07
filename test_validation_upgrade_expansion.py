@@ -183,6 +183,21 @@ class IntegrityTests(unittest.TestCase):
             report = json.loads((cluster.evidence / "upgrade-integrity.json").read_text())
         self.assertEqual(report, {"1": {"error": "corruption"}, "2": {"verifiedObjectsAndVersions": 9}})
 
+    def test_checkpoint_retains_object_readback_when_pending_upload_is_missing(self):
+        cluster = Mock()
+        cluster.s3.return_value = nullcontext(self.s3)
+        self.s3.list_parts.side_effect = ClientError({
+            "Error": {"Code": "NoSuchUpload"}, "ResponseMetadata": {"HTTPStatusCode": 404},
+        }, "ListParts")
+        with TemporaryDirectory() as directory:
+            cluster.evidence = Path(directory)
+            with patch.object(Ledger, "verify_endpoint", return_value=12):
+                with self.assertRaisesRegex(AssertionError, "NoSuchUpload"):
+                    Ledger(upload_id="pending").checkpoint(cluster, (1,), "owner-down")
+            receipt = json.loads((cluster.evidence / "owner-down-integrity.json").read_text())["1"]
+            self.assertEqual(receipt["verifiedObjectsAndVersions"], 12)
+            self.assertIn("NoSuchUpload", receipt["error"])
+
     def test_protocol_rejection_is_accepted_only_while_versions_are_mixed(self):
         cluster = Mock()
         cluster.s3.return_value = nullcontext(self.s3)
