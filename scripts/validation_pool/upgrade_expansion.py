@@ -21,7 +21,7 @@ from .expansion_disk import capture_object, capture_pools
 from .pool_status import rebalance_active, rebalance_complete
 from .upgrade_integrity import (
     VERSIONED, WRITE_OPTIONS, Object, complete_upload, delete_noncurrent_version, delete_with_marker, expect_absent,
-    overwrite_version, payload, put, seed, stream_digest, verify_current, verify_version_inventory,
+    overwrite_version, payload, put, seed, stream_digest, verify_current, verify_version_inventory, wait_fixture_write_quorum,
 )
 from .upgrade_features import Features, ScannerWindowUnavailable, inject_before_expansion, inject_before_upgrade, verify_recovery
 
@@ -585,12 +585,13 @@ def run_case(plan, name, source, target, rc, image, work, evidence, binary_diges
         cluster.stage(existing, source_volumes, profiles[0].stripe_width, parity)
         cluster.start_new(existing, binary=target if upgrade == "fresh" else source)
         cluster.wait_ready(existing)
+        wait_fixture_write_quorum(cluster, existing, "source")
         target_digest = binary_digests["target"]
         active_digests = dict.fromkeys(existing, target_digest if upgrade == "fresh" else binary_digests["source"])
         verify_binaries(cluster, active_digests, "source")
         with cluster.s3(existing[0]) as s3:
             count = max(plan.objects, plan.movement_objects) if rebalance in ("restart", "versions") else plan.objects
-            ledger = seed(s3, count, plan.object_bytes, phases)
+            ledger = seed(s3, count, plan.object_bytes, phases, node=existing[0])
         delete_keys = {node: f"rolling-delete/node{node}" for node in existing} if upgrade == "rolling" else {}
         if delete_keys:
             with cluster.s3(existing[0]) as s3:

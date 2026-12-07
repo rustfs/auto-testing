@@ -11,7 +11,7 @@ from botocore.exceptions import ClientError
 from . import expansion_gate as pool
 from .upgrade_integrity import (
     Version, create_fixture_bucket, delete_noncurrent_version, delete_with_marker, expect_absent, local_object_reads, overwrite_version,
-    payload, put, seed_versions, stream_digest, verify_object, verify_version_inventory, verify_versions,
+    payload, put, seed_versions, stream_digest, verify_object, verify_version_inventory, verify_versions, wait_fixture_write_quorum,
 )
 
 EXPIRY_BUCKET = "upgrade-expiry"
@@ -23,10 +23,17 @@ REPL_OUTAGE_KEY = "queued/during-peer-outage"
 TIER_CLASS = "UPGRADEWARM"
 
 
-def marker_read_receipt(s3, operation, key):
-    read = s3.head_object if operation == "HeadObject" else s3.get_object
+def replication_read_receipt(s3, operation, key, version=None):
+    read = {
+        "HeadObject": s3.head_object,
+        "GetObject": s3.get_object,
+        "GetObjectTagging": s3.get_object_tagging,
+    }[operation]
+    args = {"Bucket": REPL_BUCKET, "Key": key}
+    if version is not None:
+        args["VersionId"] = version
     try:
-        reply = read(Bucket=REPL_BUCKET, Key=key)
+        reply = read(**args)
     except ClientError as error:
         reply = error.response
     metadata = reply["ResponseMetadata"]
@@ -37,6 +44,8 @@ def marker_read_receipt(s3, operation, key):
                "deleteMarker": reply.get("DeleteMarker", headers.get("x-amz-delete-marker"))}
     if "Body" in reply:
         receipt["size"], receipt["sha256"] = stream_digest(reply)
+    if "TagSet" in reply:
+        receipt["tags"] = reply["TagSet"]
     return receipt
 
 
@@ -158,6 +167,7 @@ class Features:
         self.rc = rc
         self.phases = phases
         self.replica_pending_deletes = []
+        self.replica_purged_versions = []
 
     def _cli(self, cluster, *args):
         config = cluster.sandbox / "rc-config"
@@ -185,6 +195,7 @@ class Features:
             cluster.stage(self.peers, "/data/rustfs1")
             cluster.start_new(self.peers)
             cluster.wait_ready(self.peers)
+            wait_fixture_write_quorum(cluster, self.peers, "feature-peer")
             aliases = [("source", source)]
             if self.replica is not None:
                 aliases.append(("peer", self.replica))
@@ -193,7 +204,7 @@ class Features:
                           cluster.credentials.access_key, cluster.secret)
         with cluster.s3(source) as s3:
             if self.expiry:
-                create_fixture_bucket(s3, EXPIRY_BUCKET, self.phases)
+                create_fixture_bucket(s3, EXPIRY_BUCKET, self.phases, node=source)
                 ledger.plain[EXPIRY_BUCKET] = {}
                 for key in ("keep", "expire"):
                     _, ledger.plain[EXPIRY_BUCKET][key] = put(s3, EXPIRY_BUCKET, key, payload(key, 128))
@@ -203,8 +214,8 @@ class Features:
                 }])
             if self.tier:
                 with cluster.s3(self.tier_peer) as peer:
-                    create_fixture_bucket(peer, REMOTE_TIER, self.phases)
-                create_fixture_bucket(s3, TIER_BUCKET, self.phases)
+                    create_fixture_bucket(peer, REMOTE_TIER, self.phases, node=self.tier_peer)
+                create_fixture_bucket(s3, TIER_BUCKET, self.phases, node=source)
                 s3.put_bucket_versioning(Bucket=TIER_BUCKET, VersioningConfiguration={"Status": "Enabled"})
                 ledger.versioning[TIER_BUCKET] = "Enabled"
                 ledger.versions[TIER_BUCKET] = []
@@ -212,9 +223,9 @@ class Features:
                 self.tier_put(s3, ledger, "old/transitioned", payload("old/current", 65539))
             if self.replication:
                 with cluster.s3(self.replica) as peer:
-                    create_fixture_bucket(peer, REPL_BUCKET, self.phases)
+                    create_fixture_bucket(peer, REPL_BUCKET, self.phases, node=self.replica)
                     peer.put_bucket_versioning(Bucket=REPL_BUCKET, VersioningConfiguration={"Status": "Enabled"})
-                create_fixture_bucket(s3, REPL_BUCKET, self.phases)
+                create_fixture_bucket(s3, REPL_BUCKET, self.phases, node=source)
                 s3.put_bucket_versioning(Bucket=REPL_BUCKET, VersioningConfiguration={"Status": "Enabled"})
                 self._cli(
                     cluster, "bucket", "replication", "add", f"source/{REPL_BUCKET}", "--remote-bucket",
@@ -314,22 +325,48 @@ class Features:
         for node in nodes:
             checks = receipts[node] = []
             with cluster.s3(node) as s3:
-                access = local_object_reads(s3) if route == "replication-local-reads" else nullcontext()
+                access = local_object_reads(s3, include_tagging=True) if route == "replication-local-reads" else nullcontext()
                 with access:
                     for marker in markers:
-                        reads = {"key": marker.key, "expectedMarkerVersionId": marker.version_id}
+                        # The original source's seed markers provide a
+                        # visibility baseline. Check exact headers and
+                        # explicit-marker reads for the acknowledged upgrade
+                        # operation while the target may still be behind.
+                        post_upgrade = marker.key == REPL_HISTORY_KEY
+                        selectors = [(None, 404)]
+                        if post_upgrade:
+                            selectors.append((marker.version_id, 405))
+                        for version, expected_status in selectors:
+                            reads = {"key": marker.key, "expectedMarkerVersionId": marker.version_id}
+                            if version:
+                                reads["selector"] = version
+                            checks.append(reads)
+                            for operation in ("HeadObject", "GetObject"):
+                                receipt = self._record_source_read(s3, reads, operation, marker.key, version)
+                                mismatch = post_upgrade and (
+                                    receipt.get("deleteMarker") not in (True, "true") or receipt.get("versionId") != marker.version_id
+                                )
+                                if receipt.get("status") != expected_status or receipt.get("code") == "NoSuchBucket" or mismatch:
+                                    failures.append(f"node{node} {marker.key} {version or 'current'} {operation}: {receipt}")
+                    for version in self.replica_purged_versions:
+                        reads = {"key": REPL_HISTORY_KEY, "purgedVersionId": version}
                         checks.append(reads)
-                        for operation in ("HeadObject", "GetObject"):
-                            try:
-                                receipt = marker_read_receipt(s3, operation, marker.key)
-                            except Exception as error:
-                                receipt = {"error": str(error)}
-                            reads[operation] = receipt
-                            if receipt.get("status") != 404 or receipt.get("code") == "NoSuchBucket":
-                                observed = receipt.get("error") or f"HTTP {receipt['status']}"
-                                failures.append(f"node{node} {marker.key} {operation}: {observed}")
+                        for operation in ("HeadObject", "GetObject", "GetObjectTagging"):
+                            receipt = self._record_source_read(s3, reads, operation, REPL_HISTORY_KEY, version)
+                            expected_code = operation == "HeadObject" or receipt.get("code") == "NoSuchVersion"
+                            if receipt.get("status") != 404 or not expected_code or receipt.get("deleteMarker") in (True, "true"):
+                                failures.append(f"node{node} {REPL_HISTORY_KEY} {version} {operation}: {receipt}")
         pool.write_json(cluster.evidence / f"{label}-{route}.json", receipts)
-        pool.require(not failures, f"{route}: expected current delete markers to hide objects: {', '.join(failures)}")
+        pool.require(not failures, f"{route}: source deletion semantics differed: {', '.join(failures)}")
+
+    @staticmethod
+    def _record_source_read(s3, reads, operation, key, version):
+        try:
+            receipt = replication_read_receipt(s3, operation, key, version)
+        except Exception as error:
+            receipt = {"error": str(error)}
+        reads[operation] = receipt
+        return receipt
 
     def _check_replication_source(self, cluster, nodes, ledger, label):
         self._run_feature_phases(label, {"replication-local-reads": True, "replication-proxy-reads": True},
@@ -435,6 +472,7 @@ class Features:
                 delete_with_marker(s3, ledger, REPL_BUCKET, REPL_HISTORY_KEY)
             else:
                 delete_noncurrent_version(s3, ledger, REPL_BUCKET, REPL_HISTORY_KEY, version)
+                self.replica_purged_versions.append(version)
             self.replica_pending_deletes.pop(0)
 
     def _verify_replica_backlog(self, _feature, cluster, ledger, timeout):

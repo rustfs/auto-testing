@@ -3,14 +3,16 @@
 from collections import Counter
 from contextlib import closing, contextmanager, nullcontext
 from dataclasses import asdict, dataclass, field, replace
+from datetime import datetime, timezone
 import hashlib
+from http.client import HTTPException
 import json
 import time
 from urllib.parse import urlencode
 
 from botocore.exceptions import ClientError
 
-from .expansion_gate import BUCKET, require, write_json
+from .expansion_gate import BUCKET, require, wait_for, write_json
 
 VERSIONED = "upgrade-history"
 SUSPENDED = "upgrade-suspended"
@@ -107,12 +109,14 @@ def verify_object(s3, bucket, key, expected, version=None, *, tags=True, replica
 
 
 @contextmanager
-def local_object_reads(s3):
+def local_object_reads(s3, *, include_tagging=False):
     # RustFS treats the presence of this signed header as a request to skip read proxying.
     def disable_proxy(request, **_):
         request.headers["x-rustfs-source-proxy-request"] = "false"
 
     events = ("before-sign.s3.HeadObject", "before-sign.s3.GetObject")
+    if include_tagging:
+        events += ("before-sign.s3.GetObjectTagging",)
     for event in events:
         s3.meta.events.register(event, disable_proxy)
     try:
@@ -297,7 +301,35 @@ def expect_absent(s3, bucket, key):
             raise AssertionError(f"{bucket}/{key}: a deleted object is visible")
 
 
-def create_fixture_bucket(s3, bucket, phases):
+def wait_fixture_write_quorum(cluster, nodes, label):
+    path = "/minio/health/cluster"
+    observations = {}
+
+    def writable():
+        for node in nodes:
+            try:
+                status, _ = cluster.request(cluster.endpoint(node), "GET", path)
+            except (HTTPException, OSError) as error:
+                sample = {"errorType": type(error).__name__}
+            else:
+                sample = {"status": status}
+            previous = observations.setdefault(node, {"first": sample, "attempts": 0})
+            previous["last"] = sample
+            previous["attempts"] += 1
+        return all(
+            row["last"].get("status") in (200, 404, 405, 501)
+            for row in observations.values()
+        )
+
+    try:
+        wait_for(f"{label} write quorum on nodes {nodes}", writable)
+    finally:
+        for row in observations.values():
+            row["probeUnsupported"] = row["last"].get("status") in (404, 405, 501)
+        write_json(cluster.evidence / f"{label}-write-readiness.json", {"probe": path, "nodes": observations})
+
+
+def create_fixture_bucket(s3, bucket, phases, *, node):
     for attempt, wait in enumerate((1, 2, 4, 8, 0)):
         try:
             s3.create_bucket(Bucket=bucket)
@@ -311,7 +343,20 @@ def create_fixture_bucket(s3, bucket, phases):
                 "pass": False, "error": "Fixture CreateBucket returned HTTP 503", "failures": [],
             })
             response = error.response["ResponseMetadata"]
-            failure["failures"].append({"bucket": bucket, "requestId": response.get("RequestId")})
+            receipt = {
+                "node": node, "bucket": bucket, "at": datetime.now(timezone.utc).isoformat(),
+                "status": response["HTTPStatusCode"], "requestId": response.get("RequestId"),
+                "code": error.response["Error"].get("Code"), "message": error.response["Error"].get("Message"),
+            }
+            failure["failures"].append(receipt)
+            try:
+                head = s3.head_bucket(Bucket=bucket)["ResponseMetadata"]
+            except ClientError as lookup_error:
+                receipt["headBucketStatus"] = lookup_error.response["ResponseMetadata"]["HTTPStatusCode"]
+            else:
+                receipt["headBucketStatus"] = head["HTTPStatusCode"]
+                if receipt["headBucketStatus"] == 200:
+                    return
             if wait == 0:
                 raise
             time.sleep(wait)
@@ -342,18 +387,18 @@ def seed_versions(s3, ledger, bucket, *, suspended=False):
         rows.append(Version("history/0", "null", True, data))
 
 
-def seed(s3, count, object_bytes, phases):
+def seed(s3, count, object_bytes, phases, *, node):
     ledger = Ledger(plain={BUCKET: {}, LIFECYCLE: {}})
-    create_fixture_bucket(s3, BUCKET, phases)
+    create_fixture_bucket(s3, BUCKET, phases, node=node)
     sizes = [("inline", 128), ("nested/UTF-8-对象", 32771)]
     sizes.extend((f"before/{index:03d}", object_bytes) for index in range(count))
     for key, size in sizes:
         _, ledger.plain[BUCKET][key] = put(s3, BUCKET, key, payload(key, size))
     for bucket in (VERSIONED, SUSPENDED):
-        create_fixture_bucket(s3, bucket, phases)
+        create_fixture_bucket(s3, bucket, phases, node=node)
         s3.put_bucket_versioning(Bucket=bucket, VersioningConfiguration={"Status": "Enabled"})
         seed_versions(s3, ledger, bucket, suspended=bucket == SUSPENDED)
-    create_fixture_bucket(s3, LIFECYCLE, phases)
+    create_fixture_bucket(s3, LIFECYCLE, phases, node=node)
     s3.put_bucket_lifecycle_configuration(Bucket=LIFECYCLE, LifecycleConfiguration={"Rules": [{
         "ID": "future-expiration", "Filter": {"Prefix": "retained/"},
         "Status": "Enabled", "Expiration": {"Days": 30},

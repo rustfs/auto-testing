@@ -18,9 +18,8 @@ from scripts.validation_pool.upgrade_expansion import (
 )
 from scripts.validation_pool.upgrade_features import Features, REPL_BUCKET
 from scripts.validation_pool.upgrade_integrity import (
-    Ledger, METADATA, NIL_UUID, Object, TAGS, VERSIONED, Version, delete_noncurrent_version, delete_with_marker,
-    local_object_reads, overwrite_version, verify_object,
-    verify_versions,
+    Ledger, METADATA, NIL_UUID, Object, TAGS, VERSIONED, Version, create_fixture_bucket, delete_noncurrent_version,
+    delete_with_marker, local_object_reads, overwrite_version, verify_object, verify_versions, wait_fixture_write_quorum,
 )
 
 ROOT = Path(__file__).resolve().parent
@@ -279,6 +278,68 @@ class IntegrityTests(unittest.TestCase):
         self.assertFalse(phases["replication-proxy-reads-restart"]["pass"])
         self.assertTrue(phases["replication-target-convergence-restart"]["pass"])
         self.assertEqual(receipt["GetObject"]["sha256"], self.item.sha256)
+
+    def test_purged_replica_versions_are_checked_independently_of_inventory(self):
+        phases = {}
+        features = Features("replication-cold-no-rebalance", None, 5, phases)
+        features.replica_purged_versions = ["removed-version"]
+        ledger = Ledger(versions={REPL_BUCKET: []})
+        cluster = Mock()
+        cluster.s3.return_value = nullcontext(self.s3)
+        missing = ClientError(
+            {"ResponseMetadata": {"HTTPStatusCode": 404}, "Error": {"Code": "NoSuchVersion"}}, "read"
+        )
+        self.s3.head_object.side_effect = [missing, missing]
+        self.s3.get_object.side_effect = [missing, {"ResponseMetadata": {"HTTPStatusCode": 200}, "Body": BytesIO(self.data)}]
+        self.s3.get_object_tagging.side_effect = [
+            missing, {"ResponseMetadata": {"HTTPStatusCode": 200}, "TagSet": TAGS},
+        ]
+        with TemporaryDirectory() as directory:
+            cluster.evidence = Path(directory)
+            with patch.object(features, "check_replica") as target:
+                features.checkpoint(cluster, (1,), ledger, "restart", 0)
+                target.assert_called_once_with(cluster, ledger, "restart", 0)
+            receipt = json.loads((cluster.evidence / "restart-replication-proxy-reads.json").read_text())["1"][0]
+        self.assertTrue(phases["replication-local-reads-restart"]["pass"])
+        self.assertFalse(phases["replication-proxy-reads-restart"]["pass"])
+        self.assertTrue(phases["replication-target-convergence-restart"]["pass"])
+        self.assertEqual(receipt["purgedVersionId"], "removed-version")
+        self.assertEqual(receipt["GetObject"]["sha256"], self.item.sha256)
+        self.assertEqual(receipt["GetObjectTagging"]["tags"], TAGS)
+        self.assertEqual(self.s3.get_object.call_args.kwargs["VersionId"], "removed-version")
+
+    def test_write_readiness_retains_first_503_and_accepts_an_old_probe_route(self):
+        cluster = Mock()
+        cluster.endpoint.side_effect = lambda node: f"http://node{node}:9000"
+        cluster.request.side_effect = [(503, ""), (404, ""), (200, ""), (404, "")]
+        with TemporaryDirectory() as directory:
+            cluster.evidence = Path(directory)
+
+            def poll(_label, probe):
+                self.assertFalse(probe())
+                self.assertTrue(probe())
+
+            with patch("scripts.validation_pool.upgrade_integrity.wait_for", side_effect=poll):
+                wait_fixture_write_quorum(cluster, (1, 2), "source")
+            receipt = json.loads((cluster.evidence / "source-write-readiness.json").read_text())
+        self.assertEqual(receipt["probe"], "/minio/health/cluster")
+        self.assertEqual(receipt["nodes"]["1"]["first"], {"status": 503})
+        self.assertEqual(receipt["nodes"]["1"]["last"], {"status": 200})
+        self.assertTrue(receipt["nodes"]["2"]["probeUnsupported"])
+
+    def test_create_bucket_503_records_the_result_before_retrying(self):
+        phases = {}
+        self.s3.create_bucket.side_effect = ClientError(
+            {"ResponseMetadata": {"HTTPStatusCode": 503, "RequestId": "create-request"},
+             "Error": {"Code": "ServiceUnavailable"}}, "CreateBucket"
+        )
+        self.s3.head_bucket.return_value = {"ResponseMetadata": {"HTTPStatusCode": 200}}
+        create_fixture_bucket(self.s3, "fixture", phases, node=4)
+        self.s3.create_bucket.assert_called_once_with(Bucket="fixture")
+        self.assertFalse(phases["fixture-create-bucket"]["pass"])
+        receipt = phases["fixture-create-bucket"]["failures"][0]
+        self.assertEqual((receipt["node"], receipt["requestId"], receipt["headBucketStatus"]), (4, "create-request", 200))
+        self.assertIn("at", receipt)
 
     def test_target_inventory_failure_retains_exact_version_readbacks(self):
         features = Features("replication-cold-no-rebalance", None, 5, {})
