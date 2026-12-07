@@ -67,10 +67,14 @@ def verify_object(s3, bucket, key, expected, version=None, *, tags=True, replica
     args = {"Bucket": bucket, "Key": key}
     if version is not None:
         args["VersionId"] = version
+    size, digest = stream_digest(s3.get_object(**args))
+    require(
+        (size, digest) == (expected.size, expected.sha256),
+        f"{bucket}/{key}@{version}: full GET differs, got {size} bytes and SHA-256 {digest}, "
+        f"expected {expected.size} bytes and {expected.sha256}",
+    )
     head = s3.head_object(**args)
     require(head["ContentLength"] == expected.size, f"{bucket}/{key}@{version}: HEAD length differs")
-    size, digest = stream_digest(s3.get_object(**args))
-    require((size, digest) == (expected.size, expected.sha256), f"{bucket}/{key}@{version}: full GET differs")
     if expected.size > RANGE_START:
         end = min(RANGE_START + RANGE_LENGTH, expected.size) - 1
         reply = s3.get_object(**args, Range=f"bytes={RANGE_START}-{end}")
@@ -136,6 +140,23 @@ def list_pages(s3, operation, bucket, expected_count, **params):
         yield page
 
 
+@contextmanager
+def record_integrity_failure(failures, check, bucket, **identity):
+    try:
+        yield
+    except Exception as error:
+        if failures is None:
+            raise
+        result = {"check": check, "bucket": bucket, **identity, "error": str(error)}
+        if isinstance(error, ClientError):
+            metadata = error.response.get("ResponseMetadata", {})
+            result.update(
+                operation=error.operation_name, status=metadata.get("HTTPStatusCode"),
+                requestId=metadata.get("RequestId"), code=error.response.get("Error", {}).get("Code"),
+            )
+        failures.append(result)
+
+
 @dataclass(frozen=True)
 class Version:
     key: str
@@ -165,50 +186,58 @@ class Ledger:
     uploads: dict[str, PendingUpload] = field(default_factory=dict)
     aborted_uploads: dict[str, str] = field(default_factory=dict)
 
-    def verify_endpoint(self, s3, version_aliases=None):
+    def verify_endpoint(self, s3, version_aliases=None, *, failures=None):
         verified = 0
         for bucket, records in self.plain.items():
-            verified += verify_current(s3, bucket, records, optional=self.expiry_pending.get(bucket))
+            verified += verify_current(s3, bucket, records, optional=self.expiry_pending.get(bucket), failures=failures)
         for bucket, versions in self.versions.items():
-            require(
-                s3.get_bucket_versioning(Bucket=bucket).get("Status") == self.versioning[bucket],
-                f"{bucket}: versioning status differs",
-            )
-            with local_object_reads(s3) if bucket in self.replication else nullcontext():
-                aliases = verify_versions(s3, bucket, versions)
+            with record_integrity_failure(failures, "versioning", bucket):
+                require(
+                    s3.get_bucket_versioning(Bucket=bucket).get("Status") == self.versioning[bucket],
+                    f"{bucket}: versioning status differs",
+                )
+            baseline = len(failures or ())
+            with local_object_reads(s3, include_tagging=True) if bucket in self.replication else nullcontext():
+                aliases = verify_versions(s3, bucket, versions, failures=failures)
             if aliases and version_aliases is not None:
                 version_aliases[bucket] = aliases
             verified += sum(version.data is not None for version in versions)
+            verified -= sum(row["check"] == "version" for row in (failures or ())[baseline:])
         for bucket, rules in self.lifecycle.items():
-            require(
-                s3.get_bucket_lifecycle_configuration(Bucket=bucket).get("Rules") == rules,
-                f"{bucket}: lifecycle rules differ",
-            )
+            with record_integrity_failure(failures, "lifecycle", bucket):
+                require(
+                    s3.get_bucket_lifecycle_configuration(Bucket=bucket).get("Rules") == rules,
+                    f"{bucket}: lifecycle rules differ",
+                )
         for bucket, config in self.replication.items():
-            require(
-                s3.get_bucket_replication(Bucket=bucket).get("ReplicationConfiguration") == config,
-                f"{bucket}: replication rules differ",
-            )
+            with record_integrity_failure(failures, "replication", bucket):
+                require(
+                    s3.get_bucket_replication(Bucket=bucket).get("ReplicationConfiguration") == config,
+                    f"{bucket}: replication rules differ",
+                )
         for bucket, tags in self.bucket_tags.items():
-            require(s3.get_bucket_tagging(Bucket=bucket).get("TagSet") == tags, f"{bucket}: bucket tags differ")
+            with record_integrity_failure(failures, "bucket-tags", bucket):
+                require(s3.get_bucket_tagging(Bucket=bucket).get("TagSet") == tags, f"{bucket}: bucket tags differ")
         return verified
 
-    def verify_pending_upload(self, s3):
+    def verify_pending_upload(self, s3, *, failures=None):
         for key, upload in self.uploads.items():
-            actual = s3.list_parts(Bucket=BUCKET, Key=key, UploadId=upload.upload_id).get("Parts", [])
-            require(
-                [(part["PartNumber"], part["ETag"], part["Size"]) for part in actual]
-                == upload.expected_parts(),
-                f"{key}: pending multipart upload lost or changed parts",
-            )
+            with record_integrity_failure(failures, "pending-upload", BUCKET, key=key, uploadId=upload.upload_id):
+                actual = s3.list_parts(Bucket=BUCKET, Key=key, UploadId=upload.upload_id).get("Parts", [])
+                require(
+                    [(part["PartNumber"], part["ETag"], part["Size"]) for part in actual] == upload.expected_parts(),
+                    f"{key}: pending multipart upload lost or changed parts",
+                )
         for key, upload_id in self.aborted_uploads.items():
-            try:
-                s3.list_parts(Bucket=BUCKET, Key=key, UploadId=upload_id)
-            except ClientError as error:
-                require(error.response["Error"]["Code"] == "NoSuchUpload", f"{key}: unexpected abort readback")
-            else:
-                raise AssertionError(f"{key}: aborted upload is still visible")
-            expect_absent(s3, BUCKET, key)
+            with record_integrity_failure(failures, "aborted-upload", BUCKET, key=key, uploadId=upload_id):
+                try:
+                    s3.list_parts(Bucket=BUCKET, Key=key, UploadId=upload_id)
+                except ClientError as error:
+                    require(error.response["Error"]["Code"] == "NoSuchUpload", f"{key}: unexpected abort readback")
+                else:
+                    raise AssertionError(f"{key}: aborted upload is still visible")
+            with record_integrity_failure(failures, "aborted-upload-object", BUCKET, key=key):
+                expect_absent(s3, BUCKET, key)
 
     def checkpoint(self, cluster, nodes, label):
         receipts = {}
@@ -218,16 +247,22 @@ class Ledger:
         try:
             for node in nodes:
                 receipt = receipts[node] = {}
+                failures = []
                 try:
                     aliases = {}
                     with cluster.s3(node) as s3:
-                        receipt["verifiedObjectsAndVersions"] = self.verify_endpoint(s3, aliases)
+                        receipt["verifiedObjectsAndVersions"] = self.verify_endpoint(s3, aliases, failures=failures)
                         if aliases:
                             receipt["versionWireAliases"] = aliases
-                        self.verify_pending_upload(s3)
+                        self.verify_pending_upload(s3, failures=failures)
                 except Exception as error:
                     receipt["error"] = str(error)
-            require(receipts and all("error" not in row for row in receipts.values()), f"{label}: integrity failed: {receipts}")
+                if failures:
+                    receipt["failures"] = failures
+                    first = failures[0]
+                    receipt.setdefault("error", f"{len(failures)} checks failed in {first['bucket']}: {first['error']}")
+            errors = {node: row["error"] for node, row in receipts.items() if "error" in row}
+            require(receipts and not errors, f"{label}: integrity failed: {errors}")
         finally:
             write_json(report, receipts)
 
@@ -240,17 +275,23 @@ class Ledger:
             phases[label] = {"pass": True}
 
 
-def verify_current(s3, bucket, records, *, read=True, optional=None):
+def verify_current(s3, bucket, records, *, read=True, optional=None, failures=None):
     possible = records | (optional or {})
-    observed = [
-        (row["Key"], row["Size"])
-        for page in list_pages(s3, "list_objects_v2", bucket, len(possible))
-        for row in page.get("Contents", [])
-    ]
-    selected = records | {key: optional[key] for key, _ in observed if optional and key in optional}
-    require(observed == sorted((key, data.size) for key, data in selected.items()), f"{bucket}: current listing differs")
-    if read:
-        for key, data in selected.items():
+    selected = possible
+    with record_integrity_failure(failures, "current-inventory", bucket):
+        observed = [
+            (row["Key"], row["Size"])
+            for page in list_pages(s3, "list_objects_v2", bucket, len(possible))
+            for row in page.get("Contents", [])
+        ]
+        selected = records | {key: optional[key] for key, _ in observed if optional and key in optional}
+        require(observed == sorted((key, data.size) for key, data in selected.items()), f"{bucket}: current listing differs")
+    if not read:
+        return len(selected)
+    verified = 0
+    for key, data in selected.items():
+        baseline = len(failures or ())
+        with record_integrity_failure(failures, "current-object", bucket, key=key):
             try:
                 verify_object(s3, bucket, key, data)
             except ClientError as error:
@@ -258,7 +299,8 @@ def verify_current(s3, bucket, records, *, read=True, optional=None):
                 if not optional or key not in optional or error.response["ResponseMetadata"]["HTTPStatusCode"] != 404:
                     raise
                 expect_absent(s3, bucket, key)
-    return len(selected)
+        verified += len(failures or ()) == baseline
+    return verified
 
 
 def verify_version_inventory(s3, bucket, versions, *, key=None):
@@ -289,21 +331,26 @@ def verify_version_inventory(s3, bucket, versions, *, key=None):
     return aliases
 
 
-def verify_versions(s3, bucket, versions, *, replica_properties=None):
-    aliases = verify_version_inventory(s3, bucket, versions)
+def verify_versions(s3, bucket, versions, *, replica_properties=None, failures=None):
+    aliases = {}
+    with record_integrity_failure(failures, "version-inventory", bucket):
+        aliases = verify_version_inventory(s3, bucket, versions)
     current = {row.key: row.data for row in versions if row.latest and row.data is not None}
-    verify_current(s3, bucket, current, read=False)
+    verify_current(s3, bucket, current, read=False, failures=failures)
     for row in versions:
         if row.data is not None:
             legacy_alias = aliases.get(row.key) if row.version_id == "null" else None
-            verify_object(s3, bucket, row.key, row.data, row.version_id, tags=legacy_alias is None,
-                          replica_properties=replica_properties)
-            if legacy_alias is not None:
-                verify_object(s3, bucket, row.key, row.data, legacy_alias, replica_properties=replica_properties)
+            with record_integrity_failure(failures, "version", bucket, key=row.key, versionId=row.version_id):
+                verify_object(s3, bucket, row.key, row.data, row.version_id, tags=legacy_alias is None,
+                              replica_properties=replica_properties)
+                if legacy_alias is not None:
+                    verify_object(s3, bucket, row.key, row.data, legacy_alias, replica_properties=replica_properties)
         elif row.latest:
-            expect_absent(s3, bucket, row.key)
+            with record_integrity_failure(failures, "delete-marker", bucket, key=row.key, versionId=row.version_id):
+                expect_absent(s3, bucket, row.key)
     for key, data in current.items():
-        verify_object(s3, bucket, key, data, replica_properties=replica_properties)
+        with record_integrity_failure(failures, "current-version", bucket, key=key):
+            verify_object(s3, bucket, key, data, replica_properties=replica_properties)
     return aliases
 
 

@@ -191,6 +191,53 @@ class IntegrityTests(unittest.TestCase):
             report = json.loads((cluster.evidence / "upgrade-integrity.json").read_text())
         self.assertEqual(report, {"1": {"error": "corruption"}, "2": {"verifiedObjectsAndVersions": 9}})
 
+    def test_checkpoint_keeps_full_reading_after_a_head_503(self):
+        cluster = Mock()
+        cluster.s3.return_value = nullcontext(self.s3)
+        self.s3.get_paginator.return_value.paginate.return_value = [
+            {"Contents": [{"Key": "a", "Size": 1}, {"Key": "b", "Size": 1}]},
+        ]
+        self.s3.get_object.side_effect = [{"Body": BytesIO(b"a")}, {"Body": BytesIO(b"b")}]
+        self.s3.head_object.side_effect = [ClientError({
+            "Error": {"Code": "ServiceUnavailable"},
+            "ResponseMetadata": {"HTTPStatusCode": 503, "RequestId": "first-head"},
+        }, "HeadObject"), {"ContentLength": 1, "Metadata": METADATA, "ContentType": "application/octet-stream"}]
+        ledger = Ledger(plain={"bucket": {"a": Object.from_bytes(b"a"), "b": Object.from_bytes(b"b")}})
+        with TemporaryDirectory() as directory:
+            cluster.evidence = Path(directory)
+            with self.assertRaisesRegex(AssertionError, "integrity failed"):
+                ledger.checkpoint(cluster, (1,), "upgrade")
+            receipt = json.loads((cluster.evidence / "upgrade-integrity.json").read_text())["1"]
+        self.assertEqual([call.kwargs["Key"] for call in self.s3.get_object.call_args_list], ["a", "b"])
+        self.assertEqual(receipt["verifiedObjectsAndVersions"], 1)
+        failure, = receipt["failures"]
+        self.assertEqual((failure["key"], failure["operation"], failure["status"], failure["requestId"]),
+                         ("a", "HeadObject", 503, "first-head"))
+
+    def test_checkpoint_reads_all_known_versions_after_an_inventory_error(self):
+        cluster = Mock()
+        cluster.s3.return_value = nullcontext(self.s3)
+        self.s3.get_bucket_versioning.return_value = {"Status": "Enabled"}
+        self.s3.get_paginator.return_value.paginate.side_effect = [ClientError({
+            "Error": {"Code": "ServiceUnavailable"}, "ResponseMetadata": {"HTTPStatusCode": 503, "RequestId": "list"},
+        }, "ListObjectVersions"), [{"Contents": [{"Key": "item", "Size": 1}]}]]
+        self.s3.get_object.side_effect = [{"Body": BytesIO(value)} for value in (b"x", b"y", b"y")]
+        self.s3.head_object.return_value["ContentLength"] = 1
+        ledger = Ledger(versions={"bucket": [
+            Version("item", "first", False, Object.from_bytes(b"x")),
+            Version("item", "second", True, Object.from_bytes(b"y")),
+        ]}, versioning={"bucket": "Enabled"})
+        with TemporaryDirectory() as directory:
+            cluster.evidence = Path(directory)
+            with self.assertRaisesRegex(AssertionError, "integrity failed"):
+                ledger.checkpoint(cluster, (1,), "upgrade")
+            receipt = json.loads((cluster.evidence / "upgrade-integrity.json").read_text())["1"]
+        self.assertEqual([call.kwargs.get("VersionId") for call in self.s3.get_object.call_args_list],
+                         ["first", "second", None])
+        self.assertEqual(receipt["verifiedObjectsAndVersions"], 2)
+        failure, = receipt["failures"]
+        self.assertEqual((failure["check"], failure["requestId"]), ("version-inventory", "list"))
+
     def test_checkpoint_retains_object_readback_when_pending_upload_is_missing(self):
         cluster = Mock()
         cluster.s3.return_value = nullcontext(self.s3)
