@@ -40,7 +40,50 @@ Replication reports source-local reads, proxy-eligible client reads, and target 
 
 After an original attempt fails, applicable diagnostic contexts run on newly provisioned, independent drives. `scanner-after-upgrade` seeds on the source with its Scanner disabled and enables it on the upgraded media. `tier-after-upgrade` seeds the original object versions before upgrading and configures the tier on the target. `bucket-metadata-after-upgrade` uses a supported bucket tagging operation to exercise target metadata initialization and retains the tags in the integrity ledger. `fresh-target` seeds directly on the target and exercises the same downstream operations. Each attempt has its own provenance, phase results and integrity receipts. Continuations that upgrade source media retain the source-created object versions, and the fresh target control has its own version IDs and baseline.
 
-The default `contexts` list contains every context. Set `"contexts": ["original"]` to run the original path alone or select a diagnostic context for cases it supports. The original case verdict and suite qualification remain failed when a continuation passes. For diagnosis-only plans, read the selected results under `cases.<case>.continuations`. The run produces diagnostic evidence and leaves upgrade qualification failed. A release report can carry forward an earlier result when its version pair, topology, relevant fixture and assertions still match. Keep its environment and evidence reference attached.
+The default `contexts` list contains every context. Set `"contexts": ["original"]` to run the original path alone or select a diagnostic context for cases it supports. Original case verdicts stay under `cases` and contribute to `originalPass`. For diagnosis-only plans, read `cases.<case>.continuations` and `candidateQualification`. A release report can carry forward an earlier result when its version pair, topology, relevant fixture and assertions still match. Keep its environment and evidence reference attached.
+
+### Frozen Tier history and mutation recovery
+
+Selecting an original Tier case also runs `legacy-tier-history` once per artifact pair. It uses a one-process four-drive source and an independent warm server, both running the pinned source artifact. The frozen source creates two versions of one key and completes both transitions before any candidate starts. The candidate replaces only the source process on the same drives. The warm process and its media stay in place. Source, candidate, candidate restart, and restore checkpoints compare the exact source version inventory, full SHA-256, range reads, metadata and tags. The source and warm objects are associated by distinct full-body SHA-256 and size, and the remote key and optional version ID must stay the same. A Restore by the original noncurrent version ID must complete and survive a candidate restart. Read this result under `tierQualification.historicalTransition`; the original distributed cases keep their own seeding and verdicts.
+
+The optional TierAdd recovery lane consumes two **stopped disposable lab captures** of the selected source artifact. The `prepared` capture must contain both Prepared records with the original `config/tier-config.bin` generation. The `committed` capture must contain both Committed records and the newly persisted config while the initiating client has no acknowledgement. The capture and replay commands run separately so each artifact has an explicit role.
+
+On a dedicated Linux Docker host with pidfd support, prepare and build the local read-only tools before starting the capture. The capture runner needs host `/proc` visibility and checks each PID against its exact Docker container cgroup before sending any signal. Supply a clean RustFS codec checkout and its full commit SHA. Preparation creates a disposable checkout at that exact commit, adds the reader as an `ecstore` example, and records the source and lockfile digests. Build from the disposable checkout so both tools use the original workspace's dependency patches, Cargo configuration, toolchain and lockfile. Build the tools sequentially. The source and candidate server artifacts remain the pinned artifacts in the upgrade plan.
+
+```sh
+python3 -m scripts.validation_pool.prepare_tier_intent_reader \
+  --rustfs "$RUSTFS_CODEC_CHECKOUT" --commit "$RUSTFS_CODEC_SHA" --output /lab/tier-intent-reader
+(
+  set -e
+  cd /lab/tier-intent-reader
+  cargo build --locked --release -p rustfs-ecstore --example tier-intent-payload
+  cargo build --locked --release -p rustfs-filemeta --example dump_fileinfo
+)
+```
+
+Retain `/lab/tier-intent-reader/source.json` with the capture report. It identifies the exact codec commit, workspace manifest, lockfile, example source and locked build commands. `capture-report.json` records the SHA-256 of the two executables that were actually supplied to the runner.
+
+Set `RUSTFS_TIER_FIXTURE_SECRET` to the same disposable fixture secret for capture and replay. Run the capture with a new private output directory outside any directory uploaded as test evidence. The capture command starts only the selected source binary, seeds both control versions and streams them from every source endpoint, and sends one signed TierAdd request per fresh attempt. Prepared attempts delay a single fixture peer at request start or when the coordinator record appears. Committed attempts delay the same peer once the config starts changing. Only observed quorum records trigger the source interruption. The runner rejects an attempt if any HTTP response bytes reached the client or if the client was disconnected before the interruption. After the source processes have stopped, the reader verifies the shard checksums, reconstructs both exact intent payloads, and confirms that the stopped drives contain the expected config generation and both record ETags. The remaining fixture processes are cleaned up before another attempt.
+
+```sh
+python3 -m scripts.validation_pool.upgrade_tier_capture \
+  --config resolved-upgrade/plan.json --output /lab/private-tier-capture \
+  --inspector /lab/tier-intent-reader/target/release/examples/dump_fileinfo \
+  --intent-reader /lab/tier-intent-reader/target/release/examples/tier-intent-payload
+```
+
+Capture runs the Committed attempts first so the later Prepared capture has time to reach the candidate before expiration. Review `capture-report.json` and `attempts/` for states whose bounded attempts missed the window. Delaying a process can also delay its disk and lock RPCs. A missing state remains unverified and requires a new capture or a method-specific fault barrier. Each accepted state directory contains `capture.json`, `coordinator.json`, `peer.json`, `interruption.json`, and the full `nodeN/data/rustfsD/` trees. For a separate lab capture use the same topology, source-process SHA receipts and exact original control payloads. Include the original client observations before and after the source stopped and after the connection closed. Replay rejects media without that receipt. Keep the capture media and credentials private.
+
+```sh
+python3 -m scripts.validation_pool.upgrade_expansion \
+  --config resolved-upgrade/plan.json --evidence-dir upgrade-evidence \
+  --tier-transaction-bundle /lab/private-tier-capture \
+  --tier-transaction-inspector /lab/tier-intent-reader/target/release/examples/dump_fileinfo
+```
+
+Replay copies the old drive trees onto fresh isolated ext4 filesystems and checks the captured config and intent ETags against a source-set majority before boot. Only the candidate runs on the copied source media. Prepared recovery checks both records while unexpired, then restart after expiration must preserve the old config and clear the abandoned coordinator. A capture already expired at candidate observation time still exercises expired recovery, with the unexpired part reported as `not-verified`. Committed recovery must publish the already-persisted generation on every source node, clear the coordinator, and retain the matching terminal peer record until its retention expires. On another restart, the config generation, terminal state, physical drive identities and complete control-object reads must remain correct. `tierQualification.transactionRecovery` carries a separate result for each capture. `tierQualification.candidateCompatibility` requires the historical transition and both recovery results when Tier cases are selected. A missing capture leaves that qualification `not-verified` and the suite exit nonzero. The original distributed case keeps its actual verdict and source error in `cases`.
+
+`candidateQualification` can accept the pinned beta.11 package's known TierAdd prepare-lock timeout or commit-replay precondition failure. The original case must have no other failed phase, the independently seeded `tier-after-upgrade` continuation must pass, and the historical transition and both transaction checks must pass. The result retains the original failed response and identifies the accepted frozen source limitation. Other source artifacts and other TierAdd errors retain their original failure verdict.
 
 ## Run an exact pair on a dedicated Linux test host
 
