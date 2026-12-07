@@ -9,7 +9,7 @@ on:
         default: '1.0.0-beta.11'
         type: string
       to_version:
-        description: Target release tag, nightly, nightly:<run>:<attempt>, or nightly@<commit>
+        description: Target release tag, nightly selector, or validation:<run>:<attempt> for staging
         required: true
         default: nightly
         type: string

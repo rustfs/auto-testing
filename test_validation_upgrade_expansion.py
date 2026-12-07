@@ -129,6 +129,40 @@ class PlanTests(unittest.TestCase):
         self.assertEqual(manifest["source_sha"], "a" * 40)
         resolve.assert_called_once_with(1, 2)
 
+    @patch.object(resolver, "resolve")
+    @patch.object(resolver, "release")
+    def test_validation_target_pins_the_same_package_in_the_shared_plan(self, release, resolve):
+        digest = "a" * 64
+        source_sha = "b" * 40
+        url = f"https://dl.rustfs.com/artifacts/rustfs/packages/validation/runs/23/2/{digest}/rustfs.deb"
+        release.return_value = json.loads(EXAMPLE.read_text())["source"]
+        resolve.return_value = {"manifest": {
+            "channel": "validation", "package_sha256": digest, "package_url": url, "source_sha": source_sha,
+        }}
+        with TemporaryDirectory() as directory:
+            output = Path(directory) / "resolved-upgrade"
+            resolver.main([
+                "--from-version", "1.0.0-beta.11", "--to-version", "validation:23:2",
+                "--output-dir", str(output), "--coverage", "core",
+            ])
+            artifact = Plan.load(output / "plan.json", None).target
+        self.assertEqual((artifact.location, artifact.sha256, artifact.source_sha), (url, digest, source_sha))
+        self.assertEqual(artifact.format, "deb")
+        resolve.assert_called_once_with(23, 2, allow_validation=True)
+
+    @patch.object(resolver, "resolve")
+    def test_validation_selector_requires_an_explicit_target_attempt(self, resolve):
+        for selector, role in (("validation:23", "target"), ("validation:23:2", "source")):
+            with self.subTest(selector=selector, role=role), self.assertRaises(ValueError):
+                resolver.version(selector, ROOT, role)
+        resolve.assert_not_called()
+
+    @patch.object(resolver, "resolve", return_value={"manifest": {"source_ref": "main"}})
+    def test_validation_selector_rejects_a_nightly_build(self, resolve):
+        with self.assertRaisesRegex(ValueError, "not a validation package"):
+            resolver.version("validation:23:2", ROOT, "target")
+        resolve.assert_called_once_with(23, 2, allow_validation=True)
+
 
 class AdminAdmissionTests(unittest.TestCase):
     def test_decommission_rejection_keeps_old_pool_and_checks_all_readbacks(self):

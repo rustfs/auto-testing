@@ -2,6 +2,8 @@
 
 Run **RustFS Upgrade and Expansion** in GitHub Actions with `from_version` and `to_version`. Use release tags such as `1.0.0-beta.11` or `1.0.7`. Use `nightly` for the latest successful scheduled main build, `nightly:<run>:<attempt>` for a specific attempt, or `nightly@<40-character-commit>` for an exact main build. The workflow resolves the pair and publishes it as `resolved-upgrade`. Reuse that artifact for the separate Aliyun run so both environments verify the same package bytes. The full matrix is the default.
 
+To test a staged fix before it lands on main, set `to_version` to `validation:<run>:<attempt>` from a successful upstream validation-package build. The resolver verifies build provenance and writes the immutable package URL, package SHA-256, and exact source commit into the shared plan. Use a pinned main nightly for final upgrade acceptance.
+
 The GitHub-hosted auto-testing job provisions independent loop-backed ext4 drives. For an Aliyun run, the existing controller provisions a separate ECS Spot machine and runs the same multi-node fixture there. Each run exercises distributed RustFS processes and independent drive filesystems on a single Linux host. Cross-machine failure domains need separate fleet coverage.
 
 ## Case coverage

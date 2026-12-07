@@ -40,6 +40,17 @@ def release(tag, repository=UPSTREAM):
 
 
 def version(selector, directory, role):
+    if selector.startswith("validation"):
+        require(role == "target", "Validation packages are only supported as the target")
+        match = re.fullmatch(r"validation:([1-9]\d*):([1-9]\d*)", selector)
+        require(match is not None, "Use validation:<run>:<attempt> for an exact staging package")
+        run, attempt = map(int, match.groups())
+        manifest = resolve(run, attempt, allow_validation=True)["manifest"]
+        require(manifest.get("channel") == "validation", "Selected build is not a validation package")
+        return {
+            "url": manifest["package_url"], "sha256": manifest["package_sha256"],
+            "source_sha": manifest["source_sha"], "format": "deb",
+        }
     if not selector.startswith("nightly"):
         return release(selector)
     match = re.fullmatch(r"nightly(?::([1-9]\d*)(?::([1-9]\d*))?|@([a-f0-9]{40}))?", selector)
