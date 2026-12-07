@@ -192,6 +192,14 @@ class Ledger:
         finally:
             write_json(report, receipts)
 
+    def record_checkpoint(self, cluster, nodes, label, phases):
+        try:
+            self.checkpoint(cluster, nodes, label)
+        except Exception as error:
+            phases[label] = {"pass": False, "error": str(error)}
+        else:
+            phases[label] = {"pass": True}
+
 
 def verify_current(s3, bucket, records, *, read=True, optional=None):
     possible = records | (optional or {})

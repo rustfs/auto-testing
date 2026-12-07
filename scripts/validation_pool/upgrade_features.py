@@ -34,14 +34,14 @@ class ScannerWindowUnavailable(AssertionError):
     pass
 
 
-def missing_node_shards(cluster, node, ledger, active, label):
+def missing_node_shards(cluster, node, ledger, active, label, phases):
     key = f"heal/{label}"
     group = tuple(member for member in active if member != node)
     cluster.stop((node,))
     with cluster.s3(group[0]) as s3:
         _, ledger.plain[pool.BUCKET][key] = put(s3, pool.BUCKET, key, payload(key, 3 * 1024 * 1024))
     pool.require(not node_shards(cluster, node, key), f"{label}: target already contains shards")
-    ledger.checkpoint(cluster, group, label)
+    ledger.record_checkpoint(cluster, group, label, phases)
     return Fault("heal", node, key=key)
 
 
@@ -53,15 +53,15 @@ def node_shards(cluster, node, key):
     )
 
 
-def inject_before_upgrade(cluster, active, name, ledger):
+def inject_before_upgrade(cluster, active, name, ledger, phases):
     if name.startswith("legacy-heal"):
-        return missing_node_shards(cluster, active[-1], ledger, active, "legacy-node-down")
+        return missing_node_shards(cluster, active[-1], ledger, active, "legacy-node-down", phases)
     return None
 
 
-def inject_before_expansion(cluster, active, name, ledger, timeout):
+def inject_before_expansion(cluster, active, name, ledger, timeout, phases):
     if name.startswith("heal") or name.startswith("all-features"):
-        fault = missing_node_shards(cluster, active[-1], ledger, active, "pre-expand-node-down")
+        fault = missing_node_shards(cluster, active[-1], ledger, active, "pre-expand-node-down", phases)
         cluster.start((fault.node,))
         cluster.wait_ready(active)
         return fault
