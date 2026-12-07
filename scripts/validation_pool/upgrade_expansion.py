@@ -1,0 +1,572 @@
+"""Run a version-pinned upgrade and expansion matrix on disposable Linux disks."""
+
+from argparse import ArgumentParser
+from dataclasses import asdict, dataclass
+import json
+from pathlib import Path
+import re
+import shutil
+import stat
+import sys
+import tarfile
+import tempfile
+import time
+from urllib.parse import urlsplit
+import zipfile
+
+from botocore.exceptions import ClientError
+
+from . import expansion_gate as pool
+from .expansion_disk import capture_object, capture_pools
+from .pool_status import rebalance_active, rebalance_complete
+from .upgrade_integrity import (
+    VERSIONED, complete_upload, mutate_version_history, payload, put, seed, stream_digest, verify_current,
+)
+from .upgrade_features import Features, inject_before_expansion, inject_before_upgrade, verify_recovery
+
+CASES = {
+    "upgrade-only": ("cold", "none", "none"),
+    "rolling-upgrade": ("rolling", "none", "none"),
+    "hot-no-rebalance": ("cold", "hot", "none"),
+    "hot-rebalance": ("cold", "hot", "complete"),
+    "cold-no-rebalance": ("cold", "cold", "none"),
+    "cold-rebalance": ("cold", "cold", "complete"),
+    "hot-reject-and-retry": ("cold", "hot", "none"),
+    "fresh-target-control": ("fresh", "hot", "complete"),
+    "legacy-heal-hot": ("cold", "hot", "none"),
+    "legacy-heal-cold-rebalance": ("cold", "cold", "complete"),
+    "heal-hot-rebalance": ("cold", "hot", "complete"),
+    "heal-cold": ("cold", "cold", "none"),
+    "scanner-hot-rebalance": ("cold", "hot", "complete"),
+    "scanner-cold": ("cold", "cold", "none"),
+    "rebalance-restart": ("cold", "hot", "restart"),
+    "rebalance-concurrent-versions": ("cold", "hot", "versions"),
+    "ilm-hot-rebalance": ("cold", "hot", "complete"),
+    "tier-hot-rebalance": ("cold", "hot", "complete"),
+    "replication-cold-rebalance": ("cold", "cold", "complete"),
+    "all-features-hot-rebalance": ("cold", "hot", "complete"),
+}
+DEFAULT_CASES = tuple(CASES)[:6]
+RC_CASES = {"tier-hot-rebalance", "replication-cold-rebalance", "all-features-hot-rebalance"}
+
+
+def fields(document, names, label):
+    pool.require(isinstance(document, dict), f"{label} must be an object")
+    pool.require(not document.keys() - names, f"{label}: unknown fields {sorted(document.keys() - names)}")
+
+
+def integer(value, minimum, label):
+    pool.require(type(value) is int and value >= minimum, f"{label} must be an integer >= {minimum}")
+    return value
+
+
+@dataclass(frozen=True)
+class Artifact:
+    location: str
+    sha256: str
+    format: str
+    version: str | None = None
+    source_sha: str | None = None
+    run: int | None = None
+    attempt: int | None = None
+
+    @classmethod
+    def parse(cls, document, base):
+        fields(document, {"path", "url", "format", "sha256", "version", "source_sha", "nightly_manifest"}, "artifact")
+        if "nightly_manifest" in document:
+            fields(document, {"nightly_manifest"}, "nightly artifact")
+            manifest_path = (base / document["nightly_manifest"]).resolve(strict=True)
+            manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+            pool.require(manifest.get("source_ref") == "main", "Expected a nightly main candidate")
+            artifact = cls.parse({
+                "url": manifest["package_url"], "sha256": manifest["package_sha256"],
+                "source_sha": manifest["source_sha"], "format": "deb",
+            }, base)
+            run = integer(manifest["build_run_id"], 1, "nightly run")
+            attempt = integer(manifest["build_run_attempt"], 1, "nightly attempt")
+            pool.require(
+                f"/runs/{run}/{attempt}/{artifact.sha256}/" in urlsplit(artifact.location).path,
+                "Nightly package URL is not bound to its run, attempt and SHA-256",
+            )
+            return cls(artifact.location, artifact.sha256, "deb", source_sha=artifact.source_sha, run=run, attempt=attempt)
+        pool.require(("url" in document) != ("path" in document), "Specify exactly one artifact url or path")
+        digest = document.get("sha256")
+        pool.require(isinstance(digest, str) and re.fullmatch(r"[0-9a-f]{64}", digest), "Artifact SHA-256 is required")
+        archive = document.get("format")
+        pool.require(archive in ("zip", "tar.gz", "deb", "binary"), "Unsupported artifact format")
+        version = document.get("version")
+        source_sha = document.get("source_sha")
+        pool.require(version is None or isinstance(version, str) and version.strip(), "Invalid version")
+        pool.require(source_sha is None or isinstance(source_sha, str) and re.fullmatch(r"[0-9a-f]{40}", source_sha),
+                     "Invalid artifact source SHA")
+        pool.require(version or source_sha, "A version or source commit is required")
+        if "url" in document:
+            location = document["url"]
+            url = urlsplit(location)
+            pool.require(url.scheme == "https" and url.hostname and not (url.username or url.password),
+                         "Artifact URL must use HTTPS without embedded credentials")
+        else:
+            location = str((base / document["path"]).resolve())
+        return cls(location, digest, archive, version, source_sha)
+
+    def download(self, package):
+        if self.location.startswith("https://"):
+            pool.run(
+                "curl", "--fail", "--silent", "--show-error", "--location", "--proto", "=https",
+                "--proto-redir", "=https", "--max-time", "300", "--output", str(package), "--", self.location,
+            )
+        else:
+            shutil.copyfile(self.location, package)
+        pool.require(pool.sha256(package) == self.sha256, f"{package.name}: artifact SHA-256 mismatch")
+
+    def prepare(self, directory, image, executable="rustfs", cache=None):
+        directory.mkdir()
+        package = directory / "download"
+        if cache is None:
+            self.download(package)
+        else:
+            shutil.copyfile(cache / self.sha256, package)
+            pool.require(pool.sha256(package) == self.sha256, f"{directory.name}: cached artifact SHA-256 mismatch")
+        binary = directory / executable
+        if self.format == "zip":
+            with zipfile.ZipFile(package) as archive:
+                members = [
+                    row for row in archive.infolist()
+                    if Path(row.filename).name == executable and not row.is_dir()
+                ]
+                pool.require(
+                    len(members) == 1 and not stat.S_ISLNK(members[0].external_attr >> 16),
+                    f"Expected one regular {executable} in ZIP",
+                )
+                with archive.open(members[0]) as source, binary.open("xb") as target:
+                    shutil.copyfileobj(source, target)
+        elif self.format == "tar.gz":
+            with tarfile.open(package, mode="r:gz") as archive:
+                members = [member for member in archive if Path(member.name).name == executable and member.isfile()]
+                pool.require(len(members) == 1, f"Expected one regular {executable} in tar archive")
+                with archive.extractfile(members[0]) as source, binary.open("xb") as target:
+                    shutil.copyfileobj(source, target)
+        elif self.format == "deb":
+            pool.run("dpkg-deb", "--extract", str(package), str(directory / "package"))
+            root = (directory / "package").resolve()
+            extracted = root / "usr/bin" / executable
+            pool.require(
+                extracted.is_file() and not extracted.is_symlink() and extracted.resolve().is_relative_to(root),
+                f"Debian package is missing a regular usr/bin/{executable}",
+            )
+            shutil.copyfile(extracted, binary)
+        else:
+            package.replace(binary)
+        binary.chmod(0o755)
+        version = pool.run(
+            "docker", "run", "--rm", "--pull=never",
+            "--mount", f"type=bind,source={binary},target=/opt/{executable},readonly",
+            "--entrypoint", f"/opt/{executable}", image, "--version",
+        )
+        if self.version:
+            pattern = r"(?<![\w.-])v?" + re.escape(self.version) + r"(?![\w.+-])"
+            pool.require(re.search(pattern, version), f"{directory.name}: expected {self.version}, got {version}")
+        return binary, {**asdict(self), "reportedVersion": version, "binarySha256": pool.sha256(binary)}
+
+
+@dataclass(frozen=True)
+class Plan:
+    source: Artifact
+    target: Artifact
+    rc: Artifact | None
+    scenario: pool.ExpansionScenario
+    existing_pools: int
+    cases: tuple[str, ...]
+    objects: int
+    object_bytes: int
+    timeout: int
+
+    @classmethod
+    def load(cls, path, selection):
+        config = json.loads(path.read_text(encoding="utf-8"))
+        fields(config, {
+            "source", "target", "rc", "pools", "existing_pools", "cases", "objects", "object_bytes", "timeout_seconds",
+        }, "plan")
+        cases = selection or config.get("cases", DEFAULT_CASES)
+        pool.require(isinstance(cases, (list, tuple)) and cases and all(
+            isinstance(case, str) and case in CASES for case in cases
+        ) and len(cases) == len(set(cases)), f"Invalid or repeated case names: {cases}")
+        profiles = config.get("pools", [{"nodes": 4, "drives": 4, "parity": 4}] * 2)
+        pool.require(isinstance(profiles, list), "pools must be an ordered list")
+        for profile in profiles:
+            fields(profile, {"nodes", "drives", "parity", "first_drive", "set_count"}, "pool")
+            for name, value in profile.items():
+                integer(value, 0 if name in {"parity", "first_drive"} else 1, name)
+        scenario = pool.ExpansionScenario("configured", "Configured expansion", tuple(pool.PoolSpec(**p) for p in profiles))
+        existing = integer(config.get("existing_pools", 1), 1, "existing_pools")
+        pool.require(existing < len(profiles), "At least one extra pool is required")
+        if "rolling-upgrade" in cases:
+            pool.require(
+                all(profile.tolerates_single_node_write_loss() for profile in scenario.pools[:existing]),
+                "The rolling availability case requires write quorum with one node offline in each existing pool",
+            )
+        rc = Artifact.parse(config["rc"], path.parent) if "rc" in config else None
+        pool.require(rc is not None or not RC_CASES.intersection(cases), "The selected feature cases require an rc artifact")
+        return cls(
+            Artifact.parse(config["source"], path.parent), Artifact.parse(config["target"], path.parent), rc,
+            scenario, existing, tuple(cases), integer(config.get("objects", 8), 4, "objects"),
+            integer(config.get("object_bytes", 2 * 1024 * 1024 + 65536), 2 * 1024 * 1024 + 1, "object_bytes"),
+            integer(config.get("timeout_seconds", 240), 1, "timeout_seconds"),
+        )
+
+
+def placements(cluster, allocations, keys, label):
+    roots = cluster.disk_roots(allocations)
+    formats = capture_pools(roots)
+    objects = {
+        key: capture_object(roots, pool.BUCKET, key, formats=formats, require_external=True)["poolIndex"]
+        for key in keys
+    }
+    pool.write_json(cluster.evidence / f"{label}-placement.json", {"formats": formats, "poolsByKey": objects})
+    return formats, objects
+
+
+def verify_binaries(cluster, expected, label):
+    observed = {
+        node: pool.run("docker", "exec", cluster.name(node), "sha256sum", "/proc/1/exe").split()[0]
+        for node in expected
+    }
+    pool.write_json(cluster.evidence / f"{label}-binaries.json", {"expected": expected, "observed": observed})
+    pool.require(observed == expected, f"{label}: an active process is running an unexpected binary")
+
+
+def verify_rebalance_idle(cluster, nodes, label):
+    observed = {node: cluster.admin(node, "GET", "/rebalance/status") for node in nodes}
+    pool.write_json(cluster.evidence / f"{label}-rebalance-idle.json", observed)
+    pool.require(
+        all(code == 404 and "NoSuchResource" in str(body) for code, body in observed.values()),
+        f"{label}: expected no persisted Rebalance operation",
+    )
+
+
+def drop_live_keys(cluster, nodes, ledger, *, allow_unwritten=False):
+    with cluster.s3(nodes[0]) as s3:
+        for node in nodes:
+            key = f"live/node{node}"
+            expected = pool.live_corpus((node,))[key]
+            try:
+                size, digest = stream_digest(s3.get_object(Bucket=pool.BUCKET, Key=key))
+            except ClientError as error:
+                if allow_unwritten and error.response["ResponseMetadata"]["HTTPStatusCode"] == 404:
+                    continue
+                raise
+            pool.require(size > 0 and digest == expected, f"Acknowledged live write {key} is unreadable")
+            s3.delete_object(Bucket=pool.BUCKET, Key=key)
+        verify_current(s3, pool.BUCKET, ledger.plain[pool.BUCKET], read=False)
+
+
+def add_pool(cluster, mode, active, joining, next_allocations, volumes, parity, ledger, label):
+    old_processes = cluster.processes(active)
+    profiles = tuple(profile for _, profile in next_allocations)
+    if mode == "hot":
+        def prepare_joiners():
+            cluster.stage(joining, volumes, profiles[0].stripe_width, parity)
+            cluster.start_new(joining)
+
+        anchor = "before/000"
+        with pool.live_io(cluster, active, anchor, ledger.plain[pool.BUCKET][anchor].sha256, label) as traffic:
+            receipt = pool.hot_apply(cluster, active[0], "expand", volumes, prepare_joiners, traffic, label)
+        pool.require(
+            (receipt["previousPoolCount"], receipt["newPoolCount"]) == (len(profiles) - 1, len(profiles)),
+            "Hot reload returned an unexpected pool count",
+        )
+        drop_live_keys(cluster, active, ledger)
+    else:
+        begin = time.monotonic()
+        cluster.stop(active)
+        cluster.stage(active + joining, volumes, profiles[0].stripe_width, parity)
+        cluster.start_new(joining)
+        cluster.start(active)
+    nodes = active + joining
+    cluster.wait_ready(nodes)
+    if mode == "cold":
+        pool.write_json(cluster.evidence / f"{label}-restart-window.json", {"readySeconds": time.monotonic() - begin})
+    after = cluster.processes(nodes)
+    pool.require(all((old_processes[node] == after[node]) == (mode == "hot") for node in active),
+                 f"{label}: process identities do not match {mode} expansion")
+    pool.write_json(cluster.evidence / f"{label}-processes.json", {"before": old_processes, "after": after})
+    pool.write_json(cluster.evidence / f"{label}-boot.json", cluster.require_boot(nodes, volumes, profiles, parity))
+    pool.geometry(cluster, nodes, profiles, label, volumes)
+    pool.probe_new_pool_placement(cluster, joining[0], next_allocations, len(profiles) - 1, label=f"{label}-new-pool")
+    with cluster.s3(joining[0]) as s3:
+        key = f"added/{len(profiles)}"
+        _, ledger.plain[pool.BUCKET][key] = put(s3, pool.BUCKET, key, payload(key, 257))
+    ledger.checkpoint(cluster, nodes, label)
+    return nodes
+
+
+def reject_bad_topology(cluster, active, volumes, width, ledger):
+    coordinator = active[0]
+    prior = cluster.admin_ok(coordinator, "GET", "/pools/maintenance/status")
+    config = cluster.config_state(active)
+    processes = cluster.processes(active)
+    cluster.admin_ok(coordinator, "POST", "/pools/maintenance/enter", {"mode": "expand"})
+    try:
+        code, response = cluster.admin(coordinator, "POST", "/pools/config/check", {
+            "mode": "expand", "volumesSpec": pool._invalid_mixed_width_candidate(volumes, width),
+        })
+        pool.require(
+            code in (400, 409, 412) or code == 200 and isinstance(response, dict) and response.get("valid") is False,
+            f"Invalid expansion topology accepted: HTTP {code}: {response}",
+        )
+        pool.require(
+            pool.matches_diagnostic(pool.diagnostic_messages(response), pool.GEOMETRY_REJECTION),
+            f"Topology rejected without an erasure geometry diagnostic: {response}",
+        )
+        pool.write_json(cluster.evidence / "invalid-topology.json", {"http": code, "response": response})
+    finally:
+        cluster.admin_ok(coordinator, "POST", "/pools/maintenance/exit", {"mode": "expand", "apply": False})
+    status = cluster.admin_ok(coordinator, "GET", "/pools/maintenance/status")
+    pool.require(
+        all(status[field] == prior[field] for field in ("topologyGeneration", "activeVolumes", "activePoolCount"))
+        and cluster.config_state(active) == config and cluster.processes(active) == processes,
+        "Rejected expansion changed the live or durable topology",
+    )
+    ledger.checkpoint(cluster, active, "after-rejected-expansion")
+
+
+def move(cluster, nodes, mode, ledger, timeout):
+    coordinator = nodes[0]
+    anchor = "before/000"
+    operation = None
+
+    def status():
+        document = cluster.admin_ok(coordinator, "GET", "/rebalance/status")
+        pool.write_json(cluster.evidence / "rebalance-status.json", document)
+        return document
+
+    def moving():
+        document = status()
+        pool.require(not rebalance_complete(document, operation), f"Rebalance completed before the {mode} window")
+        return rebalance_active(document, operation, require_progress=True)
+
+    if mode == "restart":
+        initial = cluster.admin_ok(coordinator, "POST", "/rebalance/start")
+        operation = initial["id"]
+
+        pool.wait_for("active rebalance with movement", moving, timeout)
+        survivors = tuple(node for node in nodes if node != coordinator)
+        cluster.stop((coordinator,))
+        try:
+            ledger.checkpoint(cluster, survivors, "rebalance-owner-stopped")
+        finally:
+            cluster.start((coordinator,))
+        cluster.wait_ready(nodes)
+        ledger.checkpoint(cluster, nodes, "rebalance-owner-restarted")
+        pool.wait_for("recovered rebalance", lambda: rebalance_complete(status(), operation), timeout)
+    else:
+        with pool.live_io(cluster, nodes, anchor, ledger.plain[pool.BUCKET][anchor].sha256, "rebalance-traffic") as traffic:
+            traffic["begin"] = time.monotonic()
+            code, initial = cluster.admin(coordinator, "POST", "/rebalance/start")
+            pool.require(code in (200, 202) and isinstance(initial, dict), f"Rebalance start failed: HTTP {code}")
+            operation = initial["id"]
+            pool.write_json(cluster.evidence / "rebalance-start.json", initial)
+            if mode == "versions":
+                pool.wait_for("active movement before version operations", moving, timeout)
+                with cluster.s3(nodes[-1]) as s3:
+                    mutate_version_history(s3, ledger, VERSIONED, "history/2", remove_version=True)
+                pool.require(moving(), "Version operations did not finish during active movement")
+            pool.wait_for("rebalance with positive completed movement", lambda: rebalance_complete(status(), operation), timeout)
+            traffic["end"] = time.monotonic()
+        drop_live_keys(cluster, nodes, ledger)
+    ledger.checkpoint(cluster, nodes, "rebalanced")
+    return operation
+
+
+def run_case(plan, name, source, target, rc, image, work, evidence, binary_digests):
+    upgrade, expansion, rebalance = CASES[name]
+    allocations = plan.scenario.pool_allocations()
+    if expansion == "none":
+        allocations = allocations[:plan.existing_pools]
+    profiles = tuple(profile for _, profile in allocations)
+    parity = profiles[0].parity
+    groups = [tuple(range(start, start + profile.nodes)) for start, profile in allocations]
+    existing = tuple(node for group in groups[:plan.existing_pools] for node in group)
+    all_nodes = tuple(node for group in groups for node in group)
+    volumes = [profile.volumes(start) for start, profile in allocations]
+    source_volumes = " ".join(volumes[:plan.existing_pools])
+    if plan.existing_pools == 1 and profiles[0].total_drives == 1:
+        source_volumes = profiles[0].startup()
+    nodes_drives = plan.scenario.node_drives()
+    features = Features(name, rc, len(all_nodes) + 1)
+    nodes_drives.update({node: (1,) for node in features.peers})
+    nodes = all_nodes + features.peers
+    scanner_env = (
+        {"RUSTFS_SCANNER_CYCLE": "10", "RUSTFS_SCANNER_START_DELAY_SECS": "2"}
+        if name.startswith("scanner") or features.expiry or features.tier else None
+    )
+    with pool.fixture(
+        target, image, evidence, name, nodes, node_drives=nodes_drives, scratch=work, server_env=scanner_env,
+    ) as cluster:
+        cluster.stage(existing, source_volumes, profiles[0].stripe_width, parity)
+        cluster.start_new(existing, binary=target if upgrade == "fresh" else source)
+        cluster.wait_ready(existing)
+        target_digest = binary_digests["target"]
+        active_digests = dict.fromkeys(existing, target_digest if upgrade == "fresh" else binary_digests["source"])
+        verify_binaries(cluster, active_digests, "source")
+        with cluster.s3(existing[0]) as s3:
+            count = max(plan.objects, 128) if rebalance in ("restart", "versions") else plan.objects
+            ledger = seed(s3, count, plan.object_bytes)
+        features.prepare(cluster, existing, ledger, plan.timeout)
+        ledger.checkpoint(cluster, existing, "source")
+        features.checkpoint(cluster, ledger, "source", plan.timeout)
+        stable_keys = tuple(key for key in ledger.plain[pool.BUCKET] if key.startswith("before/"))
+        source_allocations = allocations[:plan.existing_pools]
+        original_formats, original_locations = placements(cluster, source_allocations, stable_keys, "source")
+        fault = inject_before_upgrade(cluster, existing, name, ledger)
+        if upgrade != "fresh":
+            groups_to_upgrade = (existing,) if upgrade == "cold" else tuple((node,) for node in existing)
+            for group in groups_to_upgrade:
+                label = "upgrade" if upgrade == "cold" else f"upgrade-node{group[0]}"
+                if upgrade == "rolling":
+                    survivors = tuple(node for node in existing if node not in group)
+                    anchor = "before/000"
+                    with pool.live_io(cluster, survivors, anchor, ledger.plain[pool.BUCKET][anchor].sha256, label) as traffic:
+                        traffic["begin"] = time.monotonic()
+                        cluster.replace_binary(group, target, label)
+                        cluster.wait_ready(existing)
+                        traffic["end"] = time.monotonic()
+                    drop_live_keys(cluster, survivors, ledger)
+                else:
+                    cluster.replace_binary(group, target, label)
+                    cluster.wait_ready(existing)
+                active_digests.update(dict.fromkeys(group, target_digest))
+                verify_binaries(cluster, active_digests, label)
+                ledger.checkpoint(cluster, existing, label)
+        if fault:
+            verify_recovery(cluster, existing, ledger, fault, plan.timeout)
+        active = existing
+        ledger.checkpoint(cluster, active, "target-original-layout")
+        formats, located = placements(cluster, source_allocations, stable_keys, "target-original-layout")
+        pool.require(formats == original_formats and located == original_locations, "Upgrade changed original disk or pool identity")
+        features.checkpoint(cluster, ledger, "target-original-layout", plan.timeout)
+        fault = inject_before_expansion(cluster, active, name, ledger, plan.timeout)
+        if name == "hot-reject-and-retry":
+            reject_bad_topology(cluster, active, source_volumes, profiles[0].stripe_width, ledger)
+        for index in range(plan.existing_pools, len(allocations)):
+            active = add_pool(
+                cluster, expansion, active, groups[index], allocations[:index + 1],
+                " ".join(volumes[:index + 1]), parity, ledger, f"expand-p{index + 1}",
+            )
+            active_digests.update(dict.fromkeys(groups[index], target_digest))
+            verify_binaries(cluster, active_digests, f"expand-p{index + 1}")
+            formats, located = placements(cluster, allocations[:index + 1], stable_keys, f"expand-p{index + 1}")
+            pool.require(formats[:plan.existing_pools] == original_formats, "Expansion changed original disk identities")
+            pool.require(located == original_locations, "Expansion moved historical data before Rebalance")
+            features.checkpoint(cluster, ledger, f"expand-p{index + 1}", plan.timeout)
+
+        if fault and fault.kind == "heal":
+            verify_recovery(cluster, active, ledger, fault, plan.timeout)
+        features.begin_operations(cluster, active, ledger)
+        try:
+            operation = move(cluster, active, rebalance, ledger, plan.timeout) if rebalance != "none" else None
+        except Exception as error:
+            try:
+                drop_live_keys(cluster, active, ledger, allow_unwritten=True)
+                ledger.checkpoint(cluster, active, "rebalance-failed")
+            except Exception as integrity_error:
+                raise AssertionError(f"{error}; failure-state integrity check also failed: {integrity_error}") from error
+            raise
+        features.settle_operations(cluster, active, ledger, plan.timeout)
+        if fault and fault.kind == "scanner":
+            verify_recovery(cluster, active, ledger, fault, plan.timeout)
+        if operation:
+            _, moved = placements(cluster, allocations, stable_keys, "rebalanced")
+            pool.require(moved != original_locations, "Rebalance reported movement without moving any historical sample")
+        else:
+            _, located = placements(cluster, allocations, stable_keys, "without-rebalance")
+            pool.require(located == original_locations, "Historical placement changed without Rebalance")
+            if expansion != "none":
+                verify_rebalance_idle(cluster, active, "without-rebalance")
+        ledger.checkpoint(cluster, active, "background-settled")
+        features.checkpoint(cluster, ledger, "background-settled", plan.timeout)
+
+        cluster.stop(active)
+        cluster.start(active)
+        cluster.wait_ready(active)
+        verify_binaries(cluster, active_digests, "full-restart")
+        ledger.checkpoint(cluster, active, "full-restart")
+        features.checkpoint(cluster, ledger, "full-restart", plan.timeout)
+        final_formats, final_locations = placements(cluster, allocations, stable_keys, "full-restart")
+        pool.require(final_formats == formats, "Restart changed persisted disk or pool identity")
+        if not operation:
+            pool.require(final_locations == original_locations, "Restart moved historical data without Rebalance")
+            if expansion != "none":
+                verify_rebalance_idle(cluster, active, "full-restart")
+        with cluster.s3(active[-1]) as s3:
+            complete_upload(s3, ledger)
+        ledger.checkpoint(cluster, active, "multipart-completed")
+        return {"rebalanceId": operation, "nodeCount": len(active), "poolCount": len(allocations)}
+
+
+def main(argv=None):
+    parser = ArgumentParser(description=__doc__)
+    parser.add_argument("--config", type=Path, required=True)
+    parser.add_argument("--case", action="append", choices=tuple(CASES), help="Replace default case selection")
+    parser.add_argument("--evidence-dir", type=Path)
+    parser.add_argument("--scratch", type=Path, help="Linux filesystem for independent temporary drives")
+    parser.add_argument("--artifact-cache", type=Path, help="Read previously verified artifacts and the cached Docker image")
+    parser.add_argument("--prefetch", action="store_true", help="Download pinned packages and Docker image, then exit")
+    parser.add_argument("--plan", action="store_true", help="Validate and print configuration without running the fixture")
+    args = parser.parse_args(argv)
+    try:
+        plan = Plan.load(args.config.resolve(), args.case)
+        if args.plan:
+            print(json.dumps(asdict(plan), indent=2))
+            return 0
+        pool.require(sys.platform == "linux", "Run on an isolated Linux Docker host")
+        cache = args.artifact_cache.resolve() if args.artifact_cache else None
+        if args.prefetch:
+            pool.require(cache is not None, "--prefetch requires --artifact-cache")
+            cache.mkdir(parents=True, exist_ok=False)
+            pool.run("docker", "pull", pool.BASE_IMAGE, timeout=600)
+            for artifact in (plan.source, plan.target, plan.rc):
+                if artifact and not (cache / artifact.sha256).exists():
+                    artifact.download(cache / artifact.sha256)
+            return 0
+        pool.require(args.evidence_dir is not None, "--evidence-dir is required")
+        evidence = args.evidence_dir.resolve()
+        evidence.mkdir(parents=True, exist_ok=False)
+        work = args.scratch.resolve(strict=True) if args.scratch else None
+    except (KeyError, TypeError, OSError, ValueError, AssertionError) as error:
+        parser.error(str(error))
+
+    report = {"schema": 1, "pass": False, "plan": asdict(plan), "cases": {}}
+    try:
+        with tempfile.TemporaryDirectory(prefix="rustfs-upgrade-artifacts-", dir=work) as directory:
+            root = Path(directory)
+            if cache is None:
+                pool.run("docker", "pull", pool.BASE_IMAGE, timeout=600)
+            image = pool.run("docker", "image", "inspect", "--format", "{{.Id}}", pool.BASE_IMAGE)
+            report["image"] = image
+            source, report["source"] = plan.source.prepare(root / "source", image, cache=cache)
+            target, report["target"] = plan.target.prepare(root / "target", image, cache=cache)
+            rc = None
+            if plan.rc:
+                rc, report["rc"] = plan.rc.prepare(root / "cli", image, "rc", cache=cache)
+            for name in plan.cases:
+                print(f"{name}: START", flush=True)
+                try:
+                    digests = {role: report[role]["binarySha256"] for role in ("source", "target")}
+                    row = run_case(plan, name, source, target, rc, image, work, evidence, digests)
+                    report["cases"][name] = {"pass": True, **row}
+                except Exception as error:
+                    report["cases"][name] = {"pass": False, "error": str(error), "errorType": type(error).__name__}
+                print(f"{name}: {report['cases'][name]}", flush=True)
+                pool.write_json(evidence / "report.json", report)
+        report["pass"] = all(report["cases"][name]["pass"] for name in plan.cases)
+    except Exception as error:
+        report["error"] = str(error)
+        print(str(error), file=sys.stderr)
+    finally:
+        pool.write_json(evidence / "report.json", report)
+    return 0 if report["pass"] else 1
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

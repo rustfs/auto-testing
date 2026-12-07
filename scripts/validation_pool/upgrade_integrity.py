@@ -1,0 +1,324 @@
+"""S3 integrity ledger shared by every upgrade and expansion checkpoint."""
+
+from collections import Counter
+from contextlib import closing
+from dataclasses import asdict, dataclass, field, replace
+import hashlib
+import json
+from urllib.parse import urlencode
+
+from botocore.exceptions import ClientError
+
+from .expansion_gate import BUCKET, require, write_json
+
+VERSIONED = "upgrade-history"
+SUSPENDED = "upgrade-suspended"
+LIFECYCLE = "upgrade-lifecycle"
+METADATA = {"fixture": "upgrade-expansion"}
+TAGS = [{"Key": "fixture", "Value": "retained"}]
+MPU_KEY = "multipart/pending"
+RANGE_START = 1
+RANGE_LENGTH = 63
+NIL_UUID = "00000000-0000-0000-0000-000000000000"
+
+
+@dataclass(frozen=True)
+class Object:
+    size: int
+    sha256: str
+    range_sha256: str
+
+    @classmethod
+    def from_bytes(cls, data):
+        return cls(
+            len(data), hashlib.sha256(data).hexdigest(),
+            hashlib.sha256(data[RANGE_START:RANGE_START + RANGE_LENGTH]).hexdigest(),
+        )
+
+
+def payload(key, size):
+    return hashlib.shake_128(key.encode()).digest(size)
+
+
+def put(s3, bucket, key, data):
+    reply = s3.put_object(
+        Bucket=bucket, Key=key, Body=data, ContentType="application/octet-stream",
+        Metadata=METADATA, Tagging=urlencode({row["Key"]: row["Value"] for row in TAGS}),
+    )
+    return reply, Object.from_bytes(data)
+
+
+def stream_digest(reply):
+    digest = hashlib.sha256()
+    size = 0
+    with closing(reply["Body"]) as body:
+        for block in iter(lambda: body.read(1024 * 1024), b""):
+            size += len(block)
+            digest.update(block)
+    return size, digest.hexdigest()
+
+
+def verify_object(s3, bucket, key, expected, version=None, *, metadata=True, tags=True):
+    args = {"Bucket": bucket, "Key": key}
+    if version is not None:
+        args["VersionId"] = version
+    head = s3.head_object(**args)
+    require(head["ContentLength"] == expected.size, f"{bucket}/{key}@{version}: HEAD length differs")
+    if metadata:
+        require(
+            head.get("Metadata") == METADATA and head.get("ContentType") == "application/octet-stream",
+            f"{bucket}/{key}@{version}: metadata differs",
+        )
+    size, digest = stream_digest(s3.get_object(**args))
+    require((size, digest) == (expected.size, expected.sha256), f"{bucket}/{key}@{version}: full GET differs")
+    if expected.size > RANGE_START:
+        end = min(RANGE_START + RANGE_LENGTH, expected.size) - 1
+        reply = s3.get_object(**args, Range=f"bytes={RANGE_START}-{end}")
+        actual = stream_digest(reply)
+        require(
+            reply["ResponseMetadata"]["HTTPStatusCode"] == 206
+            and reply.get("ContentRange") == f"bytes {RANGE_START}-{end}/{expected.size}",
+            f"{bucket}/{key}@{version}: Range headers differ",
+        )
+        require(
+            actual == (end - RANGE_START + 1, expected.range_sha256),
+            f"{bucket}/{key}@{version}: Range GET differs",
+        )
+    if tags:
+        require(s3.get_object_tagging(**args).get("TagSet") == TAGS, f"{bucket}/{key}@{version}: tags differ")
+
+
+def list_pages(s3, operation, bucket, expected_count):
+    for ordinal, page in enumerate(
+        s3.get_paginator(operation).paginate(Bucket=bucket, PaginationConfig={"PageSize": 2}),
+        start=1,
+    ):
+        require(ordinal <= expected_count + 1, f"{bucket}: excessive pages for {operation}")
+        yield page
+
+
+@dataclass(frozen=True)
+class Version:
+    key: str
+    version_id: str
+    latest: bool
+    data: Object | None
+
+
+@dataclass
+class Ledger:
+    plain: dict[str, dict[str, Object]] = field(default_factory=dict)
+    versions: dict[str, list[Version]] = field(default_factory=dict)
+    versioning: dict[str, str] = field(default_factory=dict)
+    lifecycle: dict[str, list[dict]] = field(default_factory=dict)
+    replication: dict[str, dict] = field(default_factory=dict)
+    expiry_pending: dict[str, dict[str, Object]] = field(default_factory=dict)
+    upload_id: str | None = None
+    parts: list[dict] = field(default_factory=list)
+
+    def verify_endpoint(self, s3, version_aliases=None):
+        verified = 0
+        for bucket, records in self.plain.items():
+            verified += verify_current(s3, bucket, records, optional=self.expiry_pending.get(bucket))
+        for bucket, versions in self.versions.items():
+            require(
+                s3.get_bucket_versioning(Bucket=bucket).get("Status") == self.versioning[bucket],
+                f"{bucket}: versioning status differs",
+            )
+            aliases = verify_versions(s3, bucket, versions)
+            if aliases and version_aliases is not None:
+                version_aliases[bucket] = aliases
+            verified += sum(version.data is not None for version in versions)
+        for bucket, rules in self.lifecycle.items():
+            require(
+                s3.get_bucket_lifecycle_configuration(Bucket=bucket).get("Rules") == rules,
+                f"{bucket}: lifecycle rules differ",
+            )
+        for bucket, config in self.replication.items():
+            require(
+                s3.get_bucket_replication(Bucket=bucket).get("ReplicationConfiguration") == config,
+                f"{bucket}: replication rules differ",
+            )
+        if self.upload_id:
+            actual = s3.list_parts(Bucket=BUCKET, Key=MPU_KEY, UploadId=self.upload_id).get("Parts", [])
+            require(
+                [(part["PartNumber"], part["ETag"], part["Size"]) for part in actual]
+                == [(part["PartNumber"], part["ETag"], part["Size"]) for part in self.parts],
+                "Pending multipart upload lost or changed parts",
+            )
+        return verified
+
+    def checkpoint(self, cluster, nodes, label):
+        receipts = {}
+        report = cluster.evidence / f"{label}-integrity.json"
+        expected = json.loads(json.dumps(asdict(self), default=lambda value: value.isoformat()))
+        write_json(cluster.evidence / f"{label}-expected.json", expected)
+        try:
+            for node in nodes:
+                try:
+                    aliases = {}
+                    with cluster.s3(node) as s3:
+                        receipts[node] = {"verifiedObjectsAndVersions": self.verify_endpoint(s3, aliases)}
+                        if aliases:
+                            receipts[node]["versionWireAliases"] = aliases
+                except Exception as error:
+                    receipts[node] = {"error": str(error)}
+            require(receipts and all("error" not in row for row in receipts.values()), f"{label}: integrity failed: {receipts}")
+        finally:
+            write_json(report, receipts)
+
+
+def verify_current(s3, bucket, records, *, read=True, optional=None):
+    possible = records | (optional or {})
+    observed = [
+        (row["Key"], row["Size"])
+        for page in list_pages(s3, "list_objects_v2", bucket, len(possible))
+        for row in page.get("Contents", [])
+    ]
+    selected = records | {key: optional[key] for key, _ in observed if optional and key in optional}
+    require(observed == sorted((key, data.size) for key, data in selected.items()), f"{bucket}: current listing differs")
+    if read:
+        for key, data in selected.items():
+            try:
+                verify_object(s3, bucket, key, data)
+            except ClientError as error:
+                # An explicitly scheduled expiry may commit between LIST and GET.
+                if not optional or key not in optional or error.response["ResponseMetadata"]["HTTPStatusCode"] != 404:
+                    raise
+                expect_absent(s3, bucket, key)
+    return len(selected)
+
+
+def verify_versions(s3, bucket, versions):
+    actual = []
+    aliases = {}
+    for page in list_pages(s3, "list_object_versions", bucket, len(versions)):
+        for field, marker in (("Versions", False), ("DeleteMarkers", True)):
+            for row in page.get(field, []):
+                key, version = row["Key"], row["VersionId"]
+                if version == NIL_UUID:
+                    # Older servers serialize a null version as the nil UUID.
+                    aliases[key] = version
+                    version = "null"
+                actual.append((key, version, row["IsLatest"], marker, row.get("Size")))
+    expected = Counter(
+        (row.key, row.version_id, row.latest, row.data is None, row.data.size if row.data else None)
+        for row in versions
+    )
+    observed = Counter(actual)
+    if observed != expected:
+        missing = list((expected - observed).elements())[:12]
+        unexpected = list((observed - expected).elements())[:12]
+        raise AssertionError(f"{bucket}: version or delete-marker inventory differs. Missing {missing!r}. Unexpected {unexpected!r}.")
+    current = {row.key: row.data for row in versions if row.latest and row.data is not None}
+    verify_current(s3, bucket, current, read=False)
+    for row in versions:
+        if row.data is not None:
+            legacy_alias = aliases.get(row.key) if row.version_id == "null" else None
+            verify_object(s3, bucket, row.key, row.data, row.version_id, tags=legacy_alias is None)
+            if legacy_alias is not None:
+                verify_object(s3, bucket, row.key, row.data, legacy_alias)
+        elif row.latest:
+            expect_absent(s3, bucket, row.key)
+    for key, data in current.items():
+        verify_object(s3, bucket, key, data)
+    return aliases
+
+
+def expect_absent(s3, bucket, key):
+    for operation in (s3.head_object, s3.get_object):
+        try:
+            result = operation(Bucket=bucket, Key=key)
+        except ClientError as error:
+            require(error.response["ResponseMetadata"]["HTTPStatusCode"] == 404, f"{bucket}/{key}: expected HTTP 404")
+        else:
+            if "Body" in result:
+                result["Body"].close()
+            raise AssertionError(f"{bucket}/{key}: a deleted object is visible")
+
+
+def seed_versions(s3, ledger, bucket, *, suspended=False, create=True):
+    if create:
+        s3.create_bucket(Bucket=bucket)
+        s3.put_bucket_versioning(Bucket=bucket, VersioningConfiguration={"Status": "Enabled"})
+    rows = ledger.versions.setdefault(bucket, [])
+    ledger.versioning[bucket] = "Suspended" if suspended else "Enabled"
+    for index in range(3):
+        key = f"history/{index}"
+        for generation in range(2):
+            reply, data = put(s3, bucket, key, payload(f"{key}-{generation}", 2049 + generation))
+            version = reply.get("VersionId")
+            require(version and version != "null", f"{bucket}/{key}: missing enabled version ID")
+            rows.append(Version(key, version, generation == 1 and index != 0, data))
+        if index == 0:
+            reply = s3.delete_object(Bucket=bucket, Key=key)
+            require(reply.get("DeleteMarker") is True and reply.get("VersionId"), "DELETE did not create a marker")
+            rows.append(Version(key, reply["VersionId"], True, None))
+    if suspended:
+        s3.put_bucket_versioning(Bucket=bucket, VersioningConfiguration={"Status": "Suspended"})
+        _, data = put(s3, bucket, "history/0", b"retained null version")
+        rows[:] = [
+            Version(row.key, row.version_id, False, row.data) if row.key == "history/0" else row for row in rows
+        ]
+        rows.append(Version("history/0", "null", True, data))
+
+
+def seed(s3, count, object_bytes):
+    ledger = Ledger(plain={BUCKET: {}, LIFECYCLE: {}})
+    s3.create_bucket(Bucket=BUCKET)
+    sizes = [("inline", 128), ("nested/UTF-8-对象", 32771)]
+    sizes.extend((f"before/{index:03d}", object_bytes) for index in range(count))
+    for key, size in sizes:
+        _, ledger.plain[BUCKET][key] = put(s3, BUCKET, key, payload(key, size))
+    seed_versions(s3, ledger, VERSIONED)
+    seed_versions(s3, ledger, SUSPENDED, suspended=True)
+    s3.create_bucket(Bucket=LIFECYCLE)
+    s3.put_bucket_lifecycle_configuration(Bucket=LIFECYCLE, LifecycleConfiguration={"Rules": [{
+        "ID": "future-expiration", "Filter": {"Prefix": "retained/"},
+        "Status": "Enabled", "Expiration": {"Days": 30},
+    }]})
+    ledger.lifecycle[LIFECYCLE] = s3.get_bucket_lifecycle_configuration(Bucket=LIFECYCLE)["Rules"]
+    _, ledger.plain[LIFECYCLE]["retained/lifecycle-data"] = put(s3, LIFECYCLE, "retained/lifecycle-data", b"retained")
+    ledger.upload_id = s3.create_multipart_upload(
+        Bucket=BUCKET, Key=MPU_KEY, Metadata=METADATA, ContentType="application/octet-stream",
+        Tagging=urlencode({row["Key"]: row["Value"] for row in TAGS}),
+    )["UploadId"]
+    data = payload(MPU_KEY, 5 * 1024 * 1024)
+    part = s3.upload_part(Bucket=BUCKET, Key=MPU_KEY, UploadId=ledger.upload_id, PartNumber=1, Body=data)
+    ledger.parts = [{"PartNumber": 1, "ETag": part["ETag"], "Size": len(data)}]
+    # The caller closes this client after seeding. Older HTTP/1.1 servers can
+    # leave the connection unusable for a subsequent request after a zero-byte PUT.
+    _, ledger.plain[BUCKET]["empty"] = put(s3, BUCKET, "empty", b"")
+    return ledger
+
+
+def complete_upload(s3, ledger):
+    require(ledger.upload_id, "Expected a beta-created multipart upload")
+    data = payload(MPU_KEY + "/final", 333)
+    part = s3.upload_part(Bucket=BUCKET, Key=MPU_KEY, UploadId=ledger.upload_id, PartNumber=2, Body=data)
+    s3.complete_multipart_upload(
+        Bucket=BUCKET, Key=MPU_KEY, UploadId=ledger.upload_id,
+        MultipartUpload={"Parts": [
+            {"PartNumber": 1, "ETag": ledger.parts[0]["ETag"]},
+            {"PartNumber": 2, "ETag": part["ETag"]},
+        ]},
+    )
+    ledger.plain[BUCKET][MPU_KEY] = Object.from_bytes(payload(MPU_KEY, ledger.parts[0]["Size"]) + data)
+    ledger.upload_id = None
+    ledger.parts = []
+
+
+def mutate_version_history(s3, ledger, bucket, key, *, remove_version):
+    rows = ledger.versions[bucket]
+    prior = [row for row in rows if row.key == key]
+    reply, data = put(s3, bucket, key, payload(f"concurrent/{bucket}/{key}", 32775))
+    version = reply.get("VersionId")
+    require(version and version not in {row.version_id for row in prior}, "Concurrent overwrite omitted a distinct version")
+    if remove_version:
+        deleted = next(row for row in prior if row.data is not None and not row.latest)
+        s3.delete_object(Bucket=bucket, Key=key, VersionId=deleted.version_id)
+        rows.remove(deleted)
+    marker = s3.delete_object(Bucket=bucket, Key=key)
+    require(marker.get("DeleteMarker") is True and marker.get("VersionId"), "Concurrent deletion omitted a marker")
+    rows[:] = [replace(row, latest=False) if row.key == key else row for row in rows]
+    rows.extend((Version(key, version, False, data), Version(key, marker["VersionId"], True, None)))

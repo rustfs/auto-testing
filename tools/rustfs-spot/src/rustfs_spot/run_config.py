@@ -42,9 +42,10 @@ class RunSettings:
     rc: str
     session_cli: str
     testing_repo: Path
-    manifest: Path
-    artifact: Path
+    manifest: Path | None
+    artifact: Path | None
     results: Path
+    upgrade_plan: Path | None = None
 
     @classmethod
     def load(cls, config: dict, search: Search, args) -> "RunSettings":
@@ -81,13 +82,18 @@ class RunSettings:
         results = args.results_dir or run.get("results_dir")
         manifest = args.candidate_manifest or run.get("candidate_manifest")
         artifact = args.artifact or run.get("artifact")
-        if not (manifest and artifact and results):
+        upgrade_plan = getattr(args, "upgrade_plan", None)
+        if args.suite == "upgrade-expansion":
+            if not (upgrade_plan and results and transport == "public-download"):
+                raise ValueError("The upgrade suite requires --upgrade-plan, results and public-download bootstrap.")
+        elif not (manifest and artifact and results):
             raise ValueError("Set the candidate manifest, local .deb artifact and results directory.")
         return cls(region, zone, budget, bid, reserve, assist, manage, transport, timeout,
                    args.suite, run.get("s3chaos_bin", "s3chaos"),
                    run.get("aws_bin", "aws"), run.get("rc_bin", "rc"), run.get("session_cli", "ali-instance-cli"),
-                   Path(root).expanduser().resolve(), Path(manifest).expanduser().resolve(),
-                   Path(artifact).expanduser().resolve(), Path(results).expanduser().resolve())
+                   Path(root).expanduser().resolve(), Path(manifest).expanduser().resolve() if manifest else None,
+                   Path(artifact).expanduser().resolve() if artifact else None, Path(results).expanduser().resolve(),
+                   Path(upgrade_plan).expanduser().resolve(strict=True) if upgrade_plan else None)
 
     @property
     def public_window(self) -> int:
@@ -102,6 +108,12 @@ def check_programs(settings: RunSettings, profile: str) -> dict:
         if not shutil.which(executable):
             raise ValueError(f"Required executable is unavailable: {executable}")
     session_cli = str(Path(shutil.which(settings.session_cli)).resolve())
+    if settings.suite == "upgrade-expansion":
+        from .upgrade import package_inputs
+
+        package_inputs(settings)
+        session_profile(profile)
+        return {"session_cli": session_cli}
     if settings.suite == "s3chaos-protocol":
         programs = check_protocol(settings.s3chaos)
         session_profile(profile)

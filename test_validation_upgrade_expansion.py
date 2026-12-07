@@ -1,0 +1,115 @@
+"""Tests for the version resolver and the integrity oracle's failure behavior."""
+
+from contextlib import nullcontext
+from io import BytesIO
+import json
+from pathlib import Path
+from tempfile import TemporaryDirectory
+import unittest
+from unittest.mock import Mock, patch
+
+from scripts import resolve_upgrade_expansion as resolver
+from scripts.validation_pool.upgrade_expansion import DEFAULT_CASES, Artifact, Plan
+from scripts.validation_pool.upgrade_integrity import (
+    Ledger, METADATA, NIL_UUID, Object, TAGS, Version, verify_object, verify_versions,
+)
+
+ROOT = Path(__file__).resolve().parent
+EXAMPLE = ROOT / "examples/beta11-to-main-nightly.json"
+
+
+class PlanTests(unittest.TestCase):
+    def test_default_covers_both_expansion_modes_and_both_movement_choices(self):
+        plan = Plan.load(EXAMPLE, None)
+        self.assertEqual(plan.cases, DEFAULT_CASES)
+        self.assertEqual(plan.scenario.total_nodes, 8)
+
+    def test_rejects_an_unknown_case_and_repeat_selection(self):
+        for cases in (["unknown"], ["hot-no-rebalance", "hot-no-rebalance"]):
+            with self.subTest(cases=cases), self.assertRaisesRegex(AssertionError, "case names"):
+                Plan.load(EXAMPLE, cases)
+
+    def test_requires_an_explicit_cli_for_feature_cases(self):
+        with self.assertRaisesRegex(AssertionError, "rc artifact"):
+            Plan.load(EXAMPLE, ["tier-hot-rebalance"])
+
+    def test_rejects_the_mutable_nightly_package_alias(self):
+        with TemporaryDirectory() as directory:
+            path = Path(directory)
+            (path / "nightly.json").write_text(json.dumps({
+                "source_ref": "main", "source_sha": "b" * 40, "build_run_id": 23,
+                "build_run_attempt": 1, "package_sha256": "a" * 64,
+                "package_url": "https://dl.rustfs.com/rustfs-nightly-latest.deb",
+            }))
+            with self.assertRaisesRegex(AssertionError, "not bound"):
+                Artifact.parse({"nightly_manifest": "nightly.json"}, path)
+
+    @patch.object(resolver, "resolve")
+    @patch.object(resolver, "api")
+    def test_nightly_selects_scheduled_main_artifact_once(self, api, resolve):
+        api.return_value = {"workflow_runs": [
+            {"id": 2, "run_attempt": 1, "event": "workflow_dispatch"},
+            {"id": 1, "run_attempt": 2, "event": "schedule"},
+        ]}
+        resolve.return_value = {"manifest": {"source_ref": "main", "source_sha": "a" * 40}}
+        with TemporaryDirectory() as directory:
+            result = resolver.version("nightly", Path(directory), "target")
+            manifest = json.loads((Path(directory) / result["nightly_manifest"]).read_text())
+        self.assertEqual(manifest["source_sha"], "a" * 40)
+        resolve.assert_called_once_with(1, 2)
+
+
+class IntegrityTests(unittest.TestCase):
+    def setUp(self):
+        self.data = b"data-" * 20
+        self.item = Object.from_bytes(self.data)
+        self.s3 = Mock()
+        self.s3.head_object.return_value = {
+            "ContentLength": len(self.data), "Metadata": METADATA, "ContentType": "application/octet-stream",
+        }
+        self.s3.get_object_tagging.return_value = {"TagSet": TAGS}
+
+    def test_explicit_version_checked_by_full_and_range_get(self):
+        self.s3.get_object.side_effect = [
+            {"Body": BytesIO(self.data)},
+            {"Body": BytesIO(self.data[1:64]), "ContentRange": "bytes 1-63/100",
+             "ResponseMetadata": {"HTTPStatusCode": 206}},
+        ]
+        verify_object(self.s3, "bucket", "key", self.item, "version")
+        self.assertEqual(self.s3.get_object.call_count, 2)
+        for call in self.s3.get_object.call_args_list:
+            self.assertEqual(call.kwargs["VersionId"], "version")
+
+    def test_same_length_corruption_fails_full_get(self):
+        self.s3.get_object.return_value = {"Body": BytesIO(b"x" * len(self.data))}
+        with self.assertRaisesRegex(AssertionError, "full GET differs"):
+            verify_object(self.s3, "bucket", "key", self.item)
+
+    def test_duplicate_version_across_pages_fails_before_readback(self):
+        row = {"Key": "key", "VersionId": "id", "IsLatest": True, "Size": len(self.data)}
+        self.s3.get_paginator.return_value.paginate.return_value = [{"Versions": [row]}, {"Versions": [row]}]
+        with self.assertRaisesRegex(AssertionError, "inventory differs"):
+            verify_versions(self.s3, "bucket", [Version("key", "id", True, self.item)])
+        self.s3.get_object.assert_not_called()
+
+    def test_legacy_null_alias_still_requires_exact_version_readback(self):
+        version = {"Key": "key", "VersionId": NIL_UUID, "IsLatest": True, "Size": len(self.data)}
+        self.s3.get_paginator.return_value.paginate.side_effect = [
+            [{"Versions": [version]}], [{"Contents": [{"Key": "key", "Size": len(self.data)}]}],
+        ]
+        with patch("scripts.validation_pool.upgrade_integrity.verify_object") as verify:
+            result = verify_versions(self.s3, "bucket", [Version("key", "null", True, self.item)])
+        self.assertEqual(result, {"key": NIL_UUID})
+        self.assertEqual([call.args[4:] for call in verify.call_args_list], [("null",), (NIL_UUID,), ()])
+
+    def test_checkpoint_preserves_evidence_and_probes_every_node_on_failure(self):
+        first, second = Mock(), Mock()
+        cluster = Mock()
+        cluster.s3.side_effect = [nullcontext(first), nullcontext(second)]
+        with TemporaryDirectory() as directory:
+            cluster.evidence = Path(directory)
+            with patch.object(Ledger, "verify_endpoint", side_effect=[ValueError("corruption"), 9]):
+                with self.assertRaisesRegex(AssertionError, "integrity failed"):
+                    Ledger().checkpoint(cluster, (1, 2), "upgrade")
+            report = json.loads((cluster.evidence / "upgrade-integrity.json").read_text())
+        self.assertEqual(report, {"1": {"error": "corruption"}, "2": {"verifiedObjectsAndVersions": 9}})

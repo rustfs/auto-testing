@@ -182,6 +182,21 @@ class LifecycleTests(unittest.TestCase):
         self.assertTrue(result["cleanup_verified"])
         self.assert_empty()
 
+    def test_upgrade_plan_uses_existing_dry_run_and_release_path(self):
+        self.args.suite = "upgrade-expansion"
+        self.args.upgrade_plan = self.root / "upgrade-plan.json"
+        self.args.upgrade_plan.write_text("{}")
+        self.args.artifact = None
+        self.args.candidate_manifest = None
+        self.fixture["run"]["artifact_transport"] = "public-download"
+        code, result = self.execute()
+        self.assertEqual(code, 0)
+        self.assertEqual(self.workload.call_args.args[1].upgrade_plan, self.args.upgrade_plan)
+        self.assertIsNone(self.workload.call_args.args[4])
+        self.assertEqual(result["ecs_dry_run"]["code"], "DryRunOperation")
+        self.assertTrue(result["cleanup_verified"])
+        self.assert_empty()
+
     def test_dry_run_failure_releases_partial_network(self):
         self.api.fail_dry_run = True
         code, result = self.execute()
@@ -296,7 +311,7 @@ class BootstrapTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as directory, ExitStack() as stack:
             root = Path(directory)
             life.journal.directory = root
-            settings = argparse.Namespace(region=REGION, bootstrap="ssh-upload", artifact=root / "rustfs.deb",
+            settings = argparse.Namespace(region=REGION, suite="scanner", bootstrap="ssh-upload", artifact=root / "rustfs.deb",
                                           download_seconds=190)
             preflight = {"session_cli": "ali-instance-cli"}
             runner = DeploymentRunner(life, settings, None, root, {}, preflight, time.monotonic() + 600)

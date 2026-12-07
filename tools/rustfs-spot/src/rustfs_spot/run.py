@@ -130,7 +130,7 @@ def execute_run(config, args, topology) -> tuple[int, dict]:
     settings = RunSettings.load(config, search, args)
     deployment = Deployment.load(config, search)
     preflight = check_programs(settings, search.profile)
-    candidate = checked_candidate(settings, search.architecture)
+    candidate = None if settings.suite == "upgrade-expansion" else checked_candidate(settings, search.architecture)
     api = LifecycleAPI(search.profile)
     identity = ram_identity(api, section(config, "cloud").get("expected_account_id"))
     quote = approved_quote(api, settings, deployment, search, topology)
