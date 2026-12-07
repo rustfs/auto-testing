@@ -63,6 +63,9 @@ def run_upgrade(runner, ssh, scp, target):
         runner.change_public(1, True)
         bootstrap = (
             "set -eu; sudo -n cloud-init status --wait; "
+            "sudo -n systemctl stop apt-daily.timer apt-daily-upgrade.timer; "
+            "timeout 180 sh -c 'while systemctl show -p ActiveState --value apt-daily.service apt-daily-upgrade.service "
+            "| grep -Eq \"^(active|activating|deactivating|reloading)$\"; do sleep 2; done'; "
             "sudo -n apt-get -q update; "
             "sudo -n env DEBIAN_FRONTEND=noninteractive apt-get -qy install "
             "docker.io python3-boto3 curl e2fsprogs; "

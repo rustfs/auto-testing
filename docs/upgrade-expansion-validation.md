@@ -50,7 +50,7 @@ Repeat `--case` to select individual cases. A custom JSON plan can use a verifie
 
 On a control host with Alibaba Cloud CLI, Session Manager, and a dedicated RAM profile, download and unpack `resolved-upgrade` from the auto-testing run. If starting from version selectors, run the resolver above once and reuse its output across both environments.
 
-Set explicit hourly and per-run budgets, ECS auto-release deadline, and `run.artifact_transport: public-download` in the Spot config. Allow enough bootstrap time to fetch packages, Docker and the fixture image. The controller checks the estimate, runs ECS DryRun before provisioning, uses temporary outbound access for bootstrap, and removes it before tests. It retains its cleanup journal and verifies resource release including after a failing test.
+Set explicit hourly and per-run budgets, ECS auto-release deadline, and `run.artifact_transport: public-download` in the Spot config. Allow enough bootstrap time to fetch packages, Docker and the fixture image. The controller checks the estimate, runs ECS DryRun before provisioning, uses temporary outbound access for bootstrap, and removes it before tests. On the disposable host it stops timed package updates after cloud-init so the fixture services survive until their planned fault windows. It retains its cleanup journal and verifies resource release including after a failing test.
 
 ```sh
 rustfs-spot run --suite upgrade-expansion --topology 1x4 \

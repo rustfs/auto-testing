@@ -399,6 +399,11 @@ def move(cluster, nodes, joining, mode, ledger, timeout, phases):
     def status():
         document = cluster.admin_ok(coordinator, "GET", "/rebalance/status")
         pool.write_json(cluster.evidence / "rebalance-status.json", document)
+        pools = document.get("pools")
+        if document.get("id") == operation and isinstance(pools, list):
+            errors = [str(row["lastError"]) for row in pools if isinstance(row, dict)
+                      and str(row.get("status")).lower() == "failed" and row.get("lastError")]
+            pool.require(not errors, "Rebalance failed: " + "; ".join(errors))
         return document
 
     def moving():
