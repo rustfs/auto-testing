@@ -20,7 +20,7 @@ from . import expansion_gate as pool
 from .expansion_disk import capture_object, capture_pools
 from .pool_status import rebalance_active, rebalance_complete
 from .upgrade_integrity import (
-    VERSIONED, WRITE_OPTIONS, Object, complete_upload, delete_noncurrent_version, delete_with_marker, expect_absent,
+    MPU_ABORT_KEY, MPU_KEY, VERSIONED, WRITE_OPTIONS, Object, complete_upload, delete_noncurrent_version, delete_with_marker, expect_absent,
     overwrite_version, payload, put, seed, stream_digest, verify_current, verify_version_inventory, wait_fixture_write_quorum,
 )
 from .upgrade_features import Features, ScannerWindowUnavailable, inject_before_expansion, inject_before_upgrade, verify_recovery
@@ -42,6 +42,7 @@ CASES = {
     "scanner-cold": ("cold", "cold", "none"),
     "rebalance-restart": ("cold", "hot", "restart"),
     "rebalance-concurrent-versions": ("cold", "hot", "versions"),
+    "rebalance-multipart-fence": ("cold", "hot", "multiparts"),
     "ilm-hot-rebalance": ("cold", "hot", "complete"),
     "ilm-hot-no-rebalance": ("cold", "hot", "none"),
     "tier-hot-rebalance": ("cold", "hot", "complete"),
@@ -415,6 +416,80 @@ def retry_rebalance_delete(s3, ledger, action, args, attempts, timeout):
     pool.wait_for(f"delete retry for {VERSIONED}/{args[0]} after Rebalance", retry, timeout)
 
 
+def exercise_multipart_fence(cluster, nodes, ledger, status, operation, phases):
+    upload = ledger.uploads[MPU_KEY]
+    abort_upload = ledger.uploads[MPU_ABORT_KEY]
+    part_body = payload(MPU_KEY + "/during-rebalance", 333)
+    part_source = "inline"
+    original = upload.parts[0]
+    calls = [
+        ("upload_part", MPU_KEY, upload.upload_id, {"PartNumber": 2, "Body": part_body}),
+        ("upload_part_copy", MPU_KEY, upload.upload_id, {
+            "PartNumber": 3, "CopySource": {"Bucket": pool.BUCKET, "Key": part_source},
+        }),
+        ("complete_multipart_upload", MPU_KEY, upload.upload_id, {
+            "MultipartUpload": {"Parts": [{"PartNumber": 1, "ETag": original["ETag"]}]},
+        }),
+        ("abort_multipart_upload", MPU_ABORT_KEY, abort_upload.upload_id, {}),
+    ]
+    receipts, failures = {}, []
+    for node in nodes:
+        try:
+            with cluster.s3(node) as s3:
+                ledger.verify_pending_upload(s3)
+        except (AssertionError, ClientError) as error:
+            failures.append(f"node{node} ListParts during migration: {error}")
+    with cluster.s3(nodes[-1]) as s3:
+        for action, key, upload_id, arguments in calls:
+            active_before = rebalance_active(status(), operation, require_progress=False)
+            receipt = receipts[action] = {"key": key, "uploadId": upload_id, "rebalanceActiveBefore": active_before}
+            if not active_before:
+                failures.append(f"{action} missed the active migration window")
+                continue
+            try:
+                answer = getattr(s3, action)(Bucket=pool.BUCKET, Key=key, UploadId=upload_id, **arguments)
+            except ClientError as error:
+                metadata = error.response["ResponseMetadata"]
+                receipt.update(status=metadata["HTTPStatusCode"], code=error.response["Error"]["Code"],
+                               requestId=metadata.get("RequestId"))
+                if (receipt["status"], receipt["code"]) != (503, "SlowDown"):
+                    failures.append(f"{action} returned HTTP {receipt['status']} {receipt['code']}")
+                continue
+            # Preserve the first unexpected outcome and keep later integrity
+            # checkpoints usable when the request actually committed.
+            metadata = answer["ResponseMetadata"]
+            receipt.update(status=metadata["HTTPStatusCode"], requestId=metadata.get("RequestId"))
+            if action == "upload_part":
+                upload.parts.append({"PartNumber": 2, "ETag": answer["ETag"], "Size": len(part_body)})
+            elif action == "upload_part_copy":
+                upload.parts.append({"PartNumber": 3, "ETag": answer["CopyPartResult"]["ETag"],
+                                     "Size": ledger.plain[pool.BUCKET][part_source].size})
+            else:
+                del ledger.uploads[key]
+                if action == "complete_multipart_upload":
+                    ledger.plain[pool.BUCKET][key] = Object.from_bytes(payload(key, original["Size"]))
+                else:
+                    ledger.aborted_uploads[key] = upload_id
+            failures.append(f"{action} was accepted after observing active migration")
+    pool.write_json(cluster.evidence / "rebalance-multipart-fence.json", {"operationId": operation, "calls": receipts})
+    phases["rebalance-multipart-mutations"] = (
+        {"pass": False, "error": "; ".join(failures)} if failures else {"pass": True}
+    )
+    ledger.record_checkpoint(cluster, nodes, "rebalance-multipart-after-attempts", phases)
+    return abort_upload.upload_id
+
+
+def verify_aborted_upload(cluster, nodes, ledger, upload_id):
+    if MPU_ABORT_KEY in ledger.uploads:
+        with cluster.s3(nodes[0]) as s3:
+            s3.abort_multipart_upload(Bucket=pool.BUCKET, Key=MPU_ABORT_KEY, UploadId=upload_id)
+        del ledger.uploads[MPU_ABORT_KEY]
+        ledger.aborted_uploads[MPU_ABORT_KEY] = upload_id
+    for node in nodes:
+        with cluster.s3(node) as s3:
+            ledger.verify_pending_upload(s3)
+
+
 def move(cluster, nodes, joining, mode, ledger, timeout, phases):
     coordinator = nodes[0]
     anchor = "before/000"
@@ -474,6 +549,17 @@ def move(cluster, nodes, joining, mode, ledger, timeout, phases):
         })
         ledger.record_checkpoint(cluster, nodes, "rebalance-owner-restarted", phases)
         pool.wait_for("recovered rebalance", lambda: rebalance_complete(status(), operation), timeout)
+    elif mode == "multiparts":
+        operation = start()
+        pool.wait_for("active rebalance with movement", moving, timeout, poll_interval=0.10)
+        abort_upload_id = exercise_multipart_fence(cluster, nodes, ledger, status, operation, phases)
+        pool.wait_for("rebalance with positive completed movement", lambda: rebalance_complete(status(), operation), timeout)
+        try:
+            verify_aborted_upload(cluster, nodes, ledger, abort_upload_id)
+        except (AssertionError, ClientError) as error:
+            phases["rebalance-multipart-abort"] = {"pass": False, "error": str(error)}
+        else:
+            phases["rebalance-multipart-abort"] = {"pass": True}
     elif mode == "versions":
         operation = start()
         before = pool.wait_for("active movement before version operations", moving, timeout, poll_interval=0.10)
@@ -590,8 +676,8 @@ def run_case(plan, name, source, target, rc, image, work, evidence, binary_diges
         active_digests = dict.fromkeys(existing, target_digest if upgrade == "fresh" else binary_digests["source"])
         verify_binaries(cluster, active_digests, "source")
         with cluster.s3(existing[0]) as s3:
-            count = max(plan.objects, plan.movement_objects) if rebalance in ("restart", "versions") else plan.objects
-            ledger = seed(s3, count, plan.object_bytes, phases, node=existing[0])
+            count = max(plan.objects, plan.movement_objects) if rebalance in ("restart", "versions", "multiparts") else plan.objects
+            ledger = seed(s3, count, plan.object_bytes, phases, node=existing[0], cover_abort=rebalance == "multiparts")
         delete_keys = {node: f"rolling-delete/node{node}" for node in existing} if upgrade == "rolling" else {}
         if delete_keys:
             with cluster.s3(existing[0]) as s3:
@@ -747,7 +833,8 @@ def run_case(plan, name, source, target, rc, image, work, evidence, binary_diges
                 verify_rebalance_idle(cluster, active, "full-restart")
         phases["current"] = "multipart-completion"
         with cluster.s3(active[-1]) as s3:
-            complete_upload(s3, ledger)
+            if rebalance != "multiparts" or MPU_KEY in ledger.uploads:
+                complete_upload(s3, ledger)
         ledger.checkpoint(cluster, active, "multipart-completed")
         phases["multipart-completion"] = {"pass": True}
         return {"rebalanceId": operation, "nodeCount": len(active), "poolCount": len(allocations)}

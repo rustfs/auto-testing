@@ -24,6 +24,7 @@ WRITE_OPTIONS = {
     "Tagging": urlencode({row["Key"]: row["Value"] for row in TAGS}),
 }
 MPU_KEY = "multipart/pending"
+MPU_ABORT_KEY = "multipart/pending-abort"
 RANGE_START = 1
 RANGE_LENGTH = 63
 NIL_UUID = "00000000-0000-0000-0000-000000000000"
@@ -144,6 +145,15 @@ class Version:
 
 
 @dataclass
+class PendingUpload:
+    upload_id: str
+    parts: list[dict]
+
+    def expected_parts(self):
+        return [(part["PartNumber"], part["ETag"], part["Size"]) for part in self.parts]
+
+
+@dataclass
 class Ledger:
     plain: dict[str, dict[str, Object]] = field(default_factory=dict)
     versions: dict[str, list[Version]] = field(default_factory=dict)
@@ -152,8 +162,8 @@ class Ledger:
     replication: dict[str, dict] = field(default_factory=dict)
     bucket_tags: dict[str, list[dict]] = field(default_factory=dict)
     expiry_pending: dict[str, dict[str, Object]] = field(default_factory=dict)
-    upload_id: str | None = None
-    parts: list[dict] = field(default_factory=list)
+    uploads: dict[str, PendingUpload] = field(default_factory=dict)
+    aborted_uploads: dict[str, str] = field(default_factory=dict)
 
     def verify_endpoint(self, s3, version_aliases=None):
         verified = 0
@@ -184,13 +194,21 @@ class Ledger:
         return verified
 
     def verify_pending_upload(self, s3):
-        if self.upload_id:
-            actual = s3.list_parts(Bucket=BUCKET, Key=MPU_KEY, UploadId=self.upload_id).get("Parts", [])
+        for key, upload in self.uploads.items():
+            actual = s3.list_parts(Bucket=BUCKET, Key=key, UploadId=upload.upload_id).get("Parts", [])
             require(
                 [(part["PartNumber"], part["ETag"], part["Size"]) for part in actual]
-                == [(part["PartNumber"], part["ETag"], part["Size"]) for part in self.parts],
-                "Pending multipart upload lost or changed parts",
+                == upload.expected_parts(),
+                f"{key}: pending multipart upload lost or changed parts",
             )
+        for key, upload_id in self.aborted_uploads.items():
+            try:
+                s3.list_parts(Bucket=BUCKET, Key=key, UploadId=upload_id)
+            except ClientError as error:
+                require(error.response["Error"]["Code"] == "NoSuchUpload", f"{key}: unexpected abort readback")
+            else:
+                raise AssertionError(f"{key}: aborted upload is still visible")
+            expect_absent(s3, BUCKET, key)
 
     def checkpoint(self, cluster, nodes, label):
         receipts = {}
@@ -387,7 +405,7 @@ def seed_versions(s3, ledger, bucket, *, suspended=False):
         rows.append(Version("history/0", "null", True, data))
 
 
-def seed(s3, count, object_bytes, phases, *, node):
+def seed(s3, count, object_bytes, phases, *, node, cover_abort=False):
     ledger = Ledger(plain={BUCKET: {}, LIFECYCLE: {}})
     create_fixture_bucket(s3, BUCKET, phases, node=node)
     sizes = [("inline", 128), ("nested/UTF-8-对象", 32771)]
@@ -405,33 +423,39 @@ def seed(s3, count, object_bytes, phases, *, node):
     }]})
     ledger.lifecycle[LIFECYCLE] = s3.get_bucket_lifecycle_configuration(Bucket=LIFECYCLE)["Rules"]
     _, ledger.plain[LIFECYCLE]["retained/lifecycle-data"] = put(s3, LIFECYCLE, "retained/lifecycle-data", b"retained")
-    ledger.upload_id = s3.create_multipart_upload(
-        Bucket=BUCKET, Key=MPU_KEY, Metadata=METADATA, ContentType="application/octet-stream",
-        Tagging=urlencode({row["Key"]: row["Value"] for row in TAGS}),
-    )["UploadId"]
-    data = payload(MPU_KEY, 5 * 1024 * 1024)
-    part = s3.upload_part(Bucket=BUCKET, Key=MPU_KEY, UploadId=ledger.upload_id, PartNumber=1, Body=data)
-    ledger.parts = [{"PartNumber": 1, "ETag": part["ETag"], "Size": len(data)}]
+    seed_upload(s3, ledger, MPU_KEY)
+    if cover_abort:
+        seed_upload(s3, ledger, MPU_ABORT_KEY)
     # The caller closes this client after seeding. Older HTTP/1.1 servers can
     # leave the connection unusable for a subsequent request after a zero-byte PUT.
     _, ledger.plain[BUCKET]["empty"] = put(s3, BUCKET, "empty", b"")
     return ledger
 
 
+def seed_upload(s3, ledger, key):
+    upload_id = s3.create_multipart_upload(
+        Bucket=BUCKET, Key=key, Metadata=METADATA, ContentType="application/octet-stream",
+        Tagging=urlencode({row["Key"]: row["Value"] for row in TAGS}),
+    )["UploadId"]
+    data = payload(key, 5 * 1024 * 1024)
+    part = s3.upload_part(Bucket=BUCKET, Key=key, UploadId=upload_id, PartNumber=1, Body=data)
+    ledger.uploads[key] = PendingUpload(upload_id, [{"PartNumber": 1, "ETag": part["ETag"], "Size": len(data)}])
+
+
 def complete_upload(s3, ledger):
-    require(ledger.upload_id, "Expected a beta-created multipart upload")
+    require(MPU_KEY in ledger.uploads, "Expected a source-created multipart upload")
+    upload = ledger.uploads[MPU_KEY]
     data = payload(MPU_KEY + "/final", 333)
-    part = s3.upload_part(Bucket=BUCKET, Key=MPU_KEY, UploadId=ledger.upload_id, PartNumber=2, Body=data)
+    part = s3.upload_part(Bucket=BUCKET, Key=MPU_KEY, UploadId=upload.upload_id, PartNumber=2, Body=data)
     s3.complete_multipart_upload(
-        Bucket=BUCKET, Key=MPU_KEY, UploadId=ledger.upload_id,
+        Bucket=BUCKET, Key=MPU_KEY, UploadId=upload.upload_id,
         MultipartUpload={"Parts": [
-            {"PartNumber": 1, "ETag": ledger.parts[0]["ETag"]},
+            {"PartNumber": 1, "ETag": upload.parts[0]["ETag"]},
             {"PartNumber": 2, "ETag": part["ETag"]},
         ]},
     )
-    ledger.plain[BUCKET][MPU_KEY] = Object.from_bytes(payload(MPU_KEY, ledger.parts[0]["Size"]) + data)
-    ledger.upload_id = None
-    ledger.parts = []
+    ledger.plain[BUCKET][MPU_KEY] = Object.from_bytes(payload(MPU_KEY, upload.parts[0]["Size"]) + data)
+    del ledger.uploads[MPU_KEY]
 
 
 def overwrite_version(s3, ledger, bucket, key):

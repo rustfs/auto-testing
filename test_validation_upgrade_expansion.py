@@ -14,12 +14,14 @@ from botocore.exceptions import ClientError
 
 from scripts import resolve_upgrade_expansion as resolver
 from scripts.validation_pool.upgrade_expansion import (
-    CASES, DEFAULT_CASES, RC_CASES, Artifact, Plan, attempt_rebalance_delete, retry_rebalance_delete, rolling_delete, run_attempt,
+    CASES, DEFAULT_CASES, RC_CASES, Artifact, Plan, attempt_rebalance_delete, exercise_multipart_fence,
+    retry_rebalance_delete, rolling_delete, run_attempt, verify_aborted_upload,
 )
 from scripts.validation_pool.upgrade_features import Features, REPL_BUCKET
 from scripts.validation_pool.upgrade_integrity import (
-    Ledger, METADATA, NIL_UUID, Object, TAGS, VERSIONED, Version, create_fixture_bucket, delete_noncurrent_version,
-    delete_with_marker, local_object_reads, overwrite_version, verify_object, verify_versions, wait_fixture_write_quorum,
+    Ledger, METADATA, MPU_ABORT_KEY, MPU_KEY, NIL_UUID, Object, PendingUpload, TAGS, VERSIONED, Version,
+    create_fixture_bucket, delete_noncurrent_version, delete_with_marker, local_object_reads, overwrite_version,
+    verify_object, verify_versions, wait_fixture_write_quorum,
 )
 
 ROOT = Path(__file__).resolve().parent
@@ -199,7 +201,7 @@ class IntegrityTests(unittest.TestCase):
             cluster.evidence = Path(directory)
             with patch.object(Ledger, "verify_endpoint", return_value=12):
                 with self.assertRaisesRegex(AssertionError, "NoSuchUpload"):
-                    Ledger(upload_id="pending").checkpoint(cluster, (1,), "owner-down")
+                    Ledger(uploads={MPU_KEY: PendingUpload("pending", [])}).checkpoint(cluster, (1,), "owner-down")
             receipt = json.loads((cluster.evidence / "owner-down-integrity.json").read_text())["1"]
             self.assertEqual(receipt["verifiedObjectsAndVersions"], 12)
             self.assertIn("NoSuchUpload", receipt["error"])
@@ -340,6 +342,41 @@ class IntegrityTests(unittest.TestCase):
         receipt = phases["fixture-create-bucket"]["failures"][0]
         self.assertEqual((receipt["node"], receipt["requestId"], receipt["headBucketStatus"]), (4, "create-request", 200))
         self.assertIn("at", receipt)
+
+    def test_multipart_fence_preserves_both_uploads_and_verifies_abort_separately(self):
+        phases = {}
+        part = {"PartNumber": 1, "ETag": '"part"', "Size": 5 * 1024 * 1024}
+        ledger = Ledger(uploads={
+            MPU_KEY: PendingUpload("keep-id", [part]),
+            MPU_ABORT_KEY: PendingUpload("abort-id", [part]),
+        })
+        cluster = Mock()
+        cluster.s3.return_value = nullcontext(self.s3)
+        self.s3.list_parts.return_value = {"Parts": [part]}
+        fence = ClientError(
+            {"ResponseMetadata": {"HTTPStatusCode": 503, "RequestId": "fence"},
+             "Error": {"Code": "SlowDown"}}, "Multipart"
+        )
+        for action in ("upload_part", "upload_part_copy", "complete_multipart_upload", "abort_multipart_upload"):
+            getattr(self.s3, action).side_effect = fence
+        with TemporaryDirectory() as directory:
+            cluster.evidence = Path(directory)
+            with patch("scripts.validation_pool.upgrade_expansion.rebalance_active", return_value=True):
+                abort_id = exercise_multipart_fence(cluster, (1,), ledger, Mock(), "move", phases)
+            receipt = json.loads((cluster.evidence / "rebalance-multipart-fence.json").read_text())
+        self.assertEqual(set(ledger.uploads), {MPU_KEY, MPU_ABORT_KEY})
+        self.assertTrue(phases["rebalance-multipart-mutations"]["pass"])
+        self.assertEqual({entry["status"] for entry in receipt["calls"].values()}, {503})
+        self.assertEqual(receipt["operationId"], "move")
+        self.s3.abort_multipart_upload.side_effect = None
+        missing_upload = ClientError({"Error": {"Code": "NoSuchUpload"}}, "ListParts")
+        missing_key = ClientError({"ResponseMetadata": {"HTTPStatusCode": 404}}, "HeadObject")
+        self.s3.list_parts.side_effect = [{"Parts": [part]}, missing_upload]
+        self.s3.head_object.side_effect = missing_key
+        self.s3.get_object.side_effect = missing_key
+        verify_aborted_upload(cluster, (1,), ledger, abort_id)
+        self.assertEqual(ledger.aborted_uploads, {MPU_ABORT_KEY: "abort-id"})
+        self.assertEqual(set(ledger.uploads), {MPU_KEY})
 
     def test_target_inventory_failure_retains_exact_version_readbacks(self):
         features = Features("replication-cold-no-rebalance", None, 5, {})
