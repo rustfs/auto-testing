@@ -60,19 +60,30 @@ def inject_before_expansion(cluster, active, name, ledger, timeout):
         return fault
     if not name.startswith("scanner"):
         return None
-    owner = active[0]
 
     def scanning():
-        status = cluster.admin_ok(owner, "GET", "/scanner/status")
-        if status.get("metrics", {}).get("current_cycle_active") is True:
-            return pool.extract_scanner_progress(cluster.admin_ok(owner, "GET", "/datausageinfo"))
+        observed = {}
+        for node in active:
+            status = cluster.admin_ok(node, "GET", "/scanner/status")
+            metrics = status.get("metrics", {})
+            observed[node] = {
+                "enabled": status.get("enabled"), "schedule": status.get("cycle_schedule"),
+                "currentCycle": metrics.get("current_cycle"), "active": metrics.get("current_cycle_active"),
+            }
+            if metrics.get("current_cycle_active") is True and status.get("enabled") is True:
+                progress = pool.extract_scanner_progress(cluster.admin_ok(node, "GET", "/datausageinfo"))
+                return node, progress, observed[node]
+        pool.write_json(cluster.evidence / "scanner-poll.json", observed)
         return None
 
-    before = pool.wait_for("active scanner cycle before fault", scanning, timeout, poll_interval=0.15)
-    pool.write_json(cluster.evidence / "scanner-before-crash.json", before)
+    owner, before, status = pool.wait_for("active scanner cycle before fault", scanning, timeout, poll_interval=0.15)
+    pool.write_json(cluster.evidence / "scanner-before-crash.json", {"owner": owner, "progress": before, "status": status})
     pool.run("docker", "kill", cluster.name(owner))
-    ledger.checkpoint(cluster, active[1:], "scanner-owner-down")
-    cluster.start((owner,))
+    survivors = tuple(node for node in active if node != owner)
+    try:
+        ledger.checkpoint(cluster, survivors, "scanner-owner-down")
+    finally:
+        cluster.start((owner,))
     cluster.wait_ready(active)
     ledger.checkpoint(cluster, active, "scanner-owner-restarted")
     return Fault("scanner", owner, progress=before)

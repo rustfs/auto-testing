@@ -422,12 +422,14 @@ def run_case(plan, name, source, target, rc, image, work, evidence, binary_diges
     features = Features(name, rc, len(all_nodes) + 1)
     nodes_drives.update({node: (1,) for node in features.peers})
     nodes = all_nodes + features.peers
-    scanner_env = (
+    server_env = (
         {"RUSTFS_SCANNER_CYCLE": "10", "RUSTFS_SCANNER_START_DELAY_SECS": "2"}
-        if name.startswith("scanner") or features.expiry or features.tier else None
+        if name.startswith("scanner") or features.expiry or features.tier else {}
     )
+    if features.peers:
+        server_env["RUSTFS_OUTBOUND_ALLOW_ORIGINS"] = ",".join(f"http://node{node}:9000" for node in features.peers)
     with pool.fixture(
-        target, image, evidence, name, nodes, node_drives=nodes_drives, scratch=work, server_env=scanner_env,
+        target, image, evidence, name, nodes, node_drives=nodes_drives, scratch=work, server_env=server_env,
     ) as cluster:
         cluster.stage(existing, source_volumes, profiles[0].stripe_width, parity)
         cluster.start_new(existing, binary=target if upgrade == "fresh" else source)
