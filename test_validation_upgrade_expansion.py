@@ -12,7 +12,7 @@ from unittest.mock import Mock, patch
 from uuid import UUID
 
 from botocore.awsrequest import AWSRequest
-
+from botocore.credentials import Credentials
 from botocore.exceptions import ClientError
 
 from scripts import resolve_upgrade_expansion as resolver
@@ -25,7 +25,7 @@ from scripts.validation_pool.upgrade_expansion import (
     attempt_rebalance_delete, candidate_qualification, exercise_multipart_fence, frozen_tier_add_failure,
     retry_rebalance_delete, rolling_delete, run_attempt, tier_candidate_compatibility, verify_aborted_upload,
 )
-from scripts.validation_pool.upgrade_tier_capture import client_state
+from scripts.validation_pool.upgrade_tier_capture import client_state, issue_tier_add
 from scripts.validation_pool.upgrade_features import Features, REPL_BUCKET, TIER_BUCKET
 from scripts.validation_pool.upgrade_integrity import (
     Ledger, METADATA, MPU_ABORT_KEY, MPU_KEY, NIL_UUID, Object, PendingUpload, TAGS, VERSIONED, Version,
@@ -248,6 +248,16 @@ class AdminAdmissionTests(unittest.TestCase):
 
 
 class FrozenTierTests(unittest.TestCase):
+    def test_interruption_capture_uses_the_tier_add_put_route(self):
+        cluster = Mock(credentials=Credentials("fixture-access", "fixture-secret"), secret="fixture-secret")
+        connection = Mock()
+
+        issue_tier_add(cluster, connection, "http://127.0.0.1:9000")
+
+        args, kwargs = connection.request.call_args
+        self.assertEqual(args, ("PUT", "/rustfs/admin/v3/tier"))
+        self.assertIn("Authorization", kwargs["headers"])
+
     def test_frozen_tier_add_exception_requires_exact_artifact_and_peer_failure(self):
         commit, checksum = FROZEN_TIER_ADD_SOURCE
         artifact = Artifact("/fixture", checksum, "zip", source_sha=commit)

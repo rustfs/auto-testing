@@ -89,9 +89,9 @@ def issue_tier_add(cluster, connection, endpoint):
         "name": TIER_NAME, "endpoint": f"http://node{intents.WARM_NODE}:9000", "bucket": WARM_BUCKET,
         "accessKey": cluster.credentials.access_key, "secretKey": cluster.secret,
     }})
-    request = AWSRequest(method="POST", url=endpoint + path, data=body, headers={"Content-Type": "application/json"})
+    request = AWSRequest(method="PUT", url=endpoint + path, data=body, headers={"Content-Type": "application/json"})
     S3SigV4Auth(cluster.credentials, "s3", "us-east-1").add_auth(request)
-    connection.request("POST", path, body=body, headers=dict(request.headers) | {"Connection": "close"})
+    connection.request(request.method, path, body=body, headers=dict(request.headers) | {"Connection": "close"})
 
 
 def client_state(connection):
