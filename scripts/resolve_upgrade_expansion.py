@@ -82,11 +82,18 @@ def main(argv=None):
     parser.add_argument("--to-version", required=True)
     parser.add_argument("--coverage", choices=("core", "full", "legacy-admin-admission"), default="full")
     parser.add_argument("--output-dir", required=True, type=Path)
+    parser.add_argument("--fixture-runtime", choices=("ubuntu-24.04", "ubuntu-26.04"), default="ubuntu-24.04")
     args = parser.parse_args(argv)
+    if args.fixture_runtime == "ubuntu-26.04" and not args.to_version.startswith("validation:"):
+        parser.error("Ubuntu 26.04 is an opt-in runtime for staged validation packages")
     args.output_dir.mkdir(parents=True, exist_ok=False)
     plan = json.loads((ROOT / "examples/beta11-to-main-nightly.json").read_text(encoding="utf-8"))
     plan["source"] = version(args.from_version, args.output_dir, "source")
     plan["target"] = version(args.to_version, args.output_dir, "target")
+    if args.fixture_runtime == "ubuntu-26.04":
+        from .validation_pool.upgrade_expansion import UBUNTU_26_04_FIXTURE
+
+        plan["fixture_image"] = UBUNTU_26_04_FIXTURE
     if args.coverage == "full":
         from .validation_pool.upgrade_expansion import FULL_CASES
 

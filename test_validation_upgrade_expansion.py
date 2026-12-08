@@ -18,7 +18,8 @@ from scripts.validation_pool.upgrade_admin_admission import (
     ADMIN_ADMISSION_CASE, INTEGRITY_BUCKET, LEGACY_DECOMMISSION_CASE, MIGRATED_KEY, SOURCE_KEY, AdminAdmission,
 )
 from scripts.validation_pool.upgrade_expansion import (
-    CASES, DEFAULT_CASES, FULL_CASES, RC_CASES, Artifact, Plan, attempt_rebalance_delete, exercise_multipart_fence,
+    CASES, DEFAULT_CASES, FULL_CASES, RC_CASES, UBUNTU_26_04_FIXTURE, Artifact, Plan, attempt_rebalance_delete,
+    exercise_multipart_fence,
     retry_rebalance_delete, rolling_delete, run_attempt, verify_aborted_upload,
 )
 from scripts.validation_pool.upgrade_features import Features, REPL_BUCKET
@@ -37,6 +38,25 @@ class PlanTests(unittest.TestCase):
         plan = Plan.load(EXAMPLE, None)
         self.assertEqual(plan.cases, DEFAULT_CASES)
         self.assertEqual(plan.scenario.total_nodes, 8)
+        self.assertEqual(plan.fixture_image, "ubuntu:24.04")
+
+    @patch.object(resolver, "version")
+    def test_staged_runtime_is_pinned_in_the_shared_plan(self, version):
+        example = json.loads(EXAMPLE.read_text())
+        version.side_effect = lambda selector, directory, role: example[role]
+        with TemporaryDirectory() as directory:
+            output = Path(directory) / "resolved"
+            resolver.main([
+                "--from-version", "1.0.0-beta.11", "--to-version", "validation:10:1",
+                "--coverage", "core", "--output-dir", str(output), "--fixture-runtime", "ubuntu-26.04",
+            ])
+            self.assertEqual(Plan.load(output / "plan.json", None).fixture_image, UBUNTU_26_04_FIXTURE)
+            path = output / "plan.json"
+            document = json.loads(path.read_text())
+            document["fixture_image"] = "ubuntu:latest"
+            path.write_text(json.dumps(document))
+            with self.assertRaisesRegex(AssertionError, "Unsupported upgrade fixture image"):
+                Plan.load(path, None)
 
     def test_rejects_an_unknown_case_and_repeat_selection(self):
         for cases in (["unknown"], ["hot-no-rebalance", "hot-no-rebalance"]):

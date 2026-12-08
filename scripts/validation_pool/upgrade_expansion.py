@@ -65,6 +65,7 @@ RC_CASES = {name for name in CASES if name.startswith(("tier-", "replication-", 
 SCANNER_CASES = {"scanner-cold", "scanner-hot-rebalance"}
 TIER_CASES = {"tier-hot-rebalance", "tier-hot-no-rebalance", "all-features-hot-rebalance"}
 CONTEXTS = ("original", "scanner-after-upgrade", "tier-after-upgrade", "bucket-metadata-after-upgrade", "fresh-target")
+UBUNTU_26_04_FIXTURE = "ubuntu@sha256:59ece4bf6b7ecc5850550e13c2703fd252715fa4b0108bddb402651f68274c4c"
 
 
 def follow_up_contexts(name):
@@ -212,14 +213,17 @@ class Plan:
     movement_objects: int
     timeout: int
     contexts: tuple[str, ...]
+    fixture_image: str = pool.BASE_IMAGE
 
     @classmethod
     def load(cls, path, selection):
         config = json.loads(path.read_text(encoding="utf-8"))
         fields(config, {
             "source", "target", "rc", "pools", "existing_pools", "cases", "objects", "object_bytes", "timeout_seconds",
-            "contexts", "movement_objects",
+            "contexts", "movement_objects", "fixture_image",
         }, "plan")
+        fixture_image = config.get("fixture_image", pool.BASE_IMAGE)
+        pool.require(fixture_image in (pool.BASE_IMAGE, UBUNTU_26_04_FIXTURE), "Unsupported upgrade fixture image")
         cases = selection or config.get("cases", DEFAULT_CASES)
         pool.require(isinstance(cases, (list, tuple)) and cases and all(
             isinstance(case, str) and case in CASES for case in cases
@@ -255,7 +259,7 @@ class Plan:
             scenario, existing, tuple(cases), integer(config.get("objects", 8), 4, "objects"),
             integer(config.get("object_bytes", 2 * 1024 * 1024 + 65536), 2 * 1024 * 1024 + 1, "object_bytes"),
             integer(config.get("movement_objects", 128), 4, "movement_objects"),
-            integer(config.get("timeout_seconds", 240), 1, "timeout_seconds"), tuple(contexts),
+            integer(config.get("timeout_seconds", 240), 1, "timeout_seconds"), tuple(contexts), fixture_image,
         )
 
 
@@ -917,7 +921,7 @@ def main(argv=None):
         if args.prefetch:
             pool.require(cache is not None, "--prefetch requires --artifact-cache")
             cache.mkdir(parents=True, exist_ok=False)
-            pool.run("docker", "pull", pool.BASE_IMAGE, timeout=600)
+            pool.run("docker", "pull", plan.fixture_image, timeout=600)
             for artifact in (plan.source, plan.target, plan.rc):
                 if artifact and not (cache / artifact.sha256).exists():
                     artifact.download(cache / artifact.sha256)
@@ -934,8 +938,8 @@ def main(argv=None):
         with tempfile.TemporaryDirectory(prefix="rustfs-upgrade-artifacts-", dir=work) as directory:
             root = Path(directory)
             if cache is None:
-                pool.run("docker", "pull", pool.BASE_IMAGE, timeout=600)
-            image = pool.run("docker", "image", "inspect", "--format", "{{.Id}}", pool.BASE_IMAGE)
+                pool.run("docker", "pull", plan.fixture_image, timeout=600)
+            image = pool.run("docker", "image", "inspect", "--format", "{{.Id}}", plan.fixture_image)
             report["image"] = image
             source, report["source"] = plan.source.prepare(root / "source", image, cache=cache)
             target, report["target"] = plan.target.prepare(root / "target", image, cache=cache)
