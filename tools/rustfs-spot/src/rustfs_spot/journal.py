@@ -85,17 +85,29 @@ def active_locked_run_ids(account: str, *, lock_root: Path | None = None) -> set
     if not lock_file.exists() or not pending_file.exists():
         return set()
     # Probe whether another live process currently holds the exclusive flock.
+    # Handle concurrent unlink (FileNotFoundError / OSError) cleanly.
     locked_by_live_process = False
-    fd = os.open(lock_file, os.O_RDONLY)
+    try:
+        fd = os.open(lock_file, os.O_RDONLY)
+    except (FileNotFoundError, OSError):
+        return set()
     try:
         try:
             fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
         except BlockingIOError:
             locked_by_live_process = True
+        except OSError:
+            return set()
         else:
-            fcntl.flock(fd, fcntl.LOCK_UN)
+            try:
+                fcntl.flock(fd, fcntl.LOCK_UN)
+            except OSError:
+                pass
     finally:
-        os.close(fd)
+        try:
+            os.close(fd)
+        except OSError:
+            pass
     if not locked_by_live_process:
         return set()
     try:

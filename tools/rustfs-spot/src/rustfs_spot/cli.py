@@ -73,7 +73,12 @@ def parser() -> argparse.ArgumentParser:
 
     sweep_cmd = subcommands.add_parser(
         "sweep",
-        help="Scan and terminate leaked Aliyun ECS resources tagged managed_by=rustfs-spot",
+        help="Scan and terminate leaked Aliyun ECS/VPC resources tagged managed_by=rustfs-spot",
+        description=(
+            "Scan and terminate leaked Aliyun ECS/VPC resources tagged managed_by=rustfs-spot. "
+            "Note: local flock locks only protect runs on this controller host; remote-controller "
+            "runs are protected by --max-age-minutes (default 120, safety floor 15 unless --include-young)."
+        ),
     )
     sweep_cmd.set_defaults(operation="sweep")
     sweep_cmd.add_argument("--config", type=Path, default=argparse.SUPPRESS, help="YAML settings")
@@ -83,7 +88,12 @@ def parser() -> argparse.ArgumentParser:
         "--max-age-minutes",
         type=int,
         default=120,
-        help="Maximum allowed age in minutes for unlocked tagged resources (default: 120)",
+        help="Maximum allowed age in minutes for unlocked tagged resources (default: 120; floor: 15 unless --include-young)",
+    )
+    sweep_cmd.add_argument(
+        "--include-young",
+        action="store_true",
+        help="Allow sweeping resources younger than 15 minutes (use only when no remote controllers are active)",
     )
     sweep_cmd.add_argument("--dry-run", action="store_true", help="Report leaked resources without terminating them")
     sweep_cmd.add_argument(
@@ -175,6 +185,7 @@ def execute(args: argparse.Namespace) -> int:
             profile=args.profile,
             regions=args.region,
             max_age_minutes=args.max_age_minutes,
+            include_young=args.include_young,
             dry_run=args.dry_run,
             proof_out=args.proof_out,
         )

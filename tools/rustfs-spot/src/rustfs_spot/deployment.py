@@ -17,6 +17,7 @@ import socket
 import subprocess
 import tempfile
 import time
+from urllib.parse import urlsplit
 from urllib.request import ProxyHandler, build_opener
 
 from .journal import write_json
@@ -28,6 +29,12 @@ from .run_config import session_profile
 
 
 SCANNER_CASES = {"scanner.usage-01-static-accounting", "scanner.usage-20-versions-and-prefix-keys"}
+SPOT_RELEASE_CERT_GATES: tuple[str, ...] = (
+    "gate_2_crash_fault",
+    "gate_4_protocol_ecosystem",
+    "gate_6_soak_72h",
+)
+REMOTE_CRASH_DIR = "/home/spotrun/crash-consistency"
 
 
 def _int_attr(obj: object, name: str, default: int) -> int:
@@ -115,6 +122,51 @@ def build_cluster_inventory(
     return inventory
 
 
+def _is_loopback_endpoint(endpoint: str) -> bool:
+    parsed = urlsplit(endpoint)
+    return parsed.scheme in ("http", "https") and parsed.hostname in ("127.0.0.1", "localhost", "::1") and bool(parsed.port)
+
+
+def _is_loopback_ssh_node(node: str) -> bool:
+    raw = node.strip()
+    if "@" in raw:
+        _, raw = raw.split("@", 1)
+    if ":" not in raw:
+        return False
+    host, port = raw.rsplit(":", 1)
+    return host in ("127.0.0.1", "localhost") and port.isdigit() and int(port) > 0
+
+
+def build_remote_crash_consistency_command(
+    ssh: list[str],
+    *,
+    remote_dir: str = REMOTE_CRASH_DIR,
+    remote_endpoint: str = "http://127.0.0.1:9000",
+    has_inventory: bool = True,
+) -> list[str]:
+    """Construct the remote SSH command to execute crash_consistency_runner.py on the Spot node."""
+    if not ssh:
+        raise ValueError("crash-consistency must execute over SSH on the target Spot node.")
+    runner_args = [
+        "python3",
+        f"{remote_dir}/scripts/release_gate/crash_consistency_runner.py",
+        "--endpoint",
+        remote_endpoint,
+        "--candidate-manifest",
+        f"{remote_dir}/deployed-candidate.json",
+        "--output-dir",
+        f"{remote_dir}/out",
+    ]
+    if has_inventory:
+        runner_args.extend(["--inventory", f"{remote_dir}/cluster-inventory.json"])
+    inner_script = (
+        "set -euo pipefail; "
+        f"set -a; . {shlex.quote(remote_dir + '/creds.env')}; set +a; "
+        + shlex.join(runner_args)
+    )
+    return [*ssh, f"sudo -E bash -lc {shlex.quote(inner_script)}"]
+
+
 def build_suite_command(
     suite: str,
     *,
@@ -126,6 +178,8 @@ def build_suite_command(
     ssh_nodes: list[str],
     inventory_path: Path | None = None,
     ssh_key_path: Path | None = None,
+    ssh: list[str] | None = None,
+    executed_gates: tuple[str, ...] | list[str] | None = None,
 ) -> list[str]:
     """Construct the deterministic CLI command for a supported certification suite."""
     primary_endpoint = endpoints[0]
@@ -173,6 +227,14 @@ def build_suite_command(
         return cmd
 
     if suite == "soak":
+        if not endpoints or not all(_is_loopback_endpoint(ep) for ep in endpoints):
+            raise ValueError(
+                "Soak endpoints must use local loopback SSH forwards (http://127.0.0.1:<port>), not raw VPC IPs."
+            )
+        if not ssh_nodes or not all(_is_loopback_ssh_node(node) for node in ssh_nodes):
+            raise ValueError(
+                "Soak SSH nodes must use loopback Session Manager forwards (127.0.0.1:<local_ssh_port>), not raw VPC IPs."
+            )
         soak_script = scripts.get("soak_runner.py") or str(
             settings.testing_repo / "scripts/release_gate/soak_runner.py"
         )
@@ -183,7 +245,7 @@ def build_suite_command(
             "--endpoints",
             ",".join(endpoints),
             "--nodes",
-            ",".join(ssh_nodes) if ssh_nodes else "local",
+            ",".join(ssh_nodes),
             "--output-dir",
             str(logs / "soak"),
             "--duration-hours",
@@ -198,22 +260,16 @@ def build_suite_command(
         return cmd
 
     if suite == "crash-consistency":
-        crash_script = scripts.get("crash_consistency_runner.py") or str(
-            settings.testing_repo / "scripts/release_gate/crash_consistency_runner.py"
+        if not ssh:
+            raise ValueError(
+                "crash-consistency requires an SSH command handle to execute remotely on the target Spot node."
+            )
+        return build_remote_crash_consistency_command(
+            ssh,
+            remote_dir=REMOTE_CRASH_DIR,
+            remote_endpoint="http://127.0.0.1:9000",
+            has_inventory=inventory_path is not None,
         )
-        cmd = [
-            str(python_bin),
-            str(crash_script),
-            "--endpoint",
-            primary_endpoint,
-            "--output-dir",
-            str(logs / "crash-consistency"),
-            "--candidate-manifest",
-            str(candidate_manifest_path),
-        ]
-        if inventory_path is not None:
-            cmd.extend(["--inventory", str(inventory_path)])
-        return cmd
 
     if suite == "ecosystem":
         eco_script = scripts.get("ecosystem_cert_runner.py") or str(
@@ -234,12 +290,13 @@ def build_suite_command(
         cert_script = scripts.get("cert_gate.py") or str(
             settings.testing_repo / "scripts/release_gate/cert_gate.py"
         )
-        profile = str(getattr(settings, "cert_profile", "rc-full"))
-        return [
+        profile = str(getattr(settings, "cert_profile", "custom"))
+        cmd = [
             str(python_bin),
             str(cert_script),
             "--candidate-manifest",
             str(candidate_manifest_path),
+            "--require-provenance",
             "--evidence-dir",
             str(logs),
             "--output-dir",
@@ -247,6 +304,10 @@ def build_suite_command(
             "--profile",
             profile,
         ]
+        if profile == "custom":
+            gates = tuple(executed_gates) if executed_gates else SPOT_RELEASE_CERT_GATES
+            cmd.extend(["--require-gate", ",".join(gates)])
+        return cmd
 
     raise ValueError(f"Unsupported suite command requested: {suite!r}")
 
@@ -558,6 +619,8 @@ class DeploymentRunner:
                 script = stack.enter_context(as_file(files("rustfs_spot") / "deploy.sh"))
                 self.run_command([*scp, str(script), f"{target}:/home/spotrun/deploy.sh"], "script-upload.log", 35)
                 self._private_inventory_path = private_inventory
+                self._primary_ssh_port = port
+                self._primary_scp = scp
                 self.launch_and_test(ssh, master, endpoint, mapping)
             finally:
                 try:
@@ -658,7 +721,7 @@ class DeploymentRunner:
                     "-o",
                     "ExitOnForwardFailure=yes",
                     "-L",
-                    f"127.0.0.1:{s3_port}:127.0.0.1:9000",
+                    f"127.0.0.1:{s3_port}:{private_ip}:9000",
                     target,
                 ]
                 mux_options = ["-o", f"ControlPath={control}", "-o", "ControlMaster=no", "-o", "ProxyCommand=false"]
@@ -771,8 +834,16 @@ class DeploymentRunner:
                 self.life.state["test"] = "running"
                 self.life.journal.save()
                 endpoints = [h["meta"]["local_s3_endpoint"] for h in node_handles]
-                ssh_nodes = [h["meta"]["private_ip"] for h in node_handles]
-                self.dispatch_suite(endpoints, ssh_nodes, access, secret, private_inventory)
+                ssh_nodes = [f"127.0.0.1:{h['meta']['local_ssh_port']}" for h in node_handles]
+                self.dispatch_suite(
+                    endpoints,
+                    ssh_nodes,
+                    access,
+                    secret,
+                    private_inventory,
+                    ssh=node_handles[0]["ssh"],
+                    scp=node_handles[0]["scp"],
+                )
                 self.life.state["test"] = "passed"
                 self.life.journal.save()
             finally:
@@ -823,9 +894,119 @@ class DeploymentRunner:
         self.life.state["test"] = "running"
         self.life.journal.save()
         inventory_path = getattr(self, "_private_inventory_path", None)
-        self.dispatch_suite([endpoint], ["local"], access, secret, inventory_path)
+        ssh_port = getattr(self, "_primary_ssh_port", 22)
+        scp = getattr(self, "_primary_scp", None)
+        self.dispatch_suite(
+            [endpoint],
+            [f"127.0.0.1:{ssh_port}"],
+            access,
+            secret,
+            inventory_path,
+            ssh=ssh,
+            scp=scp,
+        )
         self.life.state["test"] = "passed"
         self.life.journal.save()
+
+    def stage_soak_provenance(self) -> Path:
+        """Write deployed-candidate.json beside soak-verdict.json for cert_gate provenance verification."""
+        soak_dir = self.logs / "soak"
+        soak_dir.mkdir(parents=True, exist_ok=True)
+        sidecar = soak_dir / "deployed-candidate.json"
+        write_json(sidecar, self.candidate)
+        return sidecar
+
+    def run_remote_crash_consistency(
+        self,
+        ssh: list[str] | None,
+        scp: list[str] | None,
+        access: str,
+        secret: str,
+        inventory_path: Path | None,
+    ) -> None:
+        """Transfer crash_consistency_runner.py to the target Spot node, run via SSH, and retrieve verdicts."""
+        if not ssh or not scp:
+            raise ValueError("crash-consistency requires SSH and SCP handles to run on the target Spot node.")
+        target = ssh[-1]
+        remote_dir = REMOTE_CRASH_DIR
+        local_out = self.logs / "crash-consistency"
+        local_out.mkdir(parents=True, exist_ok=True)
+
+        runner_src = self.settings.testing_repo / "scripts/release_gate/crash_consistency_runner.py"
+        sigv4_src = self.settings.testing_repo / "scripts/lib/s3_sigv4.py"
+        candidate_path = self.logs / "deployed-candidate.json"
+
+        self.run_command(
+            [
+                *ssh,
+                f"mkdir -p {shlex.quote(remote_dir)}/scripts/release_gate "
+                f"{shlex.quote(remote_dir)}/scripts/lib {shlex.quote(remote_dir)}/out && "
+                f": > {shlex.quote(remote_dir)}/scripts/__init__.py && "
+                f": > {shlex.quote(remote_dir)}/scripts/release_gate/__init__.py && "
+                f": > {shlex.quote(remote_dir)}/scripts/lib/__init__.py",
+            ],
+            "crash-consistency-prep.log",
+            30,
+        )
+        self.run_command(
+            [*scp, str(runner_src), f"{target}:{remote_dir}/scripts/release_gate/crash_consistency_runner.py"],
+            "crash-consistency-upload-runner.log",
+            60,
+        )
+        self.run_command(
+            [*scp, str(sigv4_src), f"{target}:{remote_dir}/scripts/lib/s3_sigv4.py"],
+            "crash-consistency-upload-lib.log",
+            60,
+        )
+        self.run_command(
+            [*scp, str(candidate_path), f"{target}:{remote_dir}/deployed-candidate.json"],
+            "crash-consistency-upload-candidate.log",
+            30,
+        )
+        if inventory_path is not None and inventory_path.is_file():
+            self.run_command(
+                [*scp, str(inventory_path), f"{target}:{remote_dir}/cluster-inventory.json"],
+                "crash-consistency-upload-inventory.log",
+                30,
+            )
+        creds_env = f"RUSTFS_ACCESS_KEY={access}\nRUSTFS_SECRET_KEY={secret}\n"
+        self.run_command(
+            [*ssh, f"umask 077; cat > {shlex.quote(remote_dir + '/creds.env')}"],
+            "crash-consistency-creds.log",
+            30,
+            stdin=creds_env,
+        )
+        remote_cmd = build_remote_crash_consistency_command(
+            ssh,
+            remote_dir=remote_dir,
+            remote_endpoint="http://127.0.0.1:9000",
+            has_inventory=inventory_path is not None and inventory_path.is_file(),
+        )
+        try:
+            self.run_command(remote_cmd, "crash-consistency.log", self.remaining(3600))
+        finally:
+            try:
+                self.run_command(
+                    [*ssh, f"rm -f {shlex.quote(remote_dir + '/creds.env')}"],
+                    "crash-consistency-cleanup-creds.log",
+                    15,
+                )
+            except (ValueError, OSError, subprocess.SubprocessError):
+                pass
+            for artifact in (
+                "crash-consistency-verdict.json",
+                "crash-consistency-report.md",
+                "crash-consistency-plan.json",
+                "lazyfs.toml",
+            ):
+                try:
+                    self.run_command(
+                        [*scp, f"{target}:{remote_dir}/out/{artifact}", str(local_out / artifact)],
+                        f"crash-consistency-fetch-{artifact}.log",
+                        30,
+                    )
+                except (ValueError, OSError, subprocess.SubprocessError):
+                    pass
 
     def dispatch_suite(
         self,
@@ -834,6 +1015,9 @@ class DeploymentRunner:
         access: str,
         secret: str,
         inventory_path: Path | None,
+        *,
+        ssh: list[str] | None = None,
+        scp: list[str] | None = None,
     ) -> None:
         suite = self.settings.suite
         endpoint = endpoints[0]
@@ -851,10 +1035,57 @@ class DeploymentRunner:
             self.run_scanner(endpoint, access, secret)
             return
 
+        if suite == "crash-consistency":
+            self.run_remote_crash_consistency(ssh, scp, access, secret, inventory_path)
+            return
+
+        if suite == "soak":
+            self.stage_soak_provenance()
+            command = build_suite_command(
+                "soak",
+                settings=self.settings,
+                preflight=self.preflight,
+                logs=self.logs,
+                candidate_manifest_path=candidate_path,
+                endpoints=endpoints,
+                ssh_nodes=ssh_nodes,
+                inventory_path=inventory_path,
+                ssh_key_path=ssh_key,
+            )
+            self.run_command(command, "soak.log", self.remaining(3600), env=env)
+            return
+
         if suite == "release-cert":
-            for sub_suite in ("ecosystem", "crash-consistency", "soak"):
-                sub_cmd = build_suite_command(
-                    sub_suite,
+            executed_gates: list[str] = ["gate_2_crash_fault", "gate_4_protocol_ecosystem", "gate_6_soak_72h"]
+            eco_cmd = build_suite_command(
+                "ecosystem",
+                settings=self.settings,
+                preflight=self.preflight,
+                logs=self.logs,
+                candidate_manifest_path=candidate_path,
+                endpoints=endpoints,
+                ssh_nodes=ssh_nodes,
+                inventory_path=inventory_path,
+                ssh_key_path=ssh_key,
+            )
+            self.run_command(eco_cmd, "ecosystem.log", self.remaining(3600), env=env)
+            self.run_remote_crash_consistency(ssh, scp, access, secret, inventory_path)
+            self.stage_soak_provenance()
+            soak_cmd = build_suite_command(
+                "soak",
+                settings=self.settings,
+                preflight=self.preflight,
+                logs=self.logs,
+                candidate_manifest_path=candidate_path,
+                endpoints=endpoints,
+                ssh_nodes=ssh_nodes,
+                inventory_path=inventory_path,
+                ssh_key_path=ssh_key,
+            )
+            self.run_command(soak_cmd, "soak.log", self.remaining(3600), env=env)
+            if self.preflight.get("jepsen_runner"):
+                jepsen_cmd = build_suite_command(
+                    "jepsen",
                     settings=self.settings,
                     preflight=self.preflight,
                     logs=self.logs,
@@ -864,7 +1095,8 @@ class DeploymentRunner:
                     inventory_path=inventory_path,
                     ssh_key_path=ssh_key,
                 )
-                self.run_command(sub_cmd, f"{sub_suite}.log", self.remaining(3600), env=env)
+                self.run_command(jepsen_cmd, "jepsen.log", self.remaining(3600), env=env)
+                executed_gates.append("gate_3_jepsen")
             cert_cmd = build_suite_command(
                 "release-cert",
                 settings=self.settings,
@@ -875,6 +1107,7 @@ class DeploymentRunner:
                 ssh_nodes=ssh_nodes,
                 inventory_path=inventory_path,
                 ssh_key_path=ssh_key,
+                executed_gates=executed_gates,
             )
             self.run_command(cert_cmd, "release-cert.log", self.remaining(300), env=env)
             return

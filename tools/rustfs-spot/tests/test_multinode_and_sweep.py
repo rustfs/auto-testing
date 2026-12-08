@@ -16,8 +16,14 @@ from unittest.mock import Mock, patch
 from rustfs_spot.aliyun import CloudError
 from rustfs_spot.cli import main, parser
 from rustfs_spot.config import Budget, Disk, Limits, Search
-from rustfs_spot.deployment import build_cluster_inventory, build_rustfs_volumes, build_suite_command
-from rustfs_spot.journal import write_json
+from rustfs_spot.deployment import (
+    DeploymentRunner,
+    build_cluster_inventory,
+    build_remote_crash_consistency_command,
+    build_rustfs_volumes,
+    build_suite_command,
+)
+from rustfs_spot.journal import Journal, active_locked_run_ids, write_json
 from rustfs_spot.lifecycle import MANAGED_BY_TAG_KEY, MANAGED_BY_TAG_VALUE, RUN_ID_TAG_KEY, Lifecycle
 from rustfs_spot.plan import Deployment
 from rustfs_spot.run import approved_quote, execute_run, instance_parameters, validate_run_topology
@@ -442,6 +448,123 @@ class MultiNodeSpotTests(unittest.TestCase):
         )
         self.assertEqual(build_rustfs_volumes([nodes[0]], 4), "/mnt/rustfs-spot/disk{1...4}")
 
+    def test_create_instances_waits_for_full_expected_count_on_partial_discovery(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            journal = Journal(
+                Path(tmp),
+                {
+                    "schema": 1,
+                    "run_id": "rustfs-spot-20261208-140000-partial123",
+                    "region": REGION,
+                    "zone": ZONE,
+                    "node_count": 4,
+                    "disks_per_node": 2,
+                    "resources": {"vpc": "vpc-1"},
+                    "creation": {},
+                    "cleanup": {},
+                },
+            )
+            api = Mock()
+            api.query.side_effect = CloudError("RunInstances", "CLITimeout")
+            life = Lifecycle(api, journal)
+
+            discover_waves = [
+                ["i-n01"],
+                ["i-n01", "i-n02"],
+                ["i-n01", "i-n02", "i-n03", "i-n04"],
+            ]
+            poll_count = 0
+
+            def fake_discover():
+                nonlocal poll_count
+                idx = min(poll_count, len(discover_waves) - 1)
+                poll_count += 1
+                return list(discover_waves[idx])
+
+            def stepping_wait(probe, _seconds, description, **_):
+                for _ in range(5):
+                    val = probe()
+                    if val:
+                        return val
+                raise TimeoutError(description)
+
+            with patch.object(life, "discover_instances", side_effect=fake_discover), patch(
+                "rustfs_spot.lifecycle.wait_for", side_effect=stepping_wait
+            ):
+                ids = life.create_instances({"Amount": 4}, expected_count=4)
+
+            self.assertEqual(ids, ["i-n01", "i-n02", "i-n03", "i-n04"])
+            self.assertEqual(poll_count, 3)
+            self.assertEqual(life.resources["instances"], ["i-n01", "i-n02", "i-n03", "i-n04"])
+
+    def test_cleanup_reconciles_all_ecs_nodes_when_local_journal_has_partial_subset(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            api = MultiNodeCloudFixture()
+            run_id = "rustfs-spot-20261208-140000-partial456"
+            api.vpc = {"VpcId": "vpc-multi1", "VpcName": run_id, "Status": "Available"}
+            api.vswitch = {"VSwitchId": "vsw-multi1", "VSwitchName": run_id, "VpcId": "vpc-multi1", "Status": "Available"}
+            api.sg = {"SecurityGroupId": "sg-multi1", "SecurityGroupName": run_id, "VpcId": "vpc-multi1"}
+            # Simulate 4 instances actually created on ECS while only 1 was recorded in local journal!
+            for idx in range(1, 5):
+                iid = f"i-node0{idx}"
+                api.instances[iid] = {
+                    "InstanceId": iid,
+                    "InstanceName": f"{run_id}{idx:03d}",
+                    "VpcAttributes": {"VpcId": "vpc-multi1"},
+                    "Status": "Running",
+                    "Tags": {
+                        "Tag": [
+                            {"TagKey": MANAGED_BY_TAG_KEY, "TagValue": MANAGED_BY_TAG_VALUE},
+                            {"TagKey": RUN_ID_TAG_KEY, "TagValue": run_id},
+                        ]
+                    },
+                }
+                did = f"d-n0{idx}d01"
+                api.disks[did] = {
+                    "DiskId": did,
+                    "DiskName": f"{run_id}-data1",
+                    "InstanceId": iid,
+                    "Type": "data",
+                    "Status": "InUse",
+                    "Tags": {"Tag": [{"TagKey": RUN_ID_TAG_KEY, "TagValue": run_id}]},
+                }
+            journal = Journal(
+                Path(tmp),
+                {
+                    "schema": 1,
+                    "run_id": run_id,
+                    "identity": IDENTITY,
+                    "region": REGION,
+                    "zone": ZONE,
+                    "node_count": 4,
+                    "disks_per_node": 2,
+                    "resources": {
+                        "vpc": "vpc-multi1",
+                        "vswitch": "vsw-multi1",
+                        "security_group": "sg-multi1",
+                        "instance": "i-node01",
+                        "instances": ["i-node01"],
+                    },
+                    "creation": {"instance": {"client_token": "tok", "state": "pending", "expected_count": 4}},
+                    "cleanup": {},
+                },
+            )
+            life = Lifecycle(api, journal)
+            with patch("rustfs_spot.lifecycle.wait_for", side_effect=lambda probe, *_, **__: probe() or probe()), patch(
+                "rustfs_spot.lifecycle.time.sleep"
+            ):
+                verified = life.cleanup()
+
+            self.assertTrue(verified)
+            self.assertEqual(sorted(life.resources["instances"]), ["i-node01", "i-node02", "i-node03", "i-node04"])
+            self.assertEqual(life.state["cleanup"]["reconcile_instance"]["status"], "verified")
+            self.assertEqual(life.state["cleanup_proof"]["residual_instances"], 0)
+            self.assertEqual(api.instances, {})
+            self.assertEqual(api.disks, {})
+            self.assertIsNone(api.sg)
+            self.assertIsNone(api.vswitch)
+            self.assertIsNone(api.vpc)
+
 
 class SuiteDispatchTests(unittest.TestCase):
     def test_cli_accepts_all_certification_suites(self):
@@ -493,7 +616,7 @@ class SuiteDispatchTests(unittest.TestCase):
                         jepsen_repo=root / "Jepsen",
                         python_bin="python3",
                         soak_duration_hours=0.5,
-                        cert_profile="rc-full",
+                        cert_profile="custom",
                     )
                     with patch("rustfs_spot.run_config.shutil.which", side_effect=lambda x: f"/usr/bin/{x}"), patch(
                         "rustfs_spot.run_config.session_profile", return_value={"name": "rustfs-spot"}
@@ -506,9 +629,10 @@ class SuiteDispatchTests(unittest.TestCase):
                         logs=root / "logs",
                         candidate_manifest_path=root / "logs/deployed-candidate.json",
                         endpoints=["http://127.0.0.1:19001", "http://127.0.0.1:19002"],
-                        ssh_nodes=["172.30.0.11", "172.30.0.12"],
+                        ssh_nodes=["127.0.0.1:22001", "127.0.0.1:22002"],
                         inventory_path=root / "logs/cluster-inventory.json",
                         ssh_key_path=root / "private/ssh-key",
+                        ssh=["ssh", "-p", "22001", "spotrun@127.0.0.1"],
                     )
                     self.assertTrue(len(cmd) >= 4)
                     if suite == "jepsen":
@@ -517,14 +641,124 @@ class SuiteDispatchTests(unittest.TestCase):
                     elif suite == "soak":
                         self.assertIn("--endpoints", cmd)
                         self.assertIn("http://127.0.0.1:19001,http://127.0.0.1:19002", cmd)
+                        self.assertIn("127.0.0.1:22001,127.0.0.1:22002", cmd)
                     elif suite == "crash-consistency":
-                        self.assertIn("--inventory", cmd)
-                        self.assertTrue(cmd[1].endswith("crash_consistency_runner.py"))
+                        self.assertEqual(cmd[0], "ssh")
+                        self.assertIn("crash_consistency_runner.py", cmd[-1])
+                        self.assertIn("http://127.0.0.1:9000", cmd[-1])
                     elif suite == "ecosystem":
                         self.assertTrue(cmd[1].endswith("ecosystem_cert_runner.py"))
                     elif suite == "release-cert":
                         self.assertTrue(cmd[1].endswith("cert_gate.py"))
+                        self.assertIn("--require-provenance", cmd)
                         self.assertIn("--profile", cmd)
+                        self.assertEqual(cmd[cmd.index("--profile") + 1], "custom")
+                        self.assertIn("--require-gate", cmd)
+                        self.assertEqual(
+                            cmd[cmd.index("--require-gate") + 1],
+                            "gate_2_crash_fault,gate_4_protocol_ecosystem,gate_6_soak_72h",
+                        )
+
+    def test_soak_rejects_raw_vpc_ips_and_crash_requires_ssh(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            settings = argparse.Namespace(
+                testing_repo=root, python_bin="python3", soak_duration_hours=0.25, cert_profile="custom"
+            )
+            with self.assertRaisesRegex(ValueError, "loopback Session Manager forwards"):
+                build_suite_command(
+                    "soak",
+                    settings=settings,
+                    preflight={},
+                    logs=root,
+                    candidate_manifest_path=root / "deployed-candidate.json",
+                    endpoints=["http://127.0.0.1:19001"],
+                    ssh_nodes=["172.30.0.11"],
+                )
+            with self.assertRaisesRegex(ValueError, "local loopback SSH forwards"):
+                build_suite_command(
+                    "soak",
+                    settings=settings,
+                    preflight={},
+                    logs=root,
+                    candidate_manifest_path=root / "deployed-candidate.json",
+                    endpoints=["http://172.30.0.11:9000"],
+                    ssh_nodes=["127.0.0.1:22001"],
+                )
+            with self.assertRaisesRegex(ValueError, "SSH command handle"):
+                build_suite_command(
+                    "crash-consistency",
+                    settings=settings,
+                    preflight={},
+                    logs=root,
+                    candidate_manifest_path=root / "deployed-candidate.json",
+                    endpoints=["http://127.0.0.1:19001"],
+                    ssh_nodes=["127.0.0.1:22001"],
+                )
+
+    def test_dispatch_release_cert_stages_soak_provenance_and_runs_remote_crash(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            logs = root / "logs"
+            private = root / "private"
+            logs.mkdir()
+            private.mkdir()
+            candidate = {"version": "1.0.0-rc.1", "source_sha": "a" * 40, "package_sha256": "b" * 64}
+            write_json(logs / "deployed-candidate.json", candidate)
+            inv = private / "cluster-inventory.json"
+            write_json(inv, {"topology": "3x2"})
+
+            life = Mock(resources={"instances": ["i-1", "i-2", "i-3"]}, state={})
+            life.journal.directory = logs
+            settings = argparse.Namespace(
+                suite="release-cert",
+                testing_repo=root,
+                python_bin="python3",
+                soak_duration_hours=0.25,
+                cert_profile="custom",
+            )
+            runner = DeploymentRunner(life, settings, None, private, candidate, {}, 1e18)
+            invoked_cmds: list[tuple[list[str], str]] = []
+
+            def record_cmd(cmd, logfile, _seconds, **_extra):
+                invoked_cmds.append((list(cmd), logfile))
+
+            with patch.object(runner, "run_command", side_effect=record_cmd):
+                runner.dispatch_suite(
+                    ["http://127.0.0.1:19001", "http://127.0.0.1:19002"],
+                    ["127.0.0.1:22001", "127.0.0.1:22002"],
+                    "ak",
+                    "sk",
+                    inv,
+                    ssh=["ssh", "-p", "22001", "spotrun@127.0.0.1"],
+                    scp=["scp", "-P", "22001"],
+                )
+
+            # Soak sidecar provenance file must exist beside soak-verdict.json.
+            soak_sidecar = json.loads((logs / "soak/deployed-candidate.json").read_text(encoding="utf-8"))
+            self.assertEqual(soak_sidecar["source_sha"], "a" * 40)
+
+            # Crash consistency ran remotely via SSH, NOT locally.
+            crash_cmds = [cmd for cmd, log in invoked_cmds if log == "crash-consistency.log"]
+            self.assertEqual(len(crash_cmds), 1)
+            self.assertEqual(crash_cmds[0][0], "ssh")
+            self.assertIn("crash_consistency_runner.py", crash_cmds[0][-1])
+
+            # Soak received loopback SSH forward endpoints and loopback SSH port targets.
+            soak_cmds = [cmd for cmd, log in invoked_cmds if log == "soak.log"]
+            self.assertEqual(len(soak_cmds), 1)
+            self.assertIn("http://127.0.0.1:19001,http://127.0.0.1:19002", soak_cmds[0])
+            self.assertIn("127.0.0.1:22001,127.0.0.1:22002", soak_cmds[0])
+
+            # cert_gate invoked with --profile custom, exact executed gates, and --require-provenance.
+            cert_cmds = [cmd for cmd, log in invoked_cmds if log == "release-cert.log"]
+            self.assertEqual(len(cert_cmds), 1)
+            self.assertIn("--require-provenance", cert_cmds[0])
+            self.assertEqual(cert_cmds[0][cert_cmds[0].index("--profile") + 1], "custom")
+            self.assertEqual(
+                cert_cmds[0][cert_cmds[0].index("--require-gate") + 1],
+                "gate_2_crash_fault,gate_4_protocol_ecosystem,gate_6_soak_72h",
+            )
 
 
 class SweepFixtureAPI:
@@ -534,6 +768,15 @@ class SweepFixtureAPI:
         self.instances: dict[str, list[dict]] = {}
         self.disks: dict[str, list[dict]] = {}
         self.sgs: dict[str, list[dict]] = {}
+        self.vswitches: dict[str, list[dict]] = {}
+        self.vpcs: dict[str, list[dict]] = {}
+        self.disk_poll_transitions: dict[str, list[str]] = {}
+
+    def _paginate(self, rows: list[dict], params: dict) -> tuple[list[dict], int]:
+        page_num = int(params.get("PageNumber", 1))
+        page_size = int(params.get("PageSize", 100))
+        start = (page_num - 1) * page_size
+        return rows[start : start + page_size], len(rows)
 
     def query(self, service: str, operation: str, region: str | None = None, **params) -> dict:
         self.calls.append((service, operation, region, params))
@@ -541,13 +784,32 @@ class SweepFixtureAPI:
             return {"IdentityType": "RAMUser", "AccountId": ACCOUNT, "Arn": IDENTITY["arn"]}
         if operation == "DescribeInstances":
             self.assert_tag_filter(params)
-            return {"Instances": {"Instance": list(self.instances.get(region or "", []))}}
+            page, total = self._paginate(list(self.instances.get(region or "", [])), params)
+            return {"Instances": {"Instance": page}, "TotalCount": total}
         if operation == "DescribeDisks":
             self.assert_tag_filter(params)
-            return {"Disks": {"Disk": list(self.disks.get(region or "", []))}}
+            disk_list = list(self.disks.get(region or "", []))
+            for disk in disk_list:
+                did = disk["DiskId"]
+                if did in self.disk_poll_transitions and self.disk_poll_transitions[did]:
+                    next_status = self.disk_poll_transitions[did].pop(0)
+                    disk["Status"] = next_status
+                    if next_status == "Available":
+                        disk["InstanceId"] = ""
+            page, total = self._paginate(disk_list, params)
+            return {"Disks": {"Disk": page}, "TotalCount": total}
         if operation == "DescribeSecurityGroups":
             self.assert_tag_filter(params)
-            return {"SecurityGroups": {"SecurityGroup": list(self.sgs.get(region or "", []))}}
+            page, total = self._paginate(list(self.sgs.get(region or "", [])), params)
+            return {"SecurityGroups": {"SecurityGroup": page}, "TotalCount": total}
+        if operation == "DescribeVSwitches":
+            self.assert_tag_filter(params)
+            page, total = self._paginate(list(self.vswitches.get(region or "", [])), params)
+            return {"VSwitches": {"VSwitch": page}, "TotalCount": total}
+        if operation == "DescribeVpcs":
+            self.assert_tag_filter(params)
+            page, total = self._paginate(list(self.vpcs.get(region or "", [])), params)
+            return {"Vpcs": {"Vpc": page}, "TotalCount": total}
         if operation == "DeleteInstances":
             if self.fail_delete_instance:
                 raise CloudError("DeleteInstances", "Forbidden.RAM")
@@ -555,11 +817,20 @@ class SweepFixtureAPI:
             self.instances[region] = [r for r in self.instances.get(region, []) if r["InstanceId"] not in victim_ids]
             return {"RequestId": "sweep-del-i"}
         if operation == "DeleteDisk":
+            for row in self.disks.get(region, []):
+                if row["DiskId"] == params["DiskId"] and row.get("Status") != "Available":
+                    raise CloudError("DeleteDisk", "IncorrectDiskStatus")
             self.disks[region] = [r for r in self.disks.get(region, []) if r["DiskId"] != params["DiskId"]]
             return {"RequestId": "sweep-del-d"}
         if operation == "DeleteSecurityGroup":
             self.sgs[region] = [r for r in self.sgs.get(region, []) if r["SecurityGroupId"] != params["SecurityGroupId"]]
             return {"RequestId": "sweep-del-sg"}
+        if operation == "DeleteVSwitch":
+            self.vswitches[region] = [r for r in self.vswitches.get(region, []) if r["VSwitchId"] != params["VSwitchId"]]
+            return {"RequestId": "sweep-del-vsw"}
+        if operation == "DeleteVpc":
+            self.vpcs[region] = [r for r in self.vpcs.get(region, []) if r["VpcId"] != params["VpcId"]]
+            return {"RequestId": "sweep-del-vpc"}
         raise AssertionError(f"Unexpected sweep API call: {service} {operation}")
 
     @staticmethod
@@ -644,6 +915,32 @@ class OrphanSweepTests(unittest.TestCase):
                 },
             }
         ]
+        api.vswitches[REGION] = [
+            {
+                "VSwitchId": "vsw-orphan1",
+                "VSwitchName": "rustfs-spot-old",
+                "CreationTime": old_time,
+                "Tags": {
+                    "Tag": [
+                        {"TagKey": MANAGED_BY_TAG_KEY, "TagValue": MANAGED_BY_TAG_VALUE},
+                        {"TagKey": RUN_ID_TAG_KEY, "TagValue": "rustfs-spot-old"},
+                    ]
+                },
+            }
+        ]
+        api.vpcs[REGION] = [
+            {
+                "VpcId": "vpc-orphan1",
+                "VpcName": "rustfs-spot-old",
+                "CreationTime": old_time,
+                "Tags": {
+                    "Tag": [
+                        {"TagKey": MANAGED_BY_TAG_KEY, "TagValue": MANAGED_BY_TAG_VALUE},
+                        {"TagKey": RUN_ID_TAG_KEY, "TagValue": "rustfs-spot-old"},
+                    ]
+                },
+            }
+        ]
         return api
 
     def test_sweep_dry_run_emits_proof_without_deleting(self):
@@ -694,16 +991,174 @@ class OrphanSweepTests(unittest.TestCase):
             self.assertEqual(proof["residual_instances"], 0)
             self.assertEqual(proof["residual_disks"], 0)
             self.assertEqual(proof["residual_security_groups"], 0)
+            self.assertEqual(proof["residual_vswitches"], 0)
+            self.assertEqual(proof["residual_vpcs"], 0)
+            self.assertEqual(proof["lock_scope"], "local_controller_only")
             self.assertEqual(
                 sorted(item["id"] for item in proof["terminated"]["instances"]),
                 ["i-orphan-aged", "i-orphan-expired"],
+            )
+            # Verify strict teardown order: Instances -> Disk -> SecurityGroup -> VSwitch -> VPC
+            delete_ops = [op for _, op, _, _ in api.calls if op.startswith("Delete")]
+            self.assertEqual(
+                delete_ops,
+                ["DeleteInstances", "DeleteDisk", "DeleteSecurityGroup", "DeleteVSwitch", "DeleteVpc"],
             )
             # Active locked instance must still exist!
             self.assertEqual([r["InstanceId"] for r in api.instances[REGION]], ["i-active-protected"])
             self.assertEqual(api.disks[REGION], [])
             self.assertEqual(api.sgs[REGION], [])
+            self.assertEqual(api.vswitches[REGION], [])
+            self.assertEqual(api.vpcs[REGION], [])
             saved = json.loads(proof_path.read_text(encoding="utf-8"))
             self.assertTrue(saved["zero_residual_verified"])
+
+    def test_sweep_paginates_across_multiple_pages(self):
+        now_utc = datetime(2026, 12, 8, 15, 0, 0, tzinfo=timezone.utc)
+        old_time = (now_utc - timedelta(minutes=200)).strftime("%Y-%m-%dT%H:%M:%SZ")
+        api = SweepFixtureAPI()
+        api.instances[REGION] = [
+            {
+                "InstanceId": f"i-pg{idx:03d}",
+                "InstanceName": f"rustfs-spot-pg-{idx}",
+                "Status": "Running",
+                "CreationTime": old_time,
+                "Tags": {
+                    "Tag": [
+                        {"TagKey": MANAGED_BY_TAG_KEY, "TagValue": MANAGED_BY_TAG_VALUE},
+                        {"TagKey": RUN_ID_TAG_KEY, "TagValue": f"rustfs-spot-pg-{idx}"},
+                    ]
+                },
+            }
+            for idx in range(125)
+        ]
+        with tempfile.TemporaryDirectory() as tmp:
+            with patch("rustfs_spot.sweep.wait_for", side_effect=lambda probe, *_, **__: probe()):
+                code, proof = execute_sweep(
+                    {"cloud": {"profile": "rustfs-spot", "regions": [REGION]}},
+                    max_age_minutes=120,
+                    dry_run=False,
+                    api=api,
+                    now_utc=now_utc,
+                    lock_root=Path(tmp),
+                )
+        self.assertEqual(code, 0)
+        self.assertTrue(proof["zero_residual_verified"])
+        self.assertEqual(len(proof["terminated"]["instances"]), 125)
+        page_numbers = [
+            params.get("PageNumber")
+            for _, op, _, params in api.calls
+            if op == "DescribeInstances"
+        ]
+        self.assertIn(1, page_numbers)
+        self.assertIn(2, page_numbers)
+
+    def test_sweep_waits_for_detaching_disk_before_delete_and_fails_if_stuck(self):
+        now_utc = datetime(2026, 12, 8, 15, 0, 0, tzinfo=timezone.utc)
+        old_time = (now_utc - timedelta(minutes=200)).strftime("%Y-%m-%dT%H:%M:%SZ")
+        api = SweepFixtureAPI()
+        api.disks[REGION] = [
+            {
+                "DiskId": "d-detaching",
+                "DiskName": "rustfs-spot-old-data1",
+                "Status": "Detaching",
+                "InstanceId": "i-gone",
+                "CreationTime": old_time,
+                "Tags": {
+                    "Tag": [
+                        {"TagKey": MANAGED_BY_TAG_KEY, "TagValue": MANAGED_BY_TAG_VALUE},
+                        {"TagKey": RUN_ID_TAG_KEY, "TagValue": "rustfs-spot-old"},
+                    ]
+                },
+            }
+        ]
+        # Phase 1 DescribeDisks sees Detaching; poll 1 sees Detaching; poll 2 sees Available.
+        api.disk_poll_transitions["d-detaching"] = ["Detaching", "Detaching", "Available"]
+
+        def stepping_wait(probe, _seconds, description, **_):
+            for _ in range(5):
+                val = probe()
+                if val:
+                    return val
+            raise TimeoutError(description)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            with patch("rustfs_spot.sweep.wait_for", side_effect=stepping_wait):
+                code, proof = execute_sweep(
+                    {"cloud": {"profile": "rustfs-spot", "regions": [REGION]}},
+                    max_age_minutes=120,
+                    dry_run=False,
+                    api=api,
+                    now_utc=now_utc,
+                    lock_root=Path(tmp),
+                )
+        self.assertEqual(code, 0)
+        self.assertTrue(proof["zero_residual_verified"])
+        self.assertEqual([item["id"] for item in proof["terminated"]["disks"]], ["d-detaching"])
+
+        # Permanently stuck Detaching disk must NOT call DeleteDisk and must exit 4.
+        api_stuck = SweepFixtureAPI()
+        api_stuck.disks[REGION] = [
+            {
+                "DiskId": "d-stuck",
+                "DiskName": "rustfs-spot-old-data2",
+                "Status": "Detaching",
+                "InstanceId": "i-gone",
+                "CreationTime": old_time,
+                "Tags": {
+                    "Tag": [
+                        {"TagKey": MANAGED_BY_TAG_KEY, "TagValue": MANAGED_BY_TAG_VALUE},
+                        {"TagKey": RUN_ID_TAG_KEY, "TagValue": "rustfs-spot-old"},
+                    ]
+                },
+            }
+        ]
+        with tempfile.TemporaryDirectory() as tmp:
+            with patch("rustfs_spot.sweep.wait_for", side_effect=TimeoutError("stuck detaching")):
+                code_stuck, proof_stuck = execute_sweep(
+                    {"cloud": {"profile": "rustfs-spot", "regions": [REGION]}},
+                    max_age_minutes=120,
+                    dry_run=False,
+                    api=api_stuck,
+                    now_utc=now_utc,
+                    lock_root=Path(tmp),
+                )
+        self.assertEqual(code_stuck, 4)
+        self.assertFalse(proof_stuck["zero_residual_verified"])
+        self.assertEqual(proof_stuck["residual_disks"], 1)
+        self.assertFalse(any(op == "DeleteDisk" for _, op, _, _ in api_stuck.calls))
+
+    def test_sweep_enforces_multi_controller_safety_floor_unless_include_young(self):
+        api = SweepFixtureAPI()
+        with tempfile.TemporaryDirectory() as tmp:
+            with self.assertRaisesRegex(ValueError, "multi-controller safety floor"):
+                execute_sweep(
+                    {"cloud": {"profile": "rustfs-spot", "regions": [REGION]}},
+                    max_age_minutes=5,
+                    include_young=False,
+                    dry_run=True,
+                    api=api,
+                    lock_root=Path(tmp),
+                )
+            code, proof = execute_sweep(
+                {"cloud": {"profile": "rustfs-spot", "regions": [REGION]}},
+                max_age_minutes=5,
+                include_young=True,
+                dry_run=True,
+                api=api,
+                lock_root=Path(tmp),
+            )
+            self.assertEqual(code, 0)
+            self.assertTrue(proof["include_young"])
+
+    def test_active_locked_run_ids_handles_concurrent_lock_unlink(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / f"{ACCOUNT}.lock").write_text("", encoding="utf-8")
+            (root / f"{ACCOUNT}.json").write_text('{"run_directory": "/tmp/run"}', encoding="utf-8")
+            with patch("rustfs_spot.journal.os.open", side_effect=FileNotFoundError("unlinked")):
+                result = active_locked_run_ids(ACCOUNT, lock_root=root)
+            self.assertEqual(result, set())
 
     def test_sweep_fails_closed_when_residual_instances_remain(self):
         now_utc = datetime(2026, 12, 8, 15, 0, 0, tzinfo=timezone.utc)

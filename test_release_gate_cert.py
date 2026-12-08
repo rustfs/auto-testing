@@ -409,6 +409,108 @@ class CertGateTests(unittest.TestCase):
             self.assertEqual(verdict["gates"]["gate_4_protocol_ecosystem"]["status"], "PASS")
             self.assertEqual(verdict["gates"]["gate_4_protocol_ecosystem"]["provenance_status"], "VERIFIED")
 
+    def test_corrupt_json_in_evidence_dir_fails_closed(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            evidence = root / "evidence"
+            out = root / "out"
+            _write_json(evidence / "gate_1_dst.json", _make_v1_verdict("gate_1_dst"))
+            (evidence / "truncated-verdict.json").write_text("{invalid json", encoding="utf-8")
+
+            rc = cert_gate.main(
+                [
+                    "--evidence-dir",
+                    str(evidence),
+                    "--profile",
+                    "custom",
+                    "--require-gate",
+                    "gate_1_dst",
+                    "--output-dir",
+                    str(out),
+                    "--now",
+                    REF_NOW.isoformat(),
+                ]
+            )
+            self.assertEqual(rc, 1)
+            verdict = json.loads((out / "release-cert-verdict.json").read_text(encoding="utf-8"))
+            self.assertEqual(verdict["status"], "FAIL")
+            self.assertTrue(any("CORRUPT_JSON" in r for r in verdict["failure_reasons"]))
+
+    def test_same_file_dedup_across_gate_file_and_verdict_while_distinct_files_conflict(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            v1 = _write_json(root / "dst-a.json", _make_v1_verdict("gate_1_dst"))
+            v2 = _write_json(root / "dst-b.json", _make_v1_verdict("gate_1_dst"))
+
+            # Same resolved file passed to both --gate-file and --verdict deduplicates cleanly.
+            rc_same = cert_gate.main(
+                [
+                    "--gate-file",
+                    f"gate_1_dst={v1}",
+                    "--verdict",
+                    str(v1),
+                    "--profile",
+                    "custom",
+                    "--require-gate",
+                    "gate_1_dst",
+                    "--output-dir",
+                    str(root / "out-same"),
+                    "--now",
+                    REF_NOW.isoformat(),
+                ]
+            )
+            self.assertEqual(rc_same, 0)
+
+            # Distinct files claiming the same gate still fail closed with DUPLICATE_GATE_EVIDENCE.
+            rc_diff = cert_gate.main(
+                [
+                    "--gate-file",
+                    f"gate_1_dst={v1}",
+                    "--verdict",
+                    str(v2),
+                    "--profile",
+                    "custom",
+                    "--require-gate",
+                    "gate_1_dst",
+                    "--output-dir",
+                    str(root / "out-diff"),
+                    "--now",
+                    REF_NOW.isoformat(),
+                ]
+            )
+            self.assertEqual(rc_diff, 1)
+            verdict_diff = json.loads((root / "out-diff/release-cert-verdict.json").read_text(encoding="utf-8"))
+            self.assertTrue(any("DUPLICATE_GATE_EVIDENCE" in r for r in verdict_diff["failure_reasons"]))
+
+    def test_perf_verdict_malformed_regression_count_fails_closed_without_crash(self):
+        for bad_value in ("abc", True, -1, {"bad": 1}):
+            with self.subTest(bad_value=bad_value), tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp)
+                perf_doc = _make_legacy_perf_verdict(passed=True)
+                perf_doc["regression_count"] = bad_value
+                perf_path = _write_json(root / "perf-gate-verdict.json", perf_doc)
+
+                rc = cert_gate.main(
+                    [
+                        "--verdict",
+                        str(perf_path),
+                        "--profile",
+                        "custom",
+                        "--require-gate",
+                        "gate_9_perf_baseline",
+                        "--output-dir",
+                        str(root / "out"),
+                        "--now",
+                        REF_NOW.isoformat(),
+                    ]
+                )
+                self.assertEqual(rc, 1)
+                verdict = json.loads((root / "out/release-cert-verdict.json").read_text(encoding="utf-8"))
+                self.assertEqual(verdict["gates"]["gate_9_perf_baseline"]["status"], "FAIL")
+                self.assertTrue(
+                    any("MALFORMED_PERF_VERDICT" in r for r in verdict["failure_reasons"])
+                )
+
 
 if __name__ == "__main__":
     unittest.main()

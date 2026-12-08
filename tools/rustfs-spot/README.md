@@ -139,9 +139,10 @@ starting another run.
 
 ## Global orphan sweeper (`sweep`)
 
-Audit or terminate leaked Alibaba Cloud ECS instances, detached disks, and
-security groups tagged `managed_by=rustfs-spot` exceeding their age or
-`AutoReleaseTime` window (while protecting actively locked local runs):
+Audit or terminate leaked Alibaba Cloud ECS/VPC resources (instances, detached
+disks, security groups, vSwitches, and VPCs) tagged `managed_by=rustfs-spot`
+exceeding their age or `AutoReleaseTime` window (while protecting actively
+locked local runs):
 
 ```bash
 rustfs-spot sweep --config /path/to/run.yaml --max-age-minutes 120 --dry-run
@@ -149,9 +150,17 @@ rustfs-spot sweep --config /path/to/run.yaml --max-age-minutes 120 \
   --proof-out /path/to/zero-residual-proof.json
 ```
 
-The sweeper re-queries Alibaba Cloud after deletions and exits `0` only when
-`residual_instances == 0` and `zero_residual_verified` is `true` (exiting `4`
-if any residual resource remains).
+> **Multi-controller lock scope**: Local `flock` account locks (`lock_scope:
+> "local_controller_only"`) only protect runs executing on the same controller
+> host. Active runs on remote controllers are protected by `--max-age-minutes`
+> (default `120`; sweeping resources younger than `15` minutes requires an
+> explicit `--include-young` opt-in) and by each instance's `AutoReleaseTime`.
+
+The sweeper paginates all tagged resources, waits for `Detaching` disks to reach
+`Available` before deleting, cleans up instances, disks, security groups,
+vSwitches, and VPCs in dependency order, re-queries Alibaba Cloud, and exits `0`
+only when all residual counts are `0` and `zero_residual_verified` is `true`
+(exiting `4` if any residual resource remains).
 
 ## Run the native s3chaos Protocol smoke
 

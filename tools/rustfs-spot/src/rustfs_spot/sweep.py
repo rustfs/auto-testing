@@ -5,7 +5,6 @@ from __future__ import annotations
 from datetime import datetime, timezone
 import json
 from pathlib import Path
-import time
 
 from .aliyun import CloudError, LifecycleAPI
 from .config import names, section
@@ -21,6 +20,20 @@ from .lifecycle import (
     wait_for,
 )
 from .plan import entries, now
+
+
+MIN_SAFE_SWEEP_AGE_MINUTES = 15
+PAGE_SIZE = 100
+MAX_PAGES = 1000
+
+SWEEP_KINDS: tuple[str, ...] = ("instance", "disk", "security_group", "vswitch", "vpc")
+KIND_TO_BUCKET: dict[str, str] = {
+    "instance": "instances",
+    "disk": "disks",
+    "security_group": "security_groups",
+    "vswitch": "vswitches",
+    "vpc": "vpcs",
+}
 
 
 def parse_utc_timestamp(raw: object) -> datetime | None:
@@ -64,23 +77,48 @@ def _tag_filter_params() -> dict[str, str]:
 
 
 def _describe_tagged(api: LifecycleAPI, region: str, kind: str) -> list[dict]:
+    """Paginate through all Alibaba Cloud resources tagged managed_by=rustfs-spot."""
     query_map = {
         "instance": ("ecs", "DescribeInstances", "Instances", "Instance"),
         "disk": ("ecs", "DescribeDisks", "Disks", "Disk"),
         "security_group": ("ecs", "DescribeSecurityGroups", "SecurityGroups", "SecurityGroup"),
+        "vswitch": ("vpc", "DescribeVSwitches", "VSwitches", "VSwitch"),
+        "vpc": ("vpc", "DescribeVpcs", "Vpcs", "Vpc"),
     }
     service, operation, wrapper, label = query_map[kind]
-    try:
-        response = api.query(service, operation, region, PageSize=100, **_tag_filter_params())
-    except CloudError as error:
-        if error.code in ABSENT:
-            return []
-        raise
-    rows = entries(response, wrapper, label)
+    all_rows: list[dict] = []
+    page_number = 1
+
+    while page_number <= MAX_PAGES:
+        try:
+            response = api.query(
+                service,
+                operation,
+                region,
+                PageNumber=page_number,
+                PageSize=PAGE_SIZE,
+                **_tag_filter_params(),
+            )
+        except CloudError as error:
+            if error.code in ABSENT:
+                break
+            raise
+        page_rows = entries(response, wrapper, label)
+        if not page_rows:
+            break
+        all_rows.extend(page_rows)
+        total_count = response.get("TotalCount")
+        if isinstance(total_count, int) and not isinstance(total_count, bool):
+            if len(all_rows) >= total_count:
+                break
+        elif len(page_rows) < PAGE_SIZE:
+            break
+        page_number += 1
+
     filtered: list[dict] = []
-    for row in rows:
+    for row in all_rows:
         tags = row_tags(row)
-        # Keep rows whose explicit tags confirm managed_by=rustfs-spot (or if the mock API omitted Tags after tag filtering).
+        # Keep rows whose explicit tags confirm managed_by=rustfs-spot (or if mock API omitted Tags after tag filter).
         if not tags or tags.get(MANAGED_BY_TAG_KEY) == MANAGED_BY_TAG_VALUE:
             filtered.append(row)
     return filtered
@@ -96,8 +134,20 @@ def _classify_resource(
     active_run_ids: set[str],
     abandoned_run_ids: set[str],
 ) -> dict:
-    id_field = {"instance": "InstanceId", "disk": "DiskId", "security_group": "SecurityGroupId"}[kind]
-    name_field = {"instance": "InstanceName", "disk": "DiskName", "security_group": "SecurityGroupName"}[kind]
+    id_field = {
+        "instance": "InstanceId",
+        "disk": "DiskId",
+        "security_group": "SecurityGroupId",
+        "vswitch": "VSwitchId",
+        "vpc": "VpcId",
+    }[kind]
+    name_field = {
+        "instance": "InstanceName",
+        "disk": "DiskName",
+        "security_group": "SecurityGroupName",
+        "vswitch": "VSwitchName",
+        "vpc": "VpcName",
+    }[kind]
     tags = row_tags(row)
     run_id = tags.get(RUN_ID_TAG_KEY) or tags.get(LEGACY_RUN_ID_TAG_KEY) or ""
     created_raw = row.get("CreationTime")
@@ -165,21 +215,46 @@ def _resolve_sweep_targets(
     return profile_name, regions, cloud.get("expected_account_id")
 
 
+def _wait_disk_deletable(client: LifecycleAPI, region: str, disk_id: str) -> str:
+    """Wait until an orphan disk disappears or reaches Status=='Available' with no InstanceId.
+
+    Returns ``"gone"`` if already auto-deleted, or ``"available"`` when safe for DeleteDisk.
+    Raises ``TimeoutError`` if the disk remains ``Detaching`` / ``In_use`` past the deadline.
+    """
+    def probe() -> str | None:
+        live_rows = [row for row in _describe_tagged(client, region, "disk") if row.get("DiskId") == disk_id]
+        if not live_rows:
+            return "gone"
+        row = live_rows[0]
+        if row.get("Status") == "Available" and not row.get("InstanceId"):
+            return "available"
+        return None
+
+    return wait_for(probe, 60, f"disk {disk_id} to finish detaching in {region}")
+
+
 def execute_sweep(
     config: dict,
     *,
     profile: str | None = None,
     regions: list[str] | None = None,
     max_age_minutes: int = 120,
+    include_young: bool = False,
     dry_run: bool = False,
     proof_out: Path | None = None,
     api: LifecycleAPI | None = None,
     now_utc: datetime | None = None,
     lock_root: Path | None = None,
 ) -> tuple[int, dict]:
-    """Scan tagged Aliyun ECS resources, sweep leaked orphans, and emit zero-residual proof."""
+    """Scan tagged Aliyun ECS/VPC resources, sweep leaked orphans, and emit zero-residual proof."""
     if max_age_minutes < 0:
         raise ValueError("--max-age-minutes must be >= 0.")
+    if max_age_minutes < MIN_SAFE_SWEEP_AGE_MINUTES and not include_young:
+        raise ValueError(
+            f"--max-age-minutes={max_age_minutes} is below the {MIN_SAFE_SWEEP_AGE_MINUTES}-minute "
+            "multi-controller safety floor (local flock locks only protect runs on this host). "
+            "Pass --include-young to explicitly override."
+        )
     profile_name, target_regions, expected_account = _resolve_sweep_targets(config, profile, regions)
     client = api or LifecycleAPI(profile_name)
     identity = ram_identity(client, expected_account)
@@ -187,17 +262,18 @@ def execute_sweep(
     active_run_ids = active_locked_run_ids(identity["account"], lock_root=lock_root)
     abandoned_run_ids = _abandoned_local_run_ids(identity["account"], active_run_ids, lock_root)
 
-    discovered: dict[str, list[dict]] = {"instances": [], "disks": [], "security_groups": []}
-    orphans: dict[str, list[dict]] = {"instances": [], "disks": [], "security_groups": []}
-    terminated: dict[str, list[dict]] = {"instances": [], "disks": [], "security_groups": []}
-    errors: list[dict] = []
+    def _empty_buckets() -> dict[str, list[dict]]:
+        return {bucket: [] for bucket in KIND_TO_BUCKET.values()}
 
-    kind_to_bucket = {"instance": "instances", "disk": "disks", "security_group": "security_groups"}
+    discovered = _empty_buckets()
+    orphans = _empty_buckets()
+    terminated = _empty_buckets()
+    errors: list[dict] = []
 
     # Phase 1: Discover and classify all managed_by=rustfs-spot resources across target regions.
     for region in target_regions:
-        for kind in ("instance", "disk", "security_group"):
-            bucket = kind_to_bucket[kind]
+        for kind in SWEEP_KINDS:
+            bucket = KIND_TO_BUCKET[kind]
             rows = _describe_tagged(client, region, kind)
             for row in rows:
                 item = _classify_resource(
@@ -213,9 +289,11 @@ def execute_sweep(
                 if item["is_orphan"]:
                     orphans[bucket].append(item)
 
-    # Phase 2: Terminate leaked resources unless --dry-run.
+    # Phase 2: Terminate leaked resources in strict dependency order unless --dry-run:
+    #   instances -> wait gone -> disks (wait Available) -> security_groups -> vswitches -> vpcs
     if not dry_run:
         for region in target_regions:
+            # 2.1 Instances
             region_instances = [item for item in orphans["instances"] if item["region"] == region and item["id"]]
             if region_instances:
                 ids = [item["id"] for item in region_instances]
@@ -240,17 +318,20 @@ def execute_sweep(
                 except (TimeoutError, CloudError) as error:
                     errors.append({"region": region, "kind": "instance", "ids": ids, "error": str(error)})
 
-            # Re-check orphan disks after instance termination (some may now be Available).
+            # 2.2 Disks (always wait until Available and detached before DeleteDisk)
             region_disks = [item for item in orphans["disks"] if item["region"] == region and item["id"]]
             for item in region_disks:
                 disk_id = item["id"]
-                if item.get("status") not in (None, "Available", "Detaching") and item.get("instance_id"):
-                    # Disk may already have been released via DeleteWithInstance; re-check live state.
-                    live_rows = [row for row in _describe_tagged(client, region, "disk") if row.get("DiskId") == disk_id]
-                    if not live_rows:
-                        terminated["disks"].append(item)
+                status = item.get("status")
+                needs_wait = status != "Available" or bool(item.get("instance_id"))
+                if needs_wait:
+                    try:
+                        outcome = _wait_disk_deletable(client, region, disk_id)
+                    except (TimeoutError, CloudError) as error:
+                        errors.append({"region": region, "kind": "disk", "id": disk_id, "error": str(error)})
                         continue
-                    if live_rows[0].get("Status") != "Available":
+                    if outcome == "gone":
+                        terminated["disks"].append(item)
                         continue
                 try:
                     client.query("ecs", "DeleteDisk", region, DiskId=disk_id)
@@ -261,6 +342,7 @@ def execute_sweep(
                     else:
                         errors.append({"region": region, "kind": "disk", "id": disk_id, "error": str(error)})
 
+            # 2.3 Security groups
             region_sgs = [item for item in orphans["security_groups"] if item["region"] == region and item["id"]]
             for item in region_sgs:
                 sg_id = item["id"]
@@ -273,16 +355,54 @@ def execute_sweep(
                     else:
                         errors.append({"region": region, "kind": "security_group", "id": sg_id, "error": str(error)})
 
-    # Phase 3: Re-query Aliyun ECS to verify zero-residual state.
-    residual: dict[str, list[dict]] = {"instances": [], "disks": [], "security_groups": []}
-    total_tagged_after = {"instances": 0, "disks": 0, "security_groups": 0}
+            # 2.4 vSwitches (after instances & security groups release ENIs)
+            region_vswitches = [item for item in orphans["vswitches"] if item["region"] == region and item["id"]]
+            for item in region_vswitches:
+                vsw_id = item["id"]
+                try:
+                    client.query("vpc", "DeleteVSwitch", region, VSwitchId=vsw_id)
+                    terminated["vswitches"].append(item)
+                except CloudError as error:
+                    if error.code in ABSENT:
+                        terminated["vswitches"].append(item)
+                    else:
+                        errors.append({"region": region, "kind": "vswitch", "id": vsw_id, "error": str(error)})
+            if region_vswitches:
+                vsw_ids = {item["id"] for item in region_vswitches}
+                try:
+                    wait_for(
+                        lambda r=region, expected=vsw_ids: not any(
+                            row.get("VSwitchId") in expected for row in _describe_tagged(client, r, "vswitch")
+                        ),
+                        45,
+                        f"orphan vSwitch deletion in {region}",
+                    )
+                except (TimeoutError, CloudError) as error:
+                    errors.append({"region": region, "kind": "vswitch", "ids": sorted(vsw_ids), "error": str(error)})
+
+            # 2.5 VPCs (after all child vSwitches and security groups are gone)
+            region_vpcs = [item for item in orphans["vpcs"] if item["region"] == region and item["id"]]
+            for item in region_vpcs:
+                vpc_id = item["id"]
+                try:
+                    client.query("vpc", "DeleteVpc", region, VpcId=vpc_id)
+                    terminated["vpcs"].append(item)
+                except CloudError as error:
+                    if error.code in ABSENT:
+                        terminated["vpcs"].append(item)
+                    else:
+                        errors.append({"region": region, "kind": "vpc", "id": vpc_id, "error": str(error)})
+
+    # Phase 3: Re-query Aliyun ECS & VPC to verify zero-residual state.
+    residual = _empty_buckets()
+    total_tagged_after = {bucket: 0 for bucket in KIND_TO_BUCKET.values()}
     if dry_run:
         residual = {k: list(v) for k, v in orphans.items()}
         total_tagged_after = {k: len(v) for k, v in discovered.items()}
     else:
         for region in target_regions:
-            for kind in ("instance", "disk", "security_group"):
-                bucket = kind_to_bucket[kind]
+            for kind in SWEEP_KINDS:
+                bucket = KIND_TO_BUCKET[kind]
                 rows = _describe_tagged(client, region, kind)
                 total_tagged_after[bucket] += len(rows)
                 for row in rows:
@@ -301,10 +421,14 @@ def execute_sweep(
     residual_instances = len(residual["instances"])
     residual_disks = len(residual["disks"])
     residual_sgs = len(residual["security_groups"])
+    residual_vswitches = len(residual["vswitches"])
+    residual_vpcs = len(residual["vpcs"])
     zero_residual_verified = (
         residual_instances == 0
         and residual_disks == 0
         and residual_sgs == 0
+        and residual_vswitches == 0
+        and residual_vpcs == 0
         and len(errors) == 0
     )
 
@@ -318,7 +442,13 @@ def execute_sweep(
         "regions": list(target_regions),
         "tag_filter": {MANAGED_BY_TAG_KEY: MANAGED_BY_TAG_VALUE},
         "max_age_minutes": max_age_minutes,
+        "include_young": include_young,
         "dry_run": dry_run,
+        "lock_scope": "local_controller_only",
+        "lock_scope_note": (
+            "Local flock locks only protect runs executing on this controller host. "
+            "Remote-controller runs are protected by the max_age_minutes window and AutoReleaseTime."
+        ),
         "active_locked_run_ids": sorted(active_run_ids),
         "discovered": discovered,
         "orphan_candidates": orphans,
@@ -327,6 +457,8 @@ def execute_sweep(
         "residual_instances": residual_instances,
         "residual_disks": residual_disks,
         "residual_security_groups": residual_sgs,
+        "residual_vswitches": residual_vswitches,
+        "residual_vpcs": residual_vpcs,
         "residual_resources": residual,
         "errors": errors,
         "zero_residual_verified": zero_residual_verified,

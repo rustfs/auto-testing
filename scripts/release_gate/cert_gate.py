@@ -302,6 +302,24 @@ def _is_soak_verdict(doc: Dict[str, Any], path: Optional[Path]) -> bool:
     )
 
 
+def _parse_non_negative_int(raw: object, *, default: int) -> Tuple[Optional[int], Optional[str]]:
+    """Safely parse a non-negative integer field without accepting booleans or garbage."""
+    if raw is None:
+        return default, None
+    if isinstance(raw, bool):
+        return None, f"invalid boolean value {raw!r}"
+    if isinstance(raw, int):
+        if raw < 0:
+            return None, f"negative integer value {raw}"
+        return raw, None
+    if isinstance(raw, str):
+        stripped = raw.strip()
+        if stripped.isdigit():
+            return int(stripped), None
+        return None, f"non-numeric string value {raw!r}"
+    return None, f"unsupported type {type(raw).__name__} ({raw!r})"
+
+
 def _is_perf_verdict(doc: Dict[str, Any], path: Optional[Path]) -> bool:
     if path is not None and path.name == "perf-gate-verdict.json":
         return True
@@ -361,8 +379,22 @@ def adapt_verdict_document(
     if _is_perf_verdict(doc, source_path) and doc.get("schema_version") != 1:
         gate_id = canonicalize_gate_id(explicit_gate_id) if explicit_gate_id else "gate_9_perf_baseline"
         regressions = doc.get("regressions") if isinstance(doc.get("regressions"), list) else []
-        reg_count = int(doc.get("regression_count", len(regressions)) or 0)
+        reg_count, reg_err = _parse_non_negative_int(doc.get("regression_count"), default=len(regressions))
         verdict_upper = str(doc.get("verdict") or "").strip().upper()
+        if reg_err is not None:
+            return {
+                "gate_id": gate_id,
+                "adapter": "perf-baseline-gate",
+                "suite": "warp-perf-baseline",
+                "raw_status": "FAIL",
+                "dry_run": False,
+                "generated_at_raw": _extract_timestamp_raw(doc),
+                "provenance": _extract_provenance(doc, source_path),
+                "source_path": str(source_path) if source_path else None,
+                "detail": f"malformed perf verdict regression_count: {reg_err}",
+                "failure_reasons": [f"MALFORMED_PERF_VERDICT: invalid regression_count ({reg_err})"],
+            }
+        assert reg_count is not None
         overall_ok = verdict_upper == "PASS" and doc.get("overall_passed") is True and reg_count == 0 and not regressions
         return {
             "gate_id": gate_id,
@@ -509,6 +541,16 @@ def evaluate_certification(
     collected: Dict[str, List[Dict[str, Any]]] = {}
     parse_errors: List[str] = []
 
+    def _append_unique(adapted: Dict[str, Any], path: Path) -> None:
+        resolved = path.resolve()
+        existing = collected.get(adapted["gate_id"], [])
+        if any(
+            item.get("source_path") and Path(item["source_path"]).resolve() == resolved
+            for item in existing
+        ):
+            return
+        collected.setdefault(adapted["gate_id"], []).append(adapted)
+
     def _ingest(path: Path, explicit_gate: Optional[str] = None, *, must_be_verdict: bool = False) -> None:
         if not path.is_file():
             parse_errors.append(f"MISSING_VERDICT_FILE: {path}")
@@ -523,7 +565,7 @@ def evaluate_certification(
             if must_be_verdict:
                 parse_errors.append(f"UNRECOGNIZED_VERDICT({path}): missing gate_id or recognized schema")
             return
-        collected.setdefault(adapted["gate_id"], []).append(adapted)
+        _append_unique(adapted, path)
 
     # Explicit --gate-file bindings take priority for their gate_id.
     explicit_bound_gates: set[str] = set()
@@ -541,21 +583,15 @@ def evaluate_certification(
     for path in discover_verdict_files(evidence_dirs):
         try:
             doc = json.loads(path.read_text(encoding="utf-8"))
-        except (OSError, json.JSONDecodeError):
+        except (OSError, json.JSONDecodeError) as exc:
+            parse_errors.append(f"CORRUPT_JSON({path}): {exc}")
             continue
         adapted = adapt_verdict_document(doc, source_path=path)
         if adapted is None:
             continue
         if adapted["gate_id"] in explicit_bound_gates:
             continue
-        # Deduplicate same resolved path if passed via both --verdict and --evidence-dir.
-        existing = collected.get(adapted["gate_id"], [])
-        if any(
-            item.get("source_path") and Path(item["source_path"]).resolve() == path.resolve()
-            for item in existing
-        ):
-            continue
-        collected.setdefault(adapted["gate_id"], []).append(adapted)
+        _append_unique(adapted, path)
 
     gate_results: Dict[str, Dict[str, Any]] = {}
     global_failures: List[str] = list(parse_errors)

@@ -244,9 +244,19 @@ Confirm that `zero-residual-proof.json` reports:
 - `"residual_instances": 0`
 - `"residual_disks": 0`
 - `"residual_security_groups": 0`
+- `"residual_vswitches": 0`
+- `"residual_vpcs": 0`
 - `"zero_residual_verified": true`
 
-`rustfs-spot sweep` exits `0` only when live re-querying confirms zero residual
-orphans (and exits `4` if any resource could not be terminated or verified).
-Active runs protected by a live local account lock whose `AutoReleaseTime` has
-not expired are automatically preserved.
+`rustfs-spot sweep` paginates all tagged ECS/VPC resources, waits for
+`Detaching` disks to reach `Available` before calling `DeleteDisk`, deletes
+resources in dependency order (`instances -> disks -> security_groups ->
+vswitches -> vpcs`), and exits `0` only when live re-querying confirms zero
+residual orphans (exiting `4` if any resource could not be terminated or
+verified).
+
+> **Multi-controller lock scope**: Local `flock` account locks (`lock_scope:
+> "local_controller_only"`) protect active runs on the same controller host
+> only. Runs started from other controllers are protected by `--max-age-minutes`
+> (default `120`; lowering below `15` minutes requires `--include-young`) and
+> by each instance's `AutoReleaseTime`.

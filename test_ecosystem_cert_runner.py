@@ -403,6 +403,48 @@ class EcosystemCertRunnerTests(unittest.TestCase):
             self.assertEqual(verdict_missing["status"], "FAIL")
             self.assertTrue(all(c["status"] == "BLOCKED_CAPABILITY" for c in verdict_missing["checks"]))
 
+    def test_external_suite_handles_timeout_expired_and_os_error_cleanly(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+
+            def raise_timeout(cmd, **_kwargs):
+                raise subprocess.TimeoutExpired(cmd=cmd, timeout=1800, output=b"partial stdout", stderr=b"hung")
+
+            rc_to, verdict_to = ecr.execute_ecosystem_certification(
+                suites=["versitygw"],
+                endpoint="http://127.0.0.1:9000",
+                access_key="k",
+                secret_key="s",
+                output_dir=root / "timeout-out",
+                which_resolver=lambda name: f"/usr/bin/{name}",
+                command_exec=raise_timeout,
+            )
+            self.assertEqual(rc_to, 1)
+            self.assertEqual(verdict_to["status"], "FAIL")
+            self.assertEqual(verdict_to["checks"][0]["status"], "FAIL")
+            self.assertEqual(verdict_to["checks"][0]["error_code"], "TIMEOUT")
+            self.assertIn("timed out", verdict_to["checks"][0]["detail"])
+            log_text = (root / "timeout-out/versitygw.log").read_text(encoding="utf-8")
+            self.assertIn("partial stdout", log_text)
+
+            def raise_oserror(_cmd, **_kwargs):
+                raise OSError("Exec format error")
+
+            rc_os, verdict_os = ecr.execute_ecosystem_certification(
+                suites=["rclone"],
+                endpoint="http://127.0.0.1:9000",
+                access_key="k",
+                secret_key="s",
+                output_dir=root / "oserr-out",
+                which_resolver=lambda name: f"/usr/bin/{name}",
+                command_exec=raise_oserror,
+            )
+            self.assertEqual(rc_os, 1)
+            self.assertEqual(verdict_os["status"], "FAIL")
+            self.assertEqual(verdict_os["checks"][0]["status"], "FAIL")
+            self.assertEqual(verdict_os["checks"][0]["error_code"], "OS_ERROR")
+            self.assertIn("Exec format error", verdict_os["checks"][0]["detail"])
+
 
 if __name__ == "__main__":
     unittest.main()

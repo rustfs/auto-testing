@@ -60,7 +60,7 @@ class RunSettings:
     jepsen_repo: Path | None = None
     python_bin: str = "python3"
     soak_duration_hours: float = 0.25
-    cert_profile: str = "rc-full"
+    cert_profile: str = "custom"
 
     @classmethod
     def load(cls, config: dict, search: Search, args) -> "RunSettings":
@@ -126,7 +126,7 @@ class RunSettings:
             raise ValueError("run.soak_duration_hours must be a positive number.") from error
         if soak_hours <= 0:
             raise ValueError("run.soak_duration_hours must be a positive number.")
-        cert_profile = str(run.get("cert_profile", "rc-full"))
+        cert_profile = str(run.get("cert_profile", "custom"))
         return cls(
             region,
             zone,

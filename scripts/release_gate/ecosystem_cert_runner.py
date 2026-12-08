@@ -611,18 +611,54 @@ def _run_external_suite(
             bucket = unique_bucket("rustfs-rclone")
             cmd = [resolved_bin, "--config", str(conf_path), "test", "info", f"rustfs:{bucket}"]
 
-        completed = command_exec(
-            cmd,
-            cwd=str(cwd) if cwd else None,
-            env=env,
-            capture_output=True,
-            text=True,
-            timeout=1800,
-            check=False,
-        )
         log_path = output_dir / f"{suite_id}.log"
+
+        def _decode_stream(raw: object) -> str:
+            if raw is None:
+                return ""
+            if isinstance(raw, bytes):
+                return raw.decode("utf-8", errors="replace")
+            return str(raw)
+
+        try:
+            completed = command_exec(
+                cmd,
+                cwd=str(cwd) if cwd else None,
+                env=env,
+                capture_output=True,
+                text=True,
+                timeout=1800,
+                check=False,
+            )
+        except subprocess.TimeoutExpired as exc:
+            partial_log = (
+                f"[TIMEOUT after {exc.timeout}s]\n"
+                + _decode_stream(exc.stdout)
+                + "\n"
+                + _decode_stream(exc.stderr)
+            )
+            log_path.write_text(partial_log, encoding="utf-8")
+            return {
+                "id": suite_id,
+                "name": plan["name"],
+                "status": "FAIL",
+                "error_code": "TIMEOUT",
+                "detail": f"{suite_id} timed out after {exc.timeout}s (see {log_path.name})",
+                "log_path": str(log_path),
+            }
+        except OSError as exc:
+            log_path.write_text(f"[OS_ERROR] {exc}\n", encoding="utf-8")
+            return {
+                "id": suite_id,
+                "name": plan["name"],
+                "status": "FAIL",
+                "error_code": "OS_ERROR",
+                "detail": f"{suite_id} failed to launch ({exc}; see {log_path.name})",
+                "log_path": str(log_path),
+            }
+
         log_path.write_text(
-            (completed.stdout or "") + "\n" + (completed.stderr or ""),
+            _decode_stream(completed.stdout) + "\n" + _decode_stream(completed.stderr),
             encoding="utf-8",
         )
         passed = completed.returncode == 0

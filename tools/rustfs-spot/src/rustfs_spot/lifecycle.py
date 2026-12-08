@@ -266,15 +266,33 @@ class Lifecycle:
             "expected_count": expected_count,
         }
         self.journal.save()
+
+        def reconcile_expected(description: str, seed_ids: list[str] | None = None) -> list[str]:
+            seen: list[str] = list(dict.fromkeys(seed_ids or []))
+
+            def probe() -> list[str] | None:
+                found = self.discover_instances()
+                for iid in found:
+                    if iid not in seen:
+                        seen.append(iid)
+                if len(seen) >= expected_count:
+                    return list(seen)
+                return None
+
+            try:
+                return wait_for(probe, 45, description)
+            except TimeoutError:
+                if seen:
+                    self.resources["instances"] = list(seen)
+                    self.resources["instance"] = seen[0]
+                    self.journal.save()
+                raise
+
         try:
             response = self.query("ecs", "RunInstances", **{**parameters, "ClientToken": token})
         except CloudError as error:
             if error.code in UNCERTAIN or error.code.startswith("CLIExit"):
-                ids = wait_for(
-                    lambda: self.discover_instances() or None,
-                    45,
-                    f"reconciliation of {expected_count} instances",
-                )
+                ids = reconcile_expected(f"reconciliation of {expected_count} instances")
             else:
                 self.intents["instance"]["state"] = "rejected"
                 self.journal.save()
@@ -288,15 +306,11 @@ class Lifecycle:
                 if isinstance(item, str) and re.fullmatch(r"i-[a-z0-9]+", item)
             ]
             if len(ids) != expected_count:
-                ids = wait_for(
-                    lambda: self.discover_instances() or None,
-                    45,
-                    f"the managed {expected_count} instance IDs",
-                )
+                ids = reconcile_expected(f"the managed {expected_count} instance IDs", seed_ids=ids)
         if len(ids) != expected_count:
-            # Record any partial IDs immediately so cleanup releases every created node.
+            # Record every observed ID while keeping intent pending so cleanup reconciles all nodes.
             if ids:
-                self.resources["instances"] = ids
+                self.resources["instances"] = list(dict.fromkeys(ids))
                 self.resources["instance"] = ids[0]
                 self.journal.save()
             raise ValueError(f"Expected {expected_count} ECS instances, observed {len(ids)}.")
@@ -539,38 +553,75 @@ class Lifecycle:
 
         self.check_identity()
         try:
-            for kind in RESOURCE:
-                has_resource = bool(self.instance_ids()) if kind == "instance" else (kind in self.resources)
+            for kind in ("vpc", "vswitch", "security_group"):
+                has_resource = kind in self.resources
                 if has_resource and f"reconcile_{kind}" in outcomes:
                     outcomes[f"reconcile_{kind}"] = {"status": "verified", "at": now()}
                 if not has_resource and self.intents.get(kind, {}).get("state") == "pending":
-                    if kind == "instance" and self.node_count > 1:
-                        def recover_instances():
-                            ids = wait_for(
-                                lambda: self.discover_instances() or None,
-                                20,
-                                "recovery of uncertain instance creation",
-                            )
-                            self.resources["instances"] = ids
-                            self.resources["instance"] = ids[0]
-                            self.journal.save()
-                        verify("reconcile_instance", recover_instances)
-                    else:
-                        def recover(kind=kind):
-                            value = wait_for(
-                                lambda: self.discover(kind),
-                                20,
-                                f"recovery of uncertain {kind} creation",
-                            )
-                            self.resources[kind] = value
-                            if kind == "instance":
-                                self.resources["instances"] = [value]
-                            self.journal.save()
-                        verify(f"reconcile_{kind}", recover)
+                    def recover(kind=kind):
+                        value = wait_for(
+                            lambda: self.discover(kind),
+                            20,
+                            f"recovery of uncertain {kind} creation",
+                        )
+                        self.resources[kind] = value
+                        self.journal.save()
+                    verify(f"reconcile_{kind}", recover)
+
+            instance_intent = self.intents.get("instance", {})
+            expected_instances = max(
+                self.node_count,
+                int(instance_intent.get("expected_count", 1) or 1),
+            )
+            instance_created_or_uncertain = bool(instance_intent) and instance_intent.get("state") != "rejected"
+            needs_instance_reconcile = instance_created_or_uncertain and (
+                len(self.instance_ids()) < expected_instances
+                or instance_intent.get("state") == "pending"
+            )
+            if not needs_instance_reconcile and self.instance_ids() and "reconcile_instance" in outcomes:
+                outcomes["reconcile_instance"] = {"status": "verified", "at": now()}
+            if needs_instance_reconcile:
+                def recover_instances():
+                    if expected_instances == 1 and not self.instance_ids():
+                        value = wait_for(
+                            lambda: self.discover("instance"),
+                            20,
+                            "recovery of uncertain instance creation",
+                        )
+                        self.resources["instance"] = value
+                        self.resources["instances"] = [value]
+                        self.journal.save()
+                        return
+                    discovered = self.discover_instances()
+                    merged = list(dict.fromkeys([*self.instance_ids(), *discovered]))
+                    if not merged and instance_intent.get("state") == "pending":
+                        found = wait_for(
+                            lambda: self.discover_instances() or None,
+                            20,
+                            "recovery of uncertain instance creation",
+                        )
+                        merged = list(dict.fromkeys(found))
+                    if merged:
+                        self.resources["instances"] = merged
+                        self.resources["instance"] = merged[0]
+                        self.journal.save()
+                verify("reconcile_instance", recover_instances)
+
             instances = self.instance_ids()
             if instances:
                 verify("instance", lambda: self.release_instances(instances))
-            if "instance" in self.intents and self.intents["instance"]["state"] != "rejected":
+            if instance_created_or_uncertain:
+                # Re-query by run tag before disk/residual checks to catch any late-arriving stragglers.
+                def release_stragglers():
+                    current = self.instance_ids()
+                    stragglers = [iid for iid in self.discover_instances() if iid not in current]
+                    if stragglers:
+                        merged_all = list(dict.fromkeys([*current, *stragglers]))
+                        self.resources["instances"] = merged_all
+                        self.resources["instance"] = merged_all[0]
+                        self.journal.save()
+                        self.release_instances(stragglers)
+                verify("reconcile_stragglers", release_stragglers)
                 verify("disks", self.release_disks)
                 verify("zero_residual", self.verify_zero_residual)
             for kind in ("security_group", "vswitch", "vpc"):

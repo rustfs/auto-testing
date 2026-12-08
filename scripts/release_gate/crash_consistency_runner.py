@@ -30,7 +30,9 @@ import json
 import math
 import os
 from pathlib import Path
+import re
 import shutil
+import stat
 import subprocess
 import sys
 import time
@@ -407,15 +409,111 @@ def _swap_dm_table(
         runner.run(["dmsetup", "resume", dm_name], timeout=20.0)
 
 
+def verify_lazyfs_fifo(fifo_path: Path) -> None:
+    """Fail closed unless fifo_path already exists and is a genuine POSIX FIFO."""
+    try:
+        st = os.stat(fifo_path)
+    except FileNotFoundError as exc:
+        raise RuntimeError(f"LAZYFS_FIFO_MISSING: FIFO does not exist at {fifo_path}") from exc
+    except OSError as exc:
+        raise RuntimeError(f"LAZYFS_FIFO_INVALID: cannot stat {fifo_path}: {exc}") from exc
+    if not stat.S_ISFIFO(st.st_mode):
+        raise RuntimeError(
+            f"LAZYFS_FIFO_INVALID: {fifo_path} is not a FIFO named pipe (mode={oct(st.st_mode)})"
+        )
+
+
+def verify_lazyfs_mount(
+    mount_dir: Path,
+    *,
+    proc_mounts_path: Path = Path("/proc/mounts"),
+) -> None:
+    """Fail closed unless mount_dir is an active FUSE/LazyFS mount in /proc/mounts."""
+    if not proc_mounts_path.is_file():
+        raise RuntimeError(
+            f"LAZYFS_MOUNT_NOT_ACTIVE: mount table {proc_mounts_path} is unavailable for {mount_dir}"
+        )
+    target_paths = {str(mount_dir), str(mount_dir.resolve())}
+    try:
+        mount_lines = proc_mounts_path.read_text(encoding="utf-8", errors="replace").splitlines()
+    except OSError as exc:
+        raise RuntimeError(f"LAZYFS_MOUNT_NOT_ACTIVE: cannot read {proc_mounts_path}: {exc}") from exc
+
+    for line in mount_lines:
+        parts = line.split()
+        if len(parts) < 3:
+            continue
+        source, mnt_point, fs_type = parts[0], parts[1], parts[2]
+        # Unescape octal spaces (\040) from /proc/mounts if present
+        decoded_mnt = mnt_point.replace("\\040", " ")
+        if decoded_mnt in target_paths:
+            low_fs = fs_type.lower()
+            low_src = source.lower()
+            if "fuse" in low_fs or "lazyfs" in low_fs or "lazyfs" in low_src:
+                return
+            raise RuntimeError(
+                f"LAZYFS_MOUNT_NOT_ACTIVE: {mount_dir} is mounted as {fs_type!r} ({source!r}), not LazyFS/FUSE"
+            )
+    raise RuntimeError(f"LAZYFS_MOUNT_NOT_ACTIVE: no active LazyFS/FUSE mount found at {mount_dir}")
+
+
+def parse_dm_dust_badblock_count(output: str) -> int:
+    """Parse dm-dust `countbadblocks` output (e.g. 'countbadblocks: 3 badblock(s) found')."""
+    text = (output or "").strip()
+    if not text:
+        raise ValueError("DM_DUST_BADBLOCK_PARSE_ERROR: empty output from dmsetup countbadblocks")
+    m = re.search(r"(\d+)\s+bad\s*block(?:\(s\)|s)?", text, flags=re.IGNORECASE)
+    if m:
+        return int(m.group(1))
+    m = re.search(r"countbadblocks\s*[:=]\s*(\d+)", text, flags=re.IGNORECASE)
+    if m:
+        return int(m.group(1))
+    if text.isdigit():
+        return int(text)
+    raise ValueError(f"DM_DUST_BADBLOCK_PARSE_ERROR: unparseable countbadblocks output: {text!r}")
+
+
+def _write_lazyfs_fifo_nonblocking(fifo_path: Path, message: str) -> None:
+    """Write command to an existing LazyFS FIFO without ever creating a regular file."""
+    verify_lazyfs_fifo(fifo_path)
+    payload = message.encode("utf-8")
+    try:
+        fd = os.open(str(fifo_path), os.O_WRONLY | os.O_NONBLOCK)
+    except OSError as exc:
+        raise RuntimeError(
+            f"LAZYFS_FIFO_WRITE_FAILED: unable to open FIFO {fifo_path} non-blocking "
+            f"(is lazyfs running and listening?): {exc}"
+        ) from exc
+    try:
+        written = os.write(fd, payload)
+        if written != len(payload):
+            raise RuntimeError(
+                f"LAZYFS_FIFO_WRITE_FAILED: short write to {fifo_path} ({written}/{len(payload)} bytes)"
+            )
+    finally:
+        os.close(fd)
+
+
 def run_lazyfs_amnesia_check(
     client: SigV4Client,
     *,
     fifo_path: Path,
+    mount_dir: Optional[Path] = None,
     object_count: int = 8,
     payload_bytes: int = 65536,
     fifo_writer: Optional[Callable[[Path, str], None]] = None,
+    fifo_checker: Optional[Callable[[Path], None]] = None,
+    mount_checker: Optional[Callable[[Path], None]] = None,
 ) -> Dict[str, Any]:
     """Write acknowledged objects, trigger LazyFS cache amnesia, and verify SHA-256 survival."""
+    effective_mount = mount_dir or (fifo_path.parent / "lazyfs-mount")
+    check_mount = mount_checker if mount_checker is not None else verify_lazyfs_mount
+    check_fifo = fifo_checker if fifo_checker is not None else verify_lazyfs_fifo
+
+    # Fail closed BEFORE touching S3 if LazyFS mount or FIFO is missing/invalid.
+    check_mount(effective_mount)
+    check_fifo(fifo_path)
+
     bucket = unique_bucket("rustfs-lazyfs")
     _ensure_bucket(client, bucket)
     expected: Dict[str, str] = {}
@@ -434,9 +532,7 @@ def run_lazyfs_amnesia_check(
         if fifo_writer is not None:
             fifo_writer(fifo_path, "lazyfs::clear-cache\n")
         else:
-            with fifo_path.open("w", encoding="utf-8") as fifo:
-                fifo.write("lazyfs::clear-cache\n")
-                fifo.flush()
+            _write_lazyfs_fifo_nonblocking(fifo_path, "lazyfs::clear-cache\n")
 
         mismatches: List[str] = []
         for key, exp_sha in expected.items():
@@ -461,6 +557,8 @@ def run_lazyfs_amnesia_check(
             "metrics": {
                 "objects_checked": object_count,
                 "mismatches": len(mismatches),
+                "fifo_path": str(fifo_path),
+                "mount_dir": str(effective_mount),
             },
         }
     finally:
@@ -484,10 +582,20 @@ def run_dm_dust_bad_sectors_check(
     _ensure_bucket(client, bucket)
     expected: Dict[str, str] = {}
     keys: List[str] = []
+    expected_bad_block_count = len({int(b) for b in bad_blocks})
     dust_table = build_dm_dust_table(backing_dev, sectors, block_size=512)
     linear_table = build_dm_linear_table(backing_dev, sectors)
     cmds = build_dm_dust_commands(dm_name, bad_blocks)
     swapped = False
+    healed_in_main = False
+    restore_errors: List[str] = []
+
+    degraded_errors: List[str] = []
+    post_heal_errors: List[str] = []
+    count_errors: List[str] = []
+    observed_after_inject: Optional[int] = None
+    observed_after_heal: Optional[int] = None
+    body_exc: Optional[Exception] = None
 
     try:
         for idx in range(object_count):
@@ -503,10 +611,17 @@ def run_dm_dust_bad_sectors_check(
         swapped = True
         for cmd in cmds["inject"]:
             runner.run(cmd, timeout=20.0)
-        for cmd in cmds["verify"]:
-            runner.run(cmd, timeout=20.0, check=False)
+        verify_res = runner.run(cmds["verify"][0], timeout=20.0, check=True)
+        try:
+            observed_after_inject = parse_dm_dust_badblock_count(verify_res.stdout or verify_res.stderr)
+            if observed_after_inject != expected_bad_block_count:
+                count_errors.append(
+                    f"DM_DUST_BADBLOCK_COUNT_MISMATCH: expected {expected_bad_block_count} bad block(s) "
+                    f"after inject, observed {observed_after_inject}"
+                )
+        except ValueError as exc:
+            count_errors.append(str(exc))
 
-        degraded_errors: List[str] = []
         for key, exp_sha in expected.items():
             resp = client.request("GET", f"/{bucket}/{key}")
             if resp.status != 200 or sha256_hex(resp.body) != exp_sha:
@@ -514,45 +629,69 @@ def run_dm_dust_bad_sectors_check(
 
         for cmd in cmds["heal"]:
             runner.run(cmd, timeout=20.0)
+        healed_in_main = True
+
+        post_clear_res = runner.run(cmds["verify"][0], timeout=20.0, check=True)
+        try:
+            observed_after_heal = parse_dm_dust_badblock_count(post_clear_res.stdout or post_clear_res.stderr)
+            if observed_after_heal != 0:
+                count_errors.append(
+                    f"DM_DUST_RESIDUAL_BADBLOCKS: expected 0 bad blocks after clearbadblocks, "
+                    f"observed {observed_after_heal}"
+                )
+        except ValueError as exc:
+            count_errors.append(str(exc))
+
         if heal_cmd:
             runner.run(["bash", "-c", heal_cmd], timeout=120.0)
 
-        post_heal_errors: List[str] = []
         for key, exp_sha in expected.items():
             resp = client.request("GET", f"/{bucket}/{key}")
             if resp.status != 200 or sha256_hex(resp.body) != exp_sha:
                 post_heal_errors.append(f"{key}: post-heal read failed (status={resp.status})")
-
-        all_errs = degraded_errors + post_heal_errors
-        passed = len(all_errs) == 0
-        return {
-            "id": "dm-dust-bad-sectors",
-            "name": "dm-dust localized bad-sector injection and EC heal verification",
-            "status": "PASS" if passed else "FAIL",
-            "detail": (
-                f"{object_count}/{object_count} EC objects intact during {len(bad_blocks)} bad block(s) and post-heal"
-                if passed
-                else "; ".join(all_errs[:5])
-            ),
-            "metrics": {
-                "objects_checked": object_count,
-                "injected_bad_blocks": len(bad_blocks),
-                "degraded_errors": len(degraded_errors),
-                "post_heal_errors": len(post_heal_errors),
-            },
-        }
+    except Exception as exc:
+        body_exc = exc
     finally:
         if swapped:
-            try:
+            if not healed_in_main:
                 for cmd in cmds["heal"]:
-                    runner.run(cmd, timeout=15.0, check=False)
-            except Exception:
-                pass
+                    try:
+                        runner.run(cmd, timeout=15.0, check=True)
+                    except Exception as exc:
+                        restore_errors.append(f"DM_HEAL_CLEANUP_FAILED({' '.join(cmd)}): {exc}")
             try:
                 _swap_dm_table(runner, dm_name, linear_table, noflush=True)
-            except Exception:
-                pass
+            except Exception as exc:
+                restore_errors.append(f"DM_RESTORE_FAILED({dm_name} -> linear): {exc}")
         _cleanup_bucket_best_effort(client, bucket, keys)
+
+    if body_exc is not None:
+        if restore_errors:
+            raise RuntimeError(f"{body_exc}; {'; '.join(restore_errors)}") from body_exc
+        raise body_exc
+
+    all_errs = count_errors + degraded_errors + post_heal_errors + restore_errors
+    passed = len(all_errs) == 0
+    return {
+        "id": "dm-dust-bad-sectors",
+        "name": "dm-dust localized bad-sector injection and EC heal verification",
+        "status": "PASS" if passed else "FAIL",
+        "detail": (
+            f"{object_count}/{object_count} EC objects intact during {expected_bad_block_count} bad block(s) and post-heal"
+            if passed
+            else "; ".join(all_errs[:5])
+        ),
+        "metrics": {
+            "objects_checked": object_count,
+            "injected_bad_blocks": expected_bad_block_count,
+            "observed_bad_blocks_after_inject": observed_after_inject,
+            "observed_bad_blocks_after_heal": observed_after_heal,
+            "degraded_errors": len(degraded_errors),
+            "post_heal_errors": len(post_heal_errors),
+            "count_errors": len(count_errors),
+            "restore_errors": len(restore_errors),
+        },
+    }
 
 
 def run_dm_delay_gray_failure_check(
@@ -574,6 +713,15 @@ def run_dm_delay_gray_failure_check(
     delay_table = build_dm_delay_table(backing_dev, sectors, read_delay_ms=delay_ms, write_delay_ms=delay_ms)
     linear_table = build_dm_linear_table(backing_dev, sectors)
     swapped = False
+    restore_errors: List[str] = []
+    body_exc: Optional[Exception] = None
+
+    base_p50 = 0.0
+    base_p99 = 0.0
+    deg_p50 = 0.0
+    deg_p99 = 0.0
+    base_errs: List[str] = []
+    deg_errs: List[str] = []
 
     try:
         seed_key = "delay/probe-seed.bin"
@@ -614,35 +762,50 @@ def run_dm_delay_gray_failure_check(
         base_p99 = round(percentile(base_lat, 99.0), 3)
         deg_p50 = round(percentile(deg_lat, 50.0), 3)
         deg_p99 = round(percentile(deg_lat, 99.0), 3)
-
-        passed = len(base_errs) == 0 and len(deg_errs) == 0 and deg_p99 <= max_degraded_p99_ms
-        detail = (
-            f"baseline P99={base_p99:.2f}ms, degraded({delay_ms}ms) P99={deg_p99:.2f}ms "
-            f"(limit {max_degraded_p99_ms:.1f}ms), errors={len(deg_errs)}"
-        )
-        return {
-            "id": "dm-delay-gray-failure",
-            "name": "dm-delay single-disk gray-failure tail-latency isolation",
-            "status": "PASS" if passed else "FAIL",
-            "detail": detail,
-            "metrics": {
-                "delay_ms": delay_ms,
-                "baseline_p50_ms": base_p50,
-                "baseline_p99_ms": base_p99,
-                "degraded_p50_ms": deg_p50,
-                "degraded_p99_ms": deg_p99,
-                "max_degraded_p99_ms": max_degraded_p99_ms,
-                "baseline_errors": len(base_errs),
-                "degraded_errors": len(deg_errs),
-            },
-        }
+    except Exception as exc:
+        body_exc = exc
     finally:
         if swapped:
             try:
                 _swap_dm_table(runner, dm_name, linear_table, noflush=True)
-            except Exception:
-                pass
+            except Exception as exc:
+                restore_errors.append(f"DM_RESTORE_FAILED({dm_name} -> linear): {exc}")
         _cleanup_bucket_best_effort(client, bucket, keys)
+
+    if body_exc is not None:
+        if restore_errors:
+            raise RuntimeError(f"{body_exc}; {'; '.join(restore_errors)}") from body_exc
+        raise body_exc
+
+    passed = (
+        len(base_errs) == 0
+        and len(deg_errs) == 0
+        and deg_p99 <= max_degraded_p99_ms
+        and len(restore_errors) == 0
+    )
+    detail = (
+        f"baseline P99={base_p99:.2f}ms, degraded({delay_ms}ms) P99={deg_p99:.2f}ms "
+        f"(limit {max_degraded_p99_ms:.1f}ms), errors={len(deg_errs)}"
+    )
+    if restore_errors:
+        detail = f"{detail}; {'; '.join(restore_errors)}"
+    return {
+        "id": "dm-delay-gray-failure",
+        "name": "dm-delay single-disk gray-failure tail-latency isolation",
+        "status": "PASS" if passed else "FAIL",
+        "detail": detail,
+        "metrics": {
+            "delay_ms": delay_ms,
+            "baseline_p50_ms": base_p50,
+            "baseline_p99_ms": base_p99,
+            "degraded_p50_ms": deg_p50,
+            "degraded_p99_ms": deg_p99,
+            "max_degraded_p99_ms": max_degraded_p99_ms,
+            "baseline_errors": len(base_errs),
+            "degraded_errors": len(deg_errs),
+            "restore_errors": len(restore_errors),
+        },
+    }
 
 
 def _load_optional_json(path: Optional[Path]) -> Optional[Dict[str, Any]]:
@@ -703,6 +866,8 @@ def execute_crash_consistency(
     client: Optional[SigV4Client] = None,
     preflight_override: Optional[Dict[str, Any]] = None,
     fifo_writer: Optional[Callable[[Path, str], None]] = None,
+    fifo_checker: Optional[Callable[[Path], None]] = None,
+    mount_checker: Optional[Callable[[Path], None]] = None,
 ) -> Tuple[int, Dict[str, Any]]:
     """Run or dry-run Gate 2 crash-consistency scenarios and emit verdict artifacts."""
     output_dir.mkdir(parents=True, exist_ok=True)
@@ -819,7 +984,12 @@ def execute_crash_consistency(
         try:
             if sid == "lazyfs-amnesia":
                 res = run_lazyfs_amnesia_check(
-                    s3_client, fifo_path=fifo_path, fifo_writer=fifo_writer
+                    s3_client,
+                    fifo_path=fifo_path,
+                    mount_dir=mount_dir,
+                    fifo_writer=fifo_writer,
+                    fifo_checker=fifo_checker,
+                    mount_checker=mount_checker,
                 )
             elif sid == "dm-dust-bad-sectors":
                 res = run_dm_dust_bad_sectors_check(

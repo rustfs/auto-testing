@@ -5,6 +5,7 @@ from __future__ import annotations
 
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
+import os
 from pathlib import Path
 import tempfile
 import threading
@@ -16,12 +17,34 @@ from scripts.release_gate import cert_gate, crash_consistency_runner as ccr
 
 
 class RecordingRunner:
-    def __init__(self):
+    def __init__(
+        self,
+        *,
+        countbadblocks_outputs: list[str] | None = None,
+        fail_linear_restore: bool = False,
+    ):
         self.commands: list[tuple[tuple[str, ...], str | None]] = []
+        self.bad_blocks: set[int] = set()
+        self.countbadblocks_outputs = list(countbadblocks_outputs) if countbadblocks_outputs is not None else None
+        self.fail_linear_restore = fail_linear_restore
 
     def run(self, argv, *, input_text=None, timeout=30.0, check=True):
         cmd = tuple(str(x) for x in argv)
         self.commands.append((cmd, input_text))
+        if self.fail_linear_restore and cmd[:2] == ("dmsetup", "load") and input_text and " linear " in input_text:
+            raise RuntimeError("simulated dmsetup linear restore failure")
+        if len(cmd) >= 5 and cmd[0] == "dmsetup" and cmd[1] == "message":
+            action = cmd[4]
+            if action == "addbadblock" and len(cmd) >= 6:
+                self.bad_blocks.add(int(cmd[5]))
+            elif action == "clearbadblocks":
+                self.bad_blocks.clear()
+            elif action == "countbadblocks":
+                if self.countbadblocks_outputs is not None:
+                    out = self.countbadblocks_outputs.pop(0) if self.countbadblocks_outputs else ""
+                else:
+                    out = f"countbadblocks: {len(self.bad_blocks)} badblock(s) found\n"
+                return ccr.CommandResult(argv=cmd, returncode=0, stdout=out, stderr="")
         return ccr.CommandResult(argv=cmd, returncode=0, stdout="", stderr="")
 
 
@@ -238,6 +261,8 @@ class CrashConsistencyRunnerTests(unittest.TestCase):
                 client=SigV4Client(endpoint=endpoint, access_key="rustfsadmin", secret_key="rustfsadmin"),
                 preflight_override={"passed": True, "status": "READY", "missing_capabilities": []},
                 fifo_writer=fake_fifo,
+                fifo_checker=lambda _p: None,
+                mount_checker=lambda _p: None,
             )
             self.assertEqual(rc, 0)
             self.assertEqual(verdict["status"], "PASS")
@@ -278,6 +303,8 @@ class CrashConsistencyRunnerTests(unittest.TestCase):
                 dry_run=False,
                 preflight_override={"passed": True, "status": "READY", "missing_capabilities": []},
                 fifo_writer=lambda _p, _m: srv.trigger_amnesia(),
+                fifo_checker=lambda _p: None,
+                mount_checker=lambda _p: None,
             )
             self.assertEqual(rc, 1)
             self.assertEqual(verdict["status"], "FAIL")
@@ -305,6 +332,191 @@ class CrashConsistencyRunnerTests(unittest.TestCase):
             self.assertEqual(verdict["status"], "FAIL")
             loaded_tables = [inp.strip() for cmd, inp in cmd_runner.commands if cmd[:2] == ("dmsetup", "load") and inp]
             self.assertTrue(loaded_tables[-1].startswith("0 1048576 linear "))
+
+    def test_lazyfs_fails_closed_when_fifo_missing_regular_file_or_unmounted(self):
+        srv = InMemoryS3Server()
+        endpoint = srv.start()
+        self.addCleanup(srv.stop)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            mnt = root / "lazyfs-mount"
+            mnt.mkdir()
+            mounts_file = root / "proc-mounts"
+            mounts_file.write_text(f"lazyfs {mnt.resolve()} fuse.lazyfs rw,nosuid 0 0\n", encoding="utf-8")
+
+            # 1. Missing FIFO must fail closed and NEVER create a regular file!
+            missing_fifo = root / "does-not-exist.fifo"
+            rc, verdict = ccr.execute_crash_consistency(
+                scenarios=["lazyfs-amnesia"],
+                endpoint=endpoint,
+                access_key="rustfsadmin",
+                secret_key="rustfsadmin",
+                output_dir=root / "out-missing",
+                lazyfs_mount_dir=mnt,
+                lazyfs_fifo_path=missing_fifo,
+                preflight_override={"passed": True, "status": "READY", "missing_capabilities": []},
+                mount_checker=lambda p: ccr.verify_lazyfs_mount(p, proc_mounts_path=mounts_file),
+            )
+            self.assertEqual(rc, 1)
+            self.assertIn("LAZYFS_FIFO_MISSING", verdict["checks"][0]["detail"])
+            self.assertFalse(missing_fifo.exists())
+
+            # 2. Regular file at FIFO path must fail closed!
+            regular_file = root / "fake.fifo"
+            regular_file.write_text("not a pipe", encoding="utf-8")
+            rc2, verdict2 = ccr.execute_crash_consistency(
+                scenarios=["lazyfs-amnesia"],
+                endpoint=endpoint,
+                access_key="rustfsadmin",
+                secret_key="rustfsadmin",
+                output_dir=root / "out-regular",
+                lazyfs_mount_dir=mnt,
+                lazyfs_fifo_path=regular_file,
+                preflight_override={"passed": True, "status": "READY", "missing_capabilities": []},
+                mount_checker=lambda p: ccr.verify_lazyfs_mount(p, proc_mounts_path=mounts_file),
+            )
+            self.assertEqual(rc2, 1)
+            self.assertIn("LAZYFS_FIFO_INVALID", verdict2["checks"][0]["detail"])
+
+            # 3. Unmounted mount_dir must fail closed!
+            empty_mounts = root / "empty-mounts"
+            empty_mounts.write_text("/dev/sda1 / ext4 rw 0 0\n", encoding="utf-8")
+            real_fifo = root / "real.fifo"
+            os.mkfifo(real_fifo)
+            rc3, verdict3 = ccr.execute_crash_consistency(
+                scenarios=["lazyfs-amnesia"],
+                endpoint=endpoint,
+                access_key="rustfsadmin",
+                secret_key="rustfsadmin",
+                output_dir=root / "out-unmounted",
+                lazyfs_mount_dir=mnt,
+                lazyfs_fifo_path=real_fifo,
+                preflight_override={"passed": True, "status": "READY", "missing_capabilities": []},
+                mount_checker=lambda p: ccr.verify_lazyfs_mount(p, proc_mounts_path=empty_mounts),
+            )
+            self.assertEqual(rc3, 1)
+            self.assertIn("LAZYFS_MOUNT_NOT_ACTIVE", verdict3["checks"][0]["detail"])
+
+            # 4. Real POSIX FIFO with active listener + active FUSE mount passes cleanly!
+            received: list[bytes] = []
+            ready_evt = threading.Event()
+
+            def fifo_reader():
+                fd = os.open(str(real_fifo), os.O_RDONLY | os.O_NONBLOCK)
+                ready_evt.set()
+                try:
+                    deadline = time.monotonic() + 5.0
+                    while time.monotonic() < deadline:
+                        try:
+                            chunk = os.read(fd, 4096)
+                            if chunk:
+                                received.append(chunk)
+                                break
+                        except BlockingIOError:
+                            pass
+                        time.sleep(0.01)
+                finally:
+                    os.close(fd)
+
+            reader_thread = threading.Thread(target=fifo_reader, daemon=True)
+            reader_thread.start()
+            self.assertTrue(ready_evt.wait(timeout=3.0))
+
+            rc4, verdict4 = ccr.execute_crash_consistency(
+                scenarios=["lazyfs-amnesia"],
+                endpoint=endpoint,
+                access_key="rustfsadmin",
+                secret_key="rustfsadmin",
+                output_dir=root / "out-real",
+                lazyfs_mount_dir=mnt,
+                lazyfs_fifo_path=real_fifo,
+                preflight_override={"passed": True, "status": "READY", "missing_capabilities": []},
+                mount_checker=lambda p: ccr.verify_lazyfs_mount(p, proc_mounts_path=mounts_file),
+            )
+            reader_thread.join(timeout=3.0)
+            self.assertEqual(rc4, 0)
+            self.assertEqual(verdict4["status"], "PASS")
+            self.assertEqual(b"".join(received), b"lazyfs::clear-cache\n")
+
+    def test_dm_dust_fails_on_unexpected_countbadblocks_output(self):
+        srv = InMemoryS3Server()
+        endpoint = srv.start()
+        self.addCleanup(srv.stop)
+
+        # Case A: countbadblocks reports 0 after adding 3 bad blocks -> FAIL
+        runner_mismatch = RecordingRunner(
+            countbadblocks_outputs=["countbadblocks: 0 badblock(s) found\n", "countbadblocks: 0 badblock(s) found\n"]
+        )
+        with tempfile.TemporaryDirectory() as tmp:
+            rc, verdict = ccr.execute_crash_consistency(
+                scenarios=["dm-dust-bad-sectors"],
+                endpoint=endpoint,
+                access_key="rustfsadmin",
+                secret_key="rustfsadmin",
+                output_dir=Path(tmp),
+                bad_blocks=(64, 128, 256),
+                runner=runner_mismatch,
+                preflight_override={"passed": True, "status": "READY", "missing_capabilities": []},
+            )
+            self.assertEqual(rc, 1)
+            self.assertIn("DM_DUST_BADBLOCK_COUNT_MISMATCH", verdict["checks"][0]["detail"])
+
+        # Case B: residual bad blocks remain after clearbadblocks -> FAIL
+        runner_residual = RecordingRunner(
+            countbadblocks_outputs=["countbadblocks: 3 badblock(s) found\n", "countbadblocks: 1 badblock(s) found\n"]
+        )
+        with tempfile.TemporaryDirectory() as tmp:
+            rc2, verdict2 = ccr.execute_crash_consistency(
+                scenarios=["dm-dust-bad-sectors"],
+                endpoint=endpoint,
+                access_key="rustfsadmin",
+                secret_key="rustfsadmin",
+                output_dir=Path(tmp),
+                bad_blocks=(64, 128, 256),
+                runner=runner_residual,
+                preflight_override={"passed": True, "status": "READY", "missing_capabilities": []},
+            )
+            self.assertEqual(rc2, 1)
+            self.assertIn("DM_DUST_RESIDUAL_BADBLOCKS", verdict2["checks"][0]["detail"])
+
+        # Case C: unparseable countbadblocks output -> FAIL
+        runner_garbage = RecordingRunner(countbadblocks_outputs=["unexpected-kernel-msg\n", "0\n"])
+        with tempfile.TemporaryDirectory() as tmp:
+            rc3, verdict3 = ccr.execute_crash_consistency(
+                scenarios=["dm-dust-bad-sectors"],
+                endpoint=endpoint,
+                access_key="rustfsadmin",
+                secret_key="rustfsadmin",
+                output_dir=Path(tmp),
+                bad_blocks=(64, 128, 256),
+                runner=runner_garbage,
+                preflight_override={"passed": True, "status": "READY", "missing_capabilities": []},
+            )
+            self.assertEqual(rc3, 1)
+            self.assertIn("DM_DUST_BADBLOCK_PARSE_ERROR", verdict3["checks"][0]["detail"])
+
+    def test_dm_restore_failure_never_swallowed_for_dust_and_delay(self):
+        srv = InMemoryS3Server()
+        endpoint = srv.start()
+        self.addCleanup(srv.stop)
+
+        for scenario in ("dm-dust-bad-sectors", "dm-delay-gray-failure"):
+            with self.subTest(scenario=scenario), tempfile.TemporaryDirectory() as tmp:
+                cmd_runner = RecordingRunner(fail_linear_restore=True)
+                rc, verdict = ccr.execute_crash_consistency(
+                    scenarios=[scenario],
+                    endpoint=endpoint,
+                    access_key="rustfsadmin",
+                    secret_key="rustfsadmin",
+                    output_dir=Path(tmp),
+                    runner=cmd_runner,
+                    preflight_override={"passed": True, "status": "READY", "missing_capabilities": []},
+                )
+                self.assertEqual(rc, 1)
+                self.assertEqual(verdict["status"], "FAIL")
+                self.assertIn("DM_RESTORE_FAILED", verdict["checks"][0]["detail"])
+                self.assertGreaterEqual(verdict["checks"][0]["metrics"]["restore_errors"], 1)
 
 
 if __name__ == "__main__":
