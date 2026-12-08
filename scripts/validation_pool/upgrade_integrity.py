@@ -10,7 +10,7 @@ import json
 import time
 from urllib.parse import urlencode
 
-from botocore.exceptions import ClientError
+from botocore.exceptions import BotoCoreError, ClientError
 
 from .expansion_gate import BUCKET, require, wait_for, write_json
 
@@ -376,6 +376,12 @@ def expect_absent(s3, bucket, key):
 def wait_fixture_write_quorum(cluster, nodes, label):
     path = "/minio/health/cluster"
     observations = {}
+    data_plane = {}
+
+    def record(probes, node, sample):
+        previous = probes.setdefault(node, {"first": sample, "attempts": 0})
+        previous["last"] = sample
+        previous["attempts"] += 1
 
     def writable():
         for node in nodes:
@@ -385,20 +391,44 @@ def wait_fixture_write_quorum(cluster, nodes, label):
                 sample = {"errorType": type(error).__name__}
             else:
                 sample = {"status": status}
-            previous = observations.setdefault(node, {"first": sample, "attempts": 0})
-            previous["last"] = sample
-            previous["attempts"] += 1
-        return all(
+            record(observations, node, sample)
+        if not all(
             row["last"].get("status") in (200, 404, 405, 501)
             for row in observations.values()
-        )
+        ):
+            return False
+        # Health can report quorum before the startup gate admits S3 requests.
+        for node in nodes:
+            try:
+                with cluster.s3(node) as s3:
+                    s3.list_buckets()
+            except ClientError as error:
+                response = error.response["ResponseMetadata"]
+                headers = response.get("HTTPHeaders", {})
+                status = response["HTTPStatusCode"]
+                record(data_plane, node, {
+                    "status": status,
+                    "code": error.response["Error"].get("Code"),
+                    "readinessPending": headers.get("x-rustfs-readiness-pending"),
+                    "requestId": response.get("RequestId") or headers.get("x-amz-request-id"),
+                    "retryAfter": headers.get("retry-after"),
+                })
+                if status != 503:
+                    raise
+            except BotoCoreError as error:
+                record(data_plane, node, {"errorType": type(error).__name__})
+            else:
+                record(data_plane, node, {"status": 200})
+        return all(row["last"].get("status") == 200 for row in data_plane.values())
 
     try:
-        wait_for(f"{label} write quorum on nodes {nodes}", writable)
+        wait_for(f"{label} write quorum and S3 readiness on nodes {nodes}", writable)
     finally:
         for row in observations.values():
             row["probeUnsupported"] = row["last"].get("status") in (404, 405, 501)
-        write_json(cluster.evidence / f"{label}-write-readiness.json", {"probe": path, "nodes": observations})
+        write_json(cluster.evidence / f"{label}-write-readiness.json", {
+            "probe": path, "nodes": observations, "dataPlaneProbe": "ListBuckets", "dataPlaneNodes": data_plane,
+        })
 
 
 def create_fixture_bucket(s3, bucket, phases, *, node):

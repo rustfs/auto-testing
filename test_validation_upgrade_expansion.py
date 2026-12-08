@@ -515,6 +515,7 @@ class IntegrityTests(unittest.TestCase):
         cluster = Mock()
         cluster.endpoint.side_effect = lambda node: f"http://node{node}:9000"
         cluster.request.side_effect = [(503, ""), (404, ""), (200, ""), (404, "")]
+        cluster.s3.return_value = nullcontext(self.s3)
         with TemporaryDirectory() as directory:
             cluster.evidence = Path(directory)
 
@@ -529,6 +530,36 @@ class IntegrityTests(unittest.TestCase):
         self.assertEqual(receipt["nodes"]["1"]["first"], {"status": 503})
         self.assertEqual(receipt["nodes"]["1"]["last"], {"status": 200})
         self.assertTrue(receipt["nodes"]["2"]["probeUnsupported"])
+        self.assertEqual(receipt["dataPlaneNodes"]["2"]["last"], {"status": 200})
+
+    def test_write_readiness_waits_for_startup_gate_after_healthy_probes(self):
+        cluster = Mock()
+        cluster.request.return_value = (200, "")
+        cluster.s3.return_value = nullcontext(self.s3)
+        self.s3.list_buckets.side_effect = [
+            ClientError({"ResponseMetadata": {"HTTPStatusCode": 503, "HTTPHeaders": {
+                "x-amz-request-id": "startup-probe", "x-rustfs-readiness-pending": "startup_finalization",
+                "retry-after": "5",
+            }}, "Error": {"Code": "503"}}, "ListBuckets"),
+            {},
+        ]
+        with TemporaryDirectory() as directory:
+            cluster.evidence = Path(directory)
+
+            def poll(_label, probe):
+                self.assertFalse(probe())
+                self.assertTrue(probe())
+
+            with patch("scripts.validation_pool.upgrade_integrity.wait_for", side_effect=poll):
+                wait_fixture_write_quorum(cluster, (1,), "source")
+            receipt = json.loads((cluster.evidence / "source-write-readiness.json").read_text())
+        self.assertEqual(receipt["nodes"]["1"]["first"], {"status": 200})
+        self.assertEqual(receipt["dataPlaneProbe"], "ListBuckets")
+        self.assertEqual(receipt["dataPlaneNodes"]["1"]["first"], {
+            "status": 503, "code": "503", "readinessPending": "startup_finalization",
+            "requestId": "startup-probe", "retryAfter": "5",
+        })
+        self.assertEqual(receipt["dataPlaneNodes"]["1"]["last"], {"status": 200})
 
     def test_create_bucket_503_records_the_result_before_retrying(self):
         phases = {}
