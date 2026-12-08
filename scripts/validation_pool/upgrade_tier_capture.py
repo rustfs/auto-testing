@@ -24,7 +24,6 @@ from .upgrade_expansion import Plan, record_tier_media, verify_binaries
 from .upgrade_integrity import Ledger, Version, create_fixture_bucket, put, wait_fixture_write_quorum
 
 COORDINATOR = 1
-DELAYED_PEER = 4
 WRITE_QUORUM = intents.SOURCE_PROFILE.total_drives // 2 + 1
 MUTATION_ID = re.compile(r"[a-f0-9]{32}")
 TIER_NAME = "UPGRADEINTERRUPTED"
@@ -129,7 +128,7 @@ def wait_stopped(pids, nodes):
     pool.wait_for("fixture source processes stopped", stopped, timeout=3, poll_interval=0.01)
 
 
-def monitor_cut(roots, wanted, reader, connection, delay_peer, receipt, timeout, config_paths, baseline):
+def monitor_cut(roots, wanted, reader, connection, receipt, timeout, config_paths, baseline):
     attempted = set()
     deadline = time.monotonic() + timeout
     while time.monotonic() < deadline:
@@ -137,9 +136,10 @@ def monitor_cut(roots, wanted, reader, connection, delay_peer, receipt, timeout,
         coordinators = intent_locations(roots, "coordinators")
         config = drive_stamps(config_paths)
         changed = sum(baseline.get(path) != stamp for path, stamp in config.items())
-        if (wanted == "prepared" and coordinators) or (wanted == "committed" and changed):
-            delay_peer()
         peers = intent_locations(roots, "records")
+        receipt["peakCoordinatorDrives"] = max(receipt.get("peakCoordinatorDrives", 0), max(map(len, coordinators.values()), default=0))
+        receipt["peakPeerDrives"] = max(receipt.get("peakPeerDrives", 0), max(map(len, peers.values()), default=0))
+        receipt["peakChangedConfigDrives"] = max(receipt.get("peakChangedConfigDrives", 0), changed)
         ready = changed >= WRITE_QUORUM if wanted == "committed" else len(config) - changed >= WRITE_QUORUM
         if ready:
             for mutation in coordinators.keys() & peers.keys():
@@ -163,7 +163,7 @@ def monitor_cut(roots, wanted, reader, connection, delay_peer, receipt, timeout,
     raise AssertionError(f"Did not observe the source's {wanted} quorum before the capture deadline")
 
 
-def fault_tier_add(cluster, wanted, reader, roots, timeout, receipt, *, pre_delay):
+def fault_tier_add(cluster, wanted, reader, roots, timeout, receipt):
     before = cluster.processes(intents.SOURCE_NODES)
     pids = {node: process[0] for node, process in before.items()}
     endpoint = cluster.endpoint(COORDINATOR)
@@ -188,23 +188,14 @@ def fault_tier_add(cluster, wanted, reader, roots, timeout, receipt, *, pre_dela
                 signal.pidfd_send_signal(handles[node], signal.SIGSTOP)
                 paused.add(node)
 
-        def delay_peer():
-            if DELAYED_PEER not in paused:
-                pause(DELAYED_PEER)
-                wait_stopped(pids, (DELAYED_PEER,))
-                receipt["delayedPeer"] = DELAYED_PEER
-                receipt["peerDelayedAtUnixNs"] = time.time_ns()
-
         try:
             config_paths = [root / ".rustfs.sys" / intents.CONFIG_KEY / "xl.meta" for root in roots]
             baseline = drive_stamps(config_paths)
             pool.require(len(baseline) >= WRITE_QUORUM, "Source starts without a quorum of old tier-config metadata")
-            if pre_delay:
-                delay_peer()
             issue_tier_add(cluster, connection, endpoint)
             connection.sock.setblocking(False)
             receipt["sentAtUnixNs"] = time.time_ns()
-            mutation = monitor_cut(roots, wanted, reader, connection, delay_peer, receipt, timeout, config_paths, baseline)
+            mutation = monitor_cut(roots, wanted, reader, connection, receipt, timeout, config_paths, baseline)
             no_reply(connection, receipt, "clientBeforeStop")
             for node in intents.SOURCE_NODES:
                 pause(node)
@@ -236,14 +227,18 @@ def fault_tier_add(cluster, wanted, reader, roots, timeout, receipt, *, pre_dela
                     continue
 
 
-def capture_attempt(source, digest, image, output, work, wanted, attempt, inspector, reader, secret, timeout):
+def capture_attempt(source, digest, image, output, work, wanted, attempt, inspector, reader, secret, timeout,
+                    *, source_lock_timeout):
     profile = intents.SOURCE_PROFILE
     drives = profile.node_drives() | {intents.WARM_NODE: (1,)}
     receipt = {"state": wanted, "attempt": attempt, "pass": False}
     phases = {}
+    server_env = {"RUSTFS_OUTBOUND_ALLOW_ORIGINS": f"http://node{intents.WARM_NODE}:9000"}
+    if source_lock_timeout is not None:
+        timeout_value = str(source_lock_timeout)
+        server_env.update(RUSTFS_OBJECT_LOCK_ACQUIRE_TIMEOUT=timeout_value, RUSTFS_LOCK_ACQUIRE_TIMEOUT=timeout_value)
     with pool.fixture(source, image, output / "attempts", f"{wanted}-{attempt}", intents.ALL_NODES,
-                      node_drives=drives, scratch=work, secret=secret,
-                      server_env={"RUSTFS_OUTBOUND_ALLOW_ORIGINS": f"http://node{intents.WARM_NODE}:9000"}) as cluster:
+                      node_drives=drives, scratch=work, secret=secret, server_env=server_env) as cluster:
         try:
             cluster.stage((intents.WARM_NODE,), "/data/rustfs1")
             cluster.stage(intents.SOURCE_NODES, profile.startup(), profile.stripe_width, profile.parity)
@@ -263,8 +258,7 @@ def capture_attempt(source, digest, image, output, work, wanted, attempt, inspec
             pool.require(majority and majority[0][1] >= WRITE_QUORUM, "Source starts without a quorum of one tier config generation")
             generation = majority[0][0]
             receipt["oldConfigEtag"] = generation
-            records = fault_tier_add(cluster, wanted, reader, roots, timeout, receipt,
-                                     pre_delay=wanted == "prepared" and attempt % 2 == 1)
+            records = fault_tier_add(cluster, wanted, reader, roots, timeout, receipt)
             cluster.stop((intents.WARM_NODE,))
             with tempfile.TemporaryDirectory(prefix=f".{wanted}-", dir=output) as directory:
                 staging = Path(directory) / wanted
@@ -311,11 +305,15 @@ def main(argv=None):
     parser.add_argument("--intent-reader", type=Path, required=True, help="Linux build of the read-only Tier intent payload reader")
     parser.add_argument("--attempts", type=int, default=3, help="Independent old media attempts per state, up to 8")
     parser.add_argument("--window-seconds", type=int, default=45, help="Maximum observation time per attempt, up to 90 seconds")
+    parser.add_argument("--source-lock-timeout-seconds", type=int, help="Override namespace lock acquisition only for the capture fixture")
     args = parser.parse_args(argv)
     try:
         pool.require(sys.platform == "linux" and hasattr(os, "pidfd_open") and hasattr(signal, "pidfd_send_signal"),
                      "Capture requires a Linux host with pidfd support")
         pool.require(1 <= args.attempts <= 8 and 1 <= args.window_seconds <= 90, "Capture retries and observation time must be bounded")
+        if args.source_lock_timeout_seconds is not None:
+            pool.require(1 <= args.source_lock_timeout_seconds <= args.window_seconds,
+                         "Source lock timeout must fit inside the observation window")
         plan = Plan.load(args.config.resolve(strict=True), None)
         output = args.output.resolve()
         work = args.scratch.resolve(strict=True) if args.scratch else None
@@ -332,7 +330,8 @@ def main(argv=None):
         parser.error(str(error))
 
     report = {"schema": 1, "pass": False, "attempts": {}, "inspectorSha256": pool.sha256(inspector),
-              "intentReaderSha256": pool.sha256(reader)}
+              "intentReaderSha256": pool.sha256(reader), "sourceLockTimeoutSeconds": args.source_lock_timeout_seconds,
+              "observationWindowSeconds": args.window_seconds}
     try:
         with tempfile.TemporaryDirectory(prefix="rustfs-tier-old-artifact-", dir=work) as directory:
             if cache is None:
@@ -346,7 +345,8 @@ def main(argv=None):
                 for attempt in range(1, args.attempts + 1):
                     try:
                         result = capture_attempt(source, digest, image, output, work, state, attempt,
-                                                 inspector, reader, secret, args.window_seconds)
+                                                 inspector, reader, secret, args.window_seconds,
+                                                 source_lock_timeout=args.source_lock_timeout_seconds)
                     except Exception as error:
                         result = {"state": state, "attempt": attempt, "pass": False, "error": str(error)}
                     results.append(result)
