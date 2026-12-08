@@ -27,8 +27,10 @@ run_case() {
 
 case "$3" in
     quorum-cooldown)
+        run_case rustfs-heal heal::manager::scheduler::heal_quorum_cooldown_preserves_healthy_sets_and_expires
         run_case rustfs-heal heal::manager::tests::heal_quorum_cooldown_dispatches_healthy_work_and_resumes_failed_set
         run_case rustfs-heal heal::mrf_queue::partial_write::tests::partial_write_retention_preserves_batch_capacity_for_healthy_sets
+        run_case rustfs-heal heal::mrf_queue::partial_write::tests::partial_write_retention_retries_rotate_past_a_failing_prefix
         ;;
     raw-discovery-admission)
         run_case rustfs-ecstore disk::disk_store::tests::raw_delete_recovery_page_obeys_background_disk_admission
