@@ -22,7 +22,7 @@ from scripts.validation_pool.upgrade_expansion import (
     exercise_multipart_fence,
     retry_rebalance_delete, rolling_delete, run_attempt, verify_aborted_upload,
 )
-from scripts.validation_pool.upgrade_features import Features, REPL_BUCKET
+from scripts.validation_pool.upgrade_features import Features, REPL_BUCKET, inject_before_expansion
 from scripts.validation_pool.upgrade_integrity import (
     Ledger, METADATA, MPU_ABORT_KEY, MPU_KEY, NIL_UUID, Object, PendingUpload, TAGS, VERSIONED, Version,
     create_fixture_bucket, delete_noncurrent_version, delete_with_marker, local_object_reads, overwrite_version,
@@ -66,6 +66,25 @@ class PlanTests(unittest.TestCase):
     def test_requires_an_explicit_cli_for_feature_cases(self):
         with self.assertRaisesRegex(AssertionError, "rc artifact"):
             Plan.load(EXAMPLE, ["tier-hot-rebalance"])
+
+    @patch.object(resolver, "release")
+    @patch.object(resolver, "version")
+    def test_resolver_can_rerun_one_case_with_the_full_fixture_settings(self, version, release):
+        example = json.loads(EXAMPLE.read_text())
+        version.side_effect = lambda selector, directory, role: example[role]
+        release.return_value = {"version": resolver.CLI_VERSION}
+        with TemporaryDirectory() as directory:
+            output = Path(directory) / "resolved"
+            resolver.main([
+                "--from-version", "1.0.0-beta.11", "--to-version", "validation:10:1",
+                "--coverage", "full", "--case", "scanner-hot-rebalance", "--output-dir", str(output),
+                "--fixture-runtime", "ubuntu-26.04",
+            ])
+            plan = json.loads((output / "plan.json").read_text())
+        self.assertEqual(plan["cases"], ["scanner-hot-rebalance"])
+        self.assertEqual((plan["source"], plan["target"]), (example["source"], example["target"]))
+        self.assertEqual(plan["fixture_image"], UBUNTU_26_04_FIXTURE)
+        self.assertEqual(plan["rc"], release.return_value)
 
     @patch.object(resolver, "release")
     @patch.object(resolver, "version")
@@ -364,6 +383,25 @@ class IntegrityTests(unittest.TestCase):
                     Ledger().checkpoint(cluster, (1, 2), "upgrade")
             report = json.loads((cluster.evidence / "upgrade-integrity.json").read_text())
         self.assertEqual(report, {"1": {"error": "corruption"}, "2": {"verifiedObjectsAndVersions": 9}})
+
+    @patch("scripts.validation_pool.upgrade_features.pool.run")
+    def test_scanner_read_failure_keeps_the_original_result_and_continues_after_restart(self, run):
+        nodes = (1, 2, 3, 4)
+        cluster = Mock()
+        cluster.name.return_value = "scanner-owner"
+        cluster.admin_ok.side_effect = [{"enabled": True, "metrics": {"current_cycle_active": True}}, {}]
+        phases = {}
+        with TemporaryDirectory() as directory:
+            cluster.evidence = Path(directory)
+            with patch.object(Ledger, "checkpoint", side_effect=[AssertionError("first read returned HTTP 503"), None]) as reads:
+                fault = inject_before_expansion(cluster, nodes, "scanner-hot-rebalance", Ledger(), 1, phases)
+        run.assert_called_once_with("docker", "kill", "scanner-owner")
+        cluster.start.assert_called_once_with((1,))
+        cluster.wait_ready.assert_called_once_with(nodes)
+        self.assertEqual([call.args[-2:] for call in reads.call_args_list], [((2, 3, 4), "scanner-owner-down"), (nodes, "scanner-owner-restarted")])
+        self.assertEqual((fault.kind, fault.node), ("scanner", 1))
+        self.assertEqual(phases["scanner-owner-down"], {"pass": False, "error": "first read returned HTTP 503"})
+        self.assertTrue(phases["scanner-owner-restarted"]["pass"])
 
     def test_checkpoint_keeps_full_reading_after_a_head_503(self):
         cluster = Mock()

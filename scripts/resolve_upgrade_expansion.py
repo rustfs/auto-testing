@@ -81,11 +81,17 @@ def main(argv=None):
     parser.add_argument("--from-version", required=True)
     parser.add_argument("--to-version", required=True)
     parser.add_argument("--coverage", choices=("core", "full", "legacy-admin-admission"), default="full")
+    parser.add_argument("--case", help="Run one case in place of the selected coverage preset")
     parser.add_argument("--output-dir", required=True, type=Path)
     parser.add_argument("--fixture-runtime", choices=("ubuntu-24.04", "ubuntu-26.04"), default="ubuntu-24.04")
     args = parser.parse_args(argv)
     if args.fixture_runtime == "ubuntu-26.04" and not args.to_version.startswith("validation:"):
         parser.error("Ubuntu 26.04 is an opt-in runtime for staged validation packages")
+    if args.case:
+        from .validation_pool.upgrade_expansion import CASES, RC_CASES
+
+        if args.case not in CASES:
+            parser.error(f"Unknown upgrade case: {args.case}")
     args.output_dir.mkdir(parents=True, exist_ok=False)
     plan = json.loads((ROOT / "examples/beta11-to-main-nightly.json").read_text(encoding="utf-8"))
     plan["source"] = version(args.from_version, args.output_dir, "source")
@@ -94,7 +100,11 @@ def main(argv=None):
         from .validation_pool.upgrade_expansion import UBUNTU_26_04_FIXTURE
 
         plan["fixture_image"] = UBUNTU_26_04_FIXTURE
-    if args.coverage == "full":
+    if args.case:
+        plan["cases"] = [args.case]
+        if args.coverage == "full" or args.case in RC_CASES:
+            plan["rc"] = release(f"v{CLI_VERSION}", "rustfs/cli")
+    elif args.coverage == "full":
         from .validation_pool.upgrade_expansion import FULL_CASES
 
         plan["cases"] = list(FULL_CASES)

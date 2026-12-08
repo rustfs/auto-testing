@@ -4,6 +4,8 @@ Run **RustFS Upgrade and Expansion** in GitHub Actions with `from_version` and `
 
 To test a staged fix before it lands on main, set `to_version` to `validation:<run>:<attempt>` from a successful upstream validation-package build. The resolver verifies build provenance and writes the immutable package URL, package SHA-256, and exact source commit into the shared plan. Use a pinned main nightly for final upgrade acceptance.
 
+Set the optional `case_name` input to rerun one case with the same version selectors and fixture runtime. Keep the original workflow and the focused rerun together when reporting results.
+
 For a staged package that requires a newer Linux userspace, select `fixture_runtime: ubuntu-26.04`. The resolved plan pins the official Ubuntu amd64 image digest and uses it for both environments. Release and nightly runs use Ubuntu 24.04 and retain the corresponding Linux compatibility check.
 
 The GitHub-hosted auto-testing job provisions independent loop-backed ext4 drives. For an Aliyun run, the existing controller provisions a separate ECS Spot machine and runs the same multi-node fixture there. Each run exercises distributed RustFS processes and independent drive filesystems on a single Linux host. Cross-machine failure domains need separate fleet coverage.

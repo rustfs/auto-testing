@@ -118,11 +118,11 @@ def inject_before_expansion(cluster, active, name, ledger, timeout, phases):
     pool.run("docker", "kill", cluster.name(owner))
     survivors = tuple(node for node in active if node != owner)
     try:
-        ledger.checkpoint(cluster, survivors, "scanner-owner-down")
+        ledger.record_checkpoint(cluster, survivors, "scanner-owner-down", phases)
     finally:
         cluster.start((owner,))
     cluster.wait_ready(active)
-    ledger.checkpoint(cluster, active, "scanner-owner-restarted")
+    ledger.record_checkpoint(cluster, active, "scanner-owner-restarted", phases)
     return Fault("scanner", owner, progress=before)
 
 
