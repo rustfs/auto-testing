@@ -377,6 +377,38 @@ class CertGateTests(unittest.TestCase):
             verdict = json.loads((out / "release-cert-verdict.json").read_text(encoding="utf-8"))
             self.assertTrue(any("DUPLICATE_GATE_EVIDENCE" in r for r in verdict["failure_reasons"]))
 
+    def test_s3chaos_gate_4_protocol_alias_normalizes_cleanly(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            manifest = _make_manifest(root)
+            evidence = root / "evidence"
+            out = root / "out"
+            payload = _make_v1_verdict("gate_4_protocol")
+            payload["producer"] = "rustfs-s3chaos"
+            _write_json(evidence / "protocol-cert-verdict.json", payload)
+
+            rc = cert_gate.main(
+                [
+                    "--candidate-manifest",
+                    str(manifest),
+                    "--evidence-dir",
+                    str(evidence),
+                    "--profile",
+                    "custom",
+                    "--require-gate",
+                    "gate_4_protocol_ecosystem",
+                    "--output-dir",
+                    str(out),
+                    "--now",
+                    REF_NOW.isoformat(),
+                ]
+            )
+            self.assertEqual(rc, 0)
+            verdict = json.loads((out / "release-cert-verdict.json").read_text(encoding="utf-8"))
+            self.assertEqual(verdict["status"], "PASS")
+            self.assertEqual(verdict["gates"]["gate_4_protocol_ecosystem"]["status"], "PASS")
+            self.assertEqual(verdict["gates"]["gate_4_protocol_ecosystem"]["provenance_status"], "VERIFIED")
+
 
 if __name__ == "__main__":
     unittest.main()

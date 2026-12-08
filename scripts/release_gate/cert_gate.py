@@ -133,6 +133,8 @@ GATE_ALIASES: Dict[str, str] = {
     "rustfs-jepsen": "gate_3_jepsen",
     "gate_4": "gate_4_protocol_ecosystem",
     "gate-4": "gate_4_protocol_ecosystem",
+    "gate_4_protocol": "gate_4_protocol_ecosystem",
+    "gate-4-protocol": "gate_4_protocol_ecosystem",
     "gate-4-protocol-ecosystem": "gate_4_protocol_ecosystem",
     "protocol": "gate_4_protocol_ecosystem",
     "ecosystem": "gate_4_protocol_ecosystem",
