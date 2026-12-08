@@ -33,6 +33,9 @@ from .upgrade_features import (
     TIER_BUCKET, Features, ScannerWindowUnavailable, inject_before_expansion, inject_before_upgrade, verify_recovery,
 )
 
+# This released build lists a null version but parses GetObjectTagging's selector as a UUID.
+RC5_LINUX_AMD64_RELEASE_SHA256 = "3ee8df71e8edcfada533be452c4135868f697bc515460ae97b027313eade7a3d"
+
 CASES = {
     "upgrade-only": ("cold", "none", "none"),
     "rolling-upgrade": ("rolling", "none", "none"),
@@ -71,6 +74,7 @@ FROZEN_TIER_ADD_SOURCE = (
     "1c8088d0b2af0a1afc8df128014b2176037a0622",
     "ae77d173c520d523b7fd48fea93e8f8c4ad0c496b16cb47f14660677621424d5",
 )
+UBUNTU_26_04_FIXTURE = "ubuntu@sha256:59ece4bf6b7ecc5850550e13c2703fd252715fa4b0108bddb402651f68274c4c"
 
 
 def follow_up_contexts(name):
@@ -218,14 +222,17 @@ class Plan:
     movement_objects: int
     timeout: int
     contexts: tuple[str, ...]
+    fixture_image: str = pool.BASE_IMAGE
 
     @classmethod
     def load(cls, path, selection):
         config = json.loads(path.read_text(encoding="utf-8"))
         fields(config, {
             "source", "target", "rc", "pools", "existing_pools", "cases", "objects", "object_bytes", "timeout_seconds",
-            "contexts", "movement_objects",
+            "contexts", "movement_objects", "fixture_image",
         }, "plan")
+        fixture_image = config.get("fixture_image", pool.BASE_IMAGE)
+        pool.require(fixture_image in (pool.BASE_IMAGE, UBUNTU_26_04_FIXTURE), "Unsupported upgrade fixture image")
         cases = selection or config.get("cases", DEFAULT_CASES)
         pool.require(isinstance(cases, (list, tuple)) and cases and all(
             isinstance(case, str) and case in CASES for case in cases
@@ -261,7 +268,7 @@ class Plan:
             scenario, existing, tuple(cases), integer(config.get("objects", 8), 4, "objects"),
             integer(config.get("object_bytes", 2 * 1024 * 1024 + 65536), 2 * 1024 * 1024 + 1, "object_bytes"),
             integer(config.get("movement_objects", 128), 4, "movement_objects"),
-            integer(config.get("timeout_seconds", 240), 1, "timeout_seconds"), tuple(contexts),
+            integer(config.get("timeout_seconds", 240), 1, "timeout_seconds"), tuple(contexts), fixture_image,
         )
 
 
@@ -692,6 +699,8 @@ def run_case(plan, name, source, target, rc, image, work, evidence, binary_diges
         target_digest = binary_digests["target"]
         active_digests = dict.fromkeys(existing, target_digest if upgrade == "fresh" else binary_digests["source"])
         verify_binaries(cluster, active_digests, "source")
+        source_uses_nil_tags = plan.source.sha256 == RC5_LINUX_AMD64_RELEASE_SHA256
+        null_tag_alias_nodes = set(existing) if upgrade != "fresh" and source_uses_nil_tags else set()
         with cluster.s3(existing[0]) as s3:
             count = max(plan.objects, plan.movement_objects) if rebalance in ("restart", "versions", "multiparts") else plan.objects
             ledger = seed(s3, count, plan.object_bytes, phases, node=existing[0], cover_abort=rebalance == "multiparts")
@@ -706,12 +715,12 @@ def run_case(plan, name, source, target, rc, image, work, evidence, binary_diges
                 for key in delete_keys.values():
                     _, ledger.plain[pool.BUCKET][key] = put(s3, pool.BUCKET, key, payload(key, 257))
         if features.peers or features.expiry:
-            ledger.checkpoint(cluster, existing, "source-before-features")
+            ledger.checkpoint(cluster, existing, "source-before-features", null_tag_alias_nodes=null_tag_alias_nodes)
         phases["current"] = "source-features"
         features.prepare(cluster, existing, ledger)
         if not defer_tier:
             features.activate_tier(cluster, existing[0], ledger, plan.timeout, "source")
-        ledger.checkpoint(cluster, existing, "source")
+        ledger.checkpoint(cluster, existing, "source", null_tag_alias_nodes=null_tag_alias_nodes)
         features.checkpoint(cluster, existing, ledger, "source", plan.timeout)
         admission = AdminAdmission(cluster, existing, ledger, plan.timeout, case=name) if name in LEGACY_MANAGEMENT_CASES else None
         stable_keys = tuple(key for key in ledger.plain[pool.BUCKET] if key.startswith("before/"))
@@ -759,7 +768,8 @@ def run_case(plan, name, source, target, rc, image, work, evidence, binary_diges
                     cluster.wait_ready(existing)
                 active_digests.update(dict.fromkeys(group, target_digest))
                 verify_binaries(cluster, active_digests, label)
-                ledger.checkpoint(cluster, existing, label)
+                null_tag_alias_nodes.difference_update(group)
+                ledger.checkpoint(cluster, existing, label, null_tag_alias_nodes=null_tag_alias_nodes)
         if delete_keys:
             retried = [rolling_delete(cluster, existing[-1], key, mixed=False) for key in rejected_deletes]
             for key in rejected_deletes:
@@ -1177,7 +1187,7 @@ def main(argv=None):
         if args.prefetch:
             pool.require(cache is not None, "--prefetch requires --artifact-cache")
             cache.mkdir(parents=True, exist_ok=False)
-            pool.run("docker", "pull", pool.BASE_IMAGE, timeout=600)
+            pool.run("docker", "pull", plan.fixture_image, timeout=600)
             for artifact in (plan.source, plan.target, plan.rc):
                 if artifact and not (cache / artifact.sha256).exists():
                     artifact.download(cache / artifact.sha256)
@@ -1202,8 +1212,8 @@ def main(argv=None):
         with tempfile.TemporaryDirectory(prefix="rustfs-upgrade-artifacts-", dir=work) as directory:
             root = Path(directory)
             if cache is None:
-                pool.run("docker", "pull", pool.BASE_IMAGE, timeout=600)
-            image = pool.run("docker", "image", "inspect", "--format", "{{.Id}}", pool.BASE_IMAGE)
+                pool.run("docker", "pull", plan.fixture_image, timeout=600)
+            image = pool.run("docker", "image", "inspect", "--format", "{{.Id}}", plan.fixture_image)
             report["image"] = image
             source, report["source"] = plan.source.prepare(root / "source", image, cache=cache)
             target, report["target"] = plan.target.prepare(root / "target", image, cache=cache)

@@ -13,6 +13,12 @@ on:
         required: true
         default: nightly
         type: string
+      fixture_runtime:
+        description: Linux userspace for the upgrade fixture
+        required: true
+        default: ubuntu-24.04
+        type: choice
+        options: [ubuntu-24.04, ubuntu-26.04]
       coverage:
         description: Full matrix, healthy upgrade and expansion, or legacy admin admission
         required: true
@@ -64,12 +70,13 @@ jobs:
           FROM_VERSION: ${{ inputs.from_version }}
           TO_VERSION: ${{ inputs.to_version }}
           COVERAGE: ${{ inputs.coverage }}
+          FIXTURE_RUNTIME: ${{ inputs.fixture_runtime }}
         run: |
           python3 -m venv "$RUNNER_TEMP/upgrade-resolver"
           "$RUNNER_TEMP/upgrade-resolver/bin/pip" install boto3==1.40.72
           "$RUNNER_TEMP/upgrade-resolver/bin/python" -B -m scripts.resolve_upgrade_expansion \
             --from-version="$FROM_VERSION" --to-version="$TO_VERSION" --coverage="$COVERAGE" \
-            --output-dir resolved-upgrade
+            --fixture-runtime="$FIXTURE_RUNTIME" --output-dir resolved-upgrade
       - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
         with:
           name: resolved-upgrade

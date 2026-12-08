@@ -21,9 +21,9 @@ from scripts.validation_pool.upgrade_admin_admission import (
     ADMIN_ADMISSION_CASE, INTEGRITY_BUCKET, LEGACY_DECOMMISSION_CASE, MIGRATED_KEY, SOURCE_KEY, AdminAdmission,
 )
 from scripts.validation_pool.upgrade_expansion import (
-    CASES, DEFAULT_CASES, FROZEN_TIER_ADD_SOURCE, FULL_CASES, RC_CASES, Artifact, Plan, attempt_rebalance_delete,
-    candidate_qualification, exercise_multipart_fence, frozen_tier_add_failure, retry_rebalance_delete,
-    rolling_delete, run_attempt, tier_candidate_compatibility, verify_aborted_upload,
+    CASES, DEFAULT_CASES, FROZEN_TIER_ADD_SOURCE, FULL_CASES, RC_CASES, UBUNTU_26_04_FIXTURE, Artifact, Plan,
+    attempt_rebalance_delete, candidate_qualification, exercise_multipart_fence, frozen_tier_add_failure,
+    retry_rebalance_delete, rolling_delete, run_attempt, tier_candidate_compatibility, verify_aborted_upload,
 )
 from scripts.validation_pool.upgrade_tier_capture import client_state
 from scripts.validation_pool.upgrade_features import Features, REPL_BUCKET, TIER_BUCKET
@@ -45,6 +45,25 @@ class PlanTests(unittest.TestCase):
         plan = Plan.load(EXAMPLE, None)
         self.assertEqual(plan.cases, DEFAULT_CASES)
         self.assertEqual(plan.scenario.total_nodes, 8)
+        self.assertEqual(plan.fixture_image, "ubuntu:24.04")
+
+    @patch.object(resolver, "version")
+    def test_staged_runtime_is_pinned_in_the_shared_plan(self, version):
+        example = json.loads(EXAMPLE.read_text())
+        version.side_effect = lambda selector, directory, role: example[role]
+        with TemporaryDirectory() as directory:
+            output = Path(directory) / "resolved"
+            resolver.main([
+                "--from-version", "1.0.0-beta.11", "--to-version", "validation:10:1",
+                "--coverage", "core", "--output-dir", str(output), "--fixture-runtime", "ubuntu-26.04",
+            ])
+            self.assertEqual(Plan.load(output / "plan.json", None).fixture_image, UBUNTU_26_04_FIXTURE)
+            path = output / "plan.json"
+            document = json.loads(path.read_text())
+            document["fixture_image"] = "ubuntu:latest"
+            path.write_text(json.dumps(document))
+            with self.assertRaisesRegex(AssertionError, "Unsupported upgrade fixture image"):
+                Plan.load(path, None)
 
     def test_rejects_an_unknown_case_and_repeat_selection(self):
         for cases in (["unknown"], ["hot-no-rebalance", "hot-no-rebalance"]):
@@ -437,6 +456,43 @@ class IntegrityTests(unittest.TestCase):
         self.assertEqual(result, {"key": NIL_UUID})
         self.assertEqual([call.args[4:] for call in verify.call_args_list], [("null",), (NIL_UUID,), ()])
 
+    def test_rc5_tag_selector_preserves_literal_null_body_reads(self):
+        version = {"Key": "key", "VersionId": "null", "IsLatest": False, "Size": len(self.data)}
+        current = {**version, "VersionId": "version", "IsLatest": True}
+        self.s3.get_paginator.return_value.paginate.side_effect = [
+            [{"Versions": [version, current]}], [{"Contents": [{"Key": "key", "Size": len(self.data)}]}],
+        ]
+        self.s3.get_object.side_effect = [
+            response
+            for _ in range(3)
+            for response in (
+                {"Body": BytesIO(self.data)},
+                {"Body": BytesIO(self.data[1:64]), "ContentRange": "bytes 1-63/100",
+                 "ResponseMetadata": {"HTTPStatusCode": 206}},
+            )
+        ]
+        versions = [Version("key", "null", False, self.item), Version("key", "version", True, self.item)]
+        verify_versions(self.s3, "bucket", versions, null_tags_use_nil=True)
+        self.assertEqual([call.kwargs.get("VersionId") for call in self.s3.get_object.call_args_list],
+                         ["null", "null", "version", "version", None, None])
+        self.assertEqual([call.kwargs.get("VersionId") for call in self.s3.head_object.call_args_list],
+                         ["null", "version", None])
+        self.assertEqual([call.kwargs.get("VersionId") for call in self.s3.get_object_tagging.call_args_list],
+                         [NIL_UUID, "version", None])
+
+    def test_tag_selector_alias_is_limited_to_designated_nodes(self):
+        old, upgraded = Mock(), Mock()
+        cluster = Mock()
+        cluster.s3.side_effect = [nullcontext(old), nullcontext(upgraded)]
+        with TemporaryDirectory() as directory:
+            cluster.evidence = Path(directory)
+            with patch.object(Ledger, "verify_endpoint", return_value=2) as verify:
+                Ledger().checkpoint(cluster, (1, 2), "mixed", null_tag_alias_nodes={1})
+            report = json.loads((cluster.evidence / "mixed-integrity.json").read_text())
+        self.assertEqual([call.kwargs["null_tags_use_nil"] for call in verify.call_args_list], [True, False])
+        self.assertEqual(report["1"]["nullTaggingVersionSelector"], NIL_UUID)
+        self.assertNotIn("nullTaggingVersionSelector", report["2"])
+
     def test_checkpoint_preserves_evidence_and_probes_every_node_on_failure(self):
         first, second = Mock(), Mock()
         cluster = Mock()
@@ -619,6 +675,7 @@ class IntegrityTests(unittest.TestCase):
         cluster = Mock()
         cluster.endpoint.side_effect = lambda node: f"http://node{node}:9000"
         cluster.request.side_effect = [(503, ""), (404, ""), (200, ""), (404, "")]
+        cluster.s3.return_value = nullcontext(self.s3)
         with TemporaryDirectory() as directory:
             cluster.evidence = Path(directory)
 
@@ -633,6 +690,36 @@ class IntegrityTests(unittest.TestCase):
         self.assertEqual(receipt["nodes"]["1"]["first"], {"status": 503})
         self.assertEqual(receipt["nodes"]["1"]["last"], {"status": 200})
         self.assertTrue(receipt["nodes"]["2"]["probeUnsupported"])
+        self.assertEqual(receipt["dataPlaneNodes"]["2"]["last"], {"status": 200})
+
+    def test_write_readiness_waits_for_startup_gate_after_healthy_probes(self):
+        cluster = Mock()
+        cluster.request.return_value = (200, "")
+        cluster.s3.return_value = nullcontext(self.s3)
+        self.s3.list_buckets.side_effect = [
+            ClientError({"ResponseMetadata": {"HTTPStatusCode": 503, "HTTPHeaders": {
+                "x-amz-request-id": "startup-probe", "x-rustfs-readiness-pending": "startup_finalization",
+                "retry-after": "5",
+            }}, "Error": {"Code": "503"}}, "ListBuckets"),
+            {},
+        ]
+        with TemporaryDirectory() as directory:
+            cluster.evidence = Path(directory)
+
+            def poll(_label, probe):
+                self.assertFalse(probe())
+                self.assertTrue(probe())
+
+            with patch("scripts.validation_pool.upgrade_integrity.wait_for", side_effect=poll):
+                wait_fixture_write_quorum(cluster, (1,), "source")
+            receipt = json.loads((cluster.evidence / "source-write-readiness.json").read_text())
+        self.assertEqual(receipt["nodes"]["1"]["first"], {"status": 200})
+        self.assertEqual(receipt["dataPlaneProbe"], "ListBuckets")
+        self.assertEqual(receipt["dataPlaneNodes"]["1"]["first"], {
+            "status": 503, "code": "503", "readinessPending": "startup_finalization",
+            "requestId": "startup-probe", "retryAfter": "5",
+        })
+        self.assertEqual(receipt["dataPlaneNodes"]["1"]["last"], {"status": 200})
 
     def test_create_bucket_503_records_the_result_before_retrying(self):
         phases = {}

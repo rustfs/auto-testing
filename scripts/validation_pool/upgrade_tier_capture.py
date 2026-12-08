@@ -336,8 +336,8 @@ def main(argv=None):
     try:
         with tempfile.TemporaryDirectory(prefix="rustfs-tier-old-artifact-", dir=work) as directory:
             if cache is None:
-                pool.run("docker", "pull", pool.BASE_IMAGE, timeout=600)
-            image = pool.run("docker", "image", "inspect", "--format", "{{.Id}}", pool.BASE_IMAGE)
+                pool.run("docker", "pull", plan.fixture_image, timeout=600)
+            image = pool.run("docker", "image", "inspect", "--format", "{{.Id}}", plan.fixture_image)
             source, report["source"] = plan.source.prepare(Path(directory) / "source", image, cache=cache)
             digest = report["source"]["binarySha256"]
             for state in ("committed", "prepared"):
