@@ -296,6 +296,43 @@ class IntegrityTests(unittest.TestCase):
         self.assertEqual(result, {"key": NIL_UUID})
         self.assertEqual([call.args[4:] for call in verify.call_args_list], [("null",), (NIL_UUID,), ()])
 
+    def test_rc5_tag_selector_preserves_literal_null_body_reads(self):
+        version = {"Key": "key", "VersionId": "null", "IsLatest": False, "Size": len(self.data)}
+        current = {**version, "VersionId": "version", "IsLatest": True}
+        self.s3.get_paginator.return_value.paginate.side_effect = [
+            [{"Versions": [version, current]}], [{"Contents": [{"Key": "key", "Size": len(self.data)}]}],
+        ]
+        self.s3.get_object.side_effect = [
+            response
+            for _ in range(3)
+            for response in (
+                {"Body": BytesIO(self.data)},
+                {"Body": BytesIO(self.data[1:64]), "ContentRange": "bytes 1-63/100",
+                 "ResponseMetadata": {"HTTPStatusCode": 206}},
+            )
+        ]
+        versions = [Version("key", "null", False, self.item), Version("key", "version", True, self.item)]
+        verify_versions(self.s3, "bucket", versions, null_tags_use_nil=True)
+        self.assertEqual([call.kwargs.get("VersionId") for call in self.s3.get_object.call_args_list],
+                         ["null", "null", "version", "version", None, None])
+        self.assertEqual([call.kwargs.get("VersionId") for call in self.s3.head_object.call_args_list],
+                         ["null", "version", None])
+        self.assertEqual([call.kwargs.get("VersionId") for call in self.s3.get_object_tagging.call_args_list],
+                         [NIL_UUID, "version", None])
+
+    def test_tag_selector_alias_is_limited_to_designated_nodes(self):
+        old, upgraded = Mock(), Mock()
+        cluster = Mock()
+        cluster.s3.side_effect = [nullcontext(old), nullcontext(upgraded)]
+        with TemporaryDirectory() as directory:
+            cluster.evidence = Path(directory)
+            with patch.object(Ledger, "verify_endpoint", return_value=2) as verify:
+                Ledger().checkpoint(cluster, (1, 2), "mixed", null_tag_alias_nodes={1})
+            report = json.loads((cluster.evidence / "mixed-integrity.json").read_text())
+        self.assertEqual([call.kwargs["null_tags_use_nil"] for call in verify.call_args_list], [True, False])
+        self.assertEqual(report["1"]["nullTaggingVersionSelector"], NIL_UUID)
+        self.assertNotIn("nullTaggingVersionSelector", report["2"])
+
     def test_checkpoint_preserves_evidence_and_probes_every_node_on_failure(self):
         first, second = Mock(), Mock()
         cluster = Mock()

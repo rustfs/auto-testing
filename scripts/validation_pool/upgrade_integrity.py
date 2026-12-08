@@ -63,7 +63,7 @@ def stream_digest(reply):
     return size, digest.hexdigest()
 
 
-def verify_object(s3, bucket, key, expected, version=None, *, tags=True, replica_properties=None):
+def verify_object(s3, bucket, key, expected, version=None, *, tags=True, tag_version=None, replica_properties=None):
     args = {"Bucket": bucket, "Key": key}
     if version is not None:
         args["VersionId"] = version
@@ -89,7 +89,8 @@ def verify_object(s3, bucket, key, expected, version=None, *, tags=True, replica
             f"{bucket}/{key}@{version}: Range GET differs",
         )
     user_metadata, content_type = head.get("Metadata"), head.get("ContentType")
-    observed_tags = s3.get_object_tagging(**args).get("TagSet") if tags else TAGS
+    tag_args = args if tag_version is None else {**args, "VersionId": tag_version}
+    observed_tags = s3.get_object_tagging(**tag_args).get("TagSet") if tags else TAGS
     if replica_properties is not None:
         if user_metadata != METADATA or content_type != "application/octet-stream":
             replica_properties.append({
@@ -186,7 +187,7 @@ class Ledger:
     uploads: dict[str, PendingUpload] = field(default_factory=dict)
     aborted_uploads: dict[str, str] = field(default_factory=dict)
 
-    def verify_endpoint(self, s3, version_aliases=None, *, failures=None):
+    def verify_endpoint(self, s3, version_aliases=None, *, failures=None, null_tags_use_nil=False):
         verified = 0
         for bucket, records in self.plain.items():
             verified += verify_current(s3, bucket, records, optional=self.expiry_pending.get(bucket), failures=failures)
@@ -198,7 +199,7 @@ class Ledger:
                 )
             baseline = len(failures or ())
             with local_object_reads(s3, include_tagging=True) if bucket in self.replication else nullcontext():
-                aliases = verify_versions(s3, bucket, versions, failures=failures)
+                aliases = verify_versions(s3, bucket, versions, failures=failures, null_tags_use_nil=null_tags_use_nil)
             if aliases and version_aliases is not None:
                 version_aliases[bucket] = aliases
             verified += sum(version.data is not None for version in versions)
@@ -239,7 +240,7 @@ class Ledger:
             with record_integrity_failure(failures, "aborted-upload-object", BUCKET, key=key):
                 expect_absent(s3, BUCKET, key)
 
-    def checkpoint(self, cluster, nodes, label):
+    def checkpoint(self, cluster, nodes, label, *, null_tag_alias_nodes=()):
         receipts = {}
         report = cluster.evidence / f"{label}-integrity.json"
         expected = json.loads(json.dumps(asdict(self), default=lambda value: value.isoformat()))
@@ -250,8 +251,13 @@ class Ledger:
                 failures = []
                 try:
                     aliases = {}
+                    null_tags_use_nil = node in null_tag_alias_nodes
+                    if null_tags_use_nil:
+                        receipt["nullTaggingVersionSelector"] = NIL_UUID
                     with cluster.s3(node) as s3:
-                        receipt["verifiedObjectsAndVersions"] = self.verify_endpoint(s3, aliases, failures=failures)
+                        receipt["verifiedObjectsAndVersions"] = self.verify_endpoint(
+                            s3, aliases, failures=failures, null_tags_use_nil=null_tags_use_nil,
+                        )
                         if aliases:
                             receipt["versionWireAliases"] = aliases
                         self.verify_pending_upload(s3, failures=failures)
@@ -331,7 +337,7 @@ def verify_version_inventory(s3, bucket, versions, *, key=None):
     return aliases
 
 
-def verify_versions(s3, bucket, versions, *, replica_properties=None, failures=None):
+def verify_versions(s3, bucket, versions, *, replica_properties=None, failures=None, null_tags_use_nil=False):
     aliases = {}
     with record_integrity_failure(failures, "version-inventory", bucket):
         aliases = verify_version_inventory(s3, bucket, versions)
@@ -340,8 +346,9 @@ def verify_versions(s3, bucket, versions, *, replica_properties=None, failures=N
     for row in versions:
         if row.data is not None:
             legacy_alias = aliases.get(row.key) if row.version_id == "null" else None
+            tag_version = NIL_UUID if null_tags_use_nil and row.version_id == "null" else None
             with record_integrity_failure(failures, "version", bucket, key=row.key, versionId=row.version_id):
-                verify_object(s3, bucket, row.key, row.data, row.version_id, tags=legacy_alias is None,
+                verify_object(s3, bucket, row.key, row.data, row.version_id, tags=legacy_alias is None, tag_version=tag_version,
                               replica_properties=replica_properties)
                 if legacy_alias is not None:
                     verify_object(s3, bucket, row.key, row.data, legacy_alias, replica_properties=replica_properties)

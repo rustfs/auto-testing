@@ -28,6 +28,9 @@ from .upgrade_admin_admission import (
 )
 from .upgrade_features import Features, ScannerWindowUnavailable, inject_before_expansion, inject_before_upgrade, verify_recovery
 
+# This released build lists a null version but parses GetObjectTagging's selector as a UUID.
+RC5_LINUX_AMD64_RELEASE_SHA256 = "3ee8df71e8edcfada533be452c4135868f697bc515460ae97b027313eade7a3d"
+
 CASES = {
     "upgrade-only": ("cold", "none", "none"),
     "rolling-upgrade": ("rolling", "none", "none"),
@@ -683,6 +686,8 @@ def run_case(plan, name, source, target, rc, image, work, evidence, binary_diges
         target_digest = binary_digests["target"]
         active_digests = dict.fromkeys(existing, target_digest if upgrade == "fresh" else binary_digests["source"])
         verify_binaries(cluster, active_digests, "source")
+        source_uses_nil_tags = plan.source.sha256 == RC5_LINUX_AMD64_RELEASE_SHA256
+        null_tag_alias_nodes = set(existing) if upgrade != "fresh" and source_uses_nil_tags else set()
         with cluster.s3(existing[0]) as s3:
             count = max(plan.objects, plan.movement_objects) if rebalance in ("restart", "versions", "multiparts") else plan.objects
             ledger = seed(s3, count, plan.object_bytes, phases, node=existing[0], cover_abort=rebalance == "multiparts")
@@ -697,12 +702,12 @@ def run_case(plan, name, source, target, rc, image, work, evidence, binary_diges
                 for key in delete_keys.values():
                     _, ledger.plain[pool.BUCKET][key] = put(s3, pool.BUCKET, key, payload(key, 257))
         if features.peers or features.expiry:
-            ledger.checkpoint(cluster, existing, "source-before-features")
+            ledger.checkpoint(cluster, existing, "source-before-features", null_tag_alias_nodes=null_tag_alias_nodes)
         phases["current"] = "source-features"
         features.prepare(cluster, existing, ledger)
         if not defer_tier:
             features.activate_tier(cluster, existing[0], ledger, plan.timeout, "source")
-        ledger.checkpoint(cluster, existing, "source")
+        ledger.checkpoint(cluster, existing, "source", null_tag_alias_nodes=null_tag_alias_nodes)
         features.checkpoint(cluster, existing, ledger, "source", plan.timeout)
         admission = AdminAdmission(cluster, existing, ledger, plan.timeout, case=name) if name in LEGACY_MANAGEMENT_CASES else None
         stable_keys = tuple(key for key in ledger.plain[pool.BUCKET] if key.startswith("before/"))
@@ -750,7 +755,8 @@ def run_case(plan, name, source, target, rc, image, work, evidence, binary_diges
                     cluster.wait_ready(existing)
                 active_digests.update(dict.fromkeys(group, target_digest))
                 verify_binaries(cluster, active_digests, label)
-                ledger.checkpoint(cluster, existing, label)
+                null_tag_alias_nodes.difference_update(group)
+                ledger.checkpoint(cluster, existing, label, null_tag_alias_nodes=null_tag_alias_nodes)
         if delete_keys:
             retried = [rolling_delete(cluster, existing[-1], key, mixed=False) for key in rejected_deletes]
             for key in rejected_deletes:
