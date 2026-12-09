@@ -30,6 +30,7 @@ from scripts.validation_heal.delete_legacy_ambiguous_9669 import (
     BUCKET,
     LEGACY_AMBIGUITY_SUPPRESSION_WINDOW_SECONDS,
     OBJECT,
+    _collect_all_log_events,
     exercise_local_rustfs,
     inspect_9669_disk_trees,
     parse_rustfs_log_events,
@@ -76,6 +77,7 @@ def _seed_real_9669_disks(base_dir: Path, drive_count: int = 12, ambiguous_drive
 
 
 def _ndjson_storage_log_lines(version_id: str | None = None, *, unordered: bool = False) -> str:
+    # Mirror real RustFS `heal_storage_repair_op` NDJSON output: no synthetic `pool`/`set` fields.
     entries = [
         {
             "timestamp": "2026-12-09T10:00:00.000000Z",
@@ -87,9 +89,7 @@ def _ndjson_storage_log_lines(version_id: str | None = None, *, unordered: bool 
             "bucket": BUCKET,
             "object": OBJECT,
             "version_id": version_id,
-            "pool": 0,
-            "set": 0,
-            "error": "Storage error: DeleteRecoveryLegacyAmbiguous",
+            "error": "Storage error: delete recovery found an ambiguous legacy residue; operator inspection is required",
         },
         {
             "timestamp": "2026-12-09T10:00:05.000000Z",
@@ -101,9 +101,7 @@ def _ndjson_storage_log_lines(version_id: str | None = None, *, unordered: bool 
             "bucket": BUCKET,
             "object": OBJECT,
             "version_id": version_id,
-            "pool": 0,
-            "set": 0,
-            "error": "Storage error: DeleteRecoveryLegacyAmbiguous",
+            "error": "Storage error: delete recovery found an ambiguous legacy residue; operator inspection is required",
         },
         {
             "timestamp": "2026-12-09T10:00:01.000000Z",
@@ -111,13 +109,11 @@ def _ndjson_storage_log_lines(version_id: str | None = None, *, unordered: bool 
             "target": "rustfs::heal::storage",
             "event": "heal_storage_repair_op",
             "result": "failed",
-            "operation": "heal_object_at_incarnation",
+            "operation": "recover_delete_transactions",
             "bucket": BUCKET,
             "object": OBJECT,
             "version_id": version_id,
-            "pool": None,
-            "set": None,
-            "error": "Storage error: DeleteRecoveryLegacyAmbiguous",
+            "error": "Storage error: delete recovery found an ambiguous legacy residue; operator inspection is required",
         },
         {
             "timestamp": "2026-12-09T10:00:06.000000Z",
@@ -125,13 +121,11 @@ def _ndjson_storage_log_lines(version_id: str | None = None, *, unordered: bool 
             "target": "rustfs::heal::storage",
             "event": "heal_storage_repair_op",
             "result": "failed",
-            "operation": "heal_object_at_incarnation",
+            "operation": "recover_delete_transactions",
             "bucket": BUCKET,
             "object": OBJECT,
             "version_id": version_id,
-            "pool": None,
-            "set": None,
-            "error": "Storage error: DeleteRecoveryLegacyAmbiguous",
+            "error": "Storage error: delete recovery found an ambiguous legacy residue; operator inspection is required",
         },
     ]
     if unordered:
@@ -165,11 +159,11 @@ def _sample_mrf_listing(status: str = "blocked_delete_legacy_ambiguous", *, held
     }
 
 
-def _sample_scheduler_ndjson(version_id: str | None = None) -> str:
+def _sample_scheduler_ndjson(version_id: str | None = None, *, first_level: str = "DEBUG") -> str:
     rows = [
         {
             "timestamp": "2026-12-09T10:00:00.100000Z",
-            "level": "ERROR",
+            "level": first_level,
             "target": "rustfs::heal::manager",
             "event": "heal_scheduler_state",
             "state": "blocked_delete_legacy_ambiguous",
@@ -315,8 +309,10 @@ def test_validator_disk_tree_mutation_fails_closed(mutation: str) -> None:
 
 @pytest.mark.parametrize("version_id", [None, "62345678-1234-4234-8234-123456789abc"])
 def test_validator_parses_ndjson_and_sorts_out_of_order_timestamps(version_id: str | None) -> None:
-    # Feed log lines intentionally out of chronological order (10:00:05 before 10:00:00).
+    # Feed log lines intentionally out of chronological order (10:00:05 before 10:00:00),
+    # with real RustFS fields (no synthetic pool/set) mixing MRF replay and Admin heal ERRORs.
     events = parse_rustfs_log_events(_ndjson_storage_log_lines(version_id=version_id, unordered=True))
+    validate_heal_storage_repair_op_logs(events, version_id=version_id, expected_attempts=4)
     validate_heal_storage_repair_op_logs(
         events,
         version_id=version_id,
@@ -326,9 +322,21 @@ def test_validator_parses_ndjson_and_sorts_out_of_order_timestamps(version_id: s
     validate_heal_storage_repair_op_logs(
         events,
         version_id=version_id,
-        operation="heal_object_at_incarnation",
+        operation="recover_delete_transactions",
         expected_attempts=2,
     )
+
+
+def test_collect_all_log_events_does_not_duplicate_stdout_and_file_sinks() -> None:
+    ndjson = _ndjson_storage_log_lines()
+    with tempfile.TemporaryDirectory() as tmp:
+        root = Path(tmp)
+        (root / "server.log").write_text(ndjson, encoding="utf-8")
+        (root / "logs").mkdir()
+        (root / "logs" / "rustfs.log").write_text(ndjson, encoding="utf-8")
+        events = _collect_all_log_events(root)
+        assert len(events) == 4
+        validate_heal_storage_repair_op_logs(events, expected_attempts=4)
 
 
 def test_validator_out_of_order_timestamps_catch_unsuppressed_or_premature_debug() -> None:
@@ -347,9 +355,7 @@ def test_validator_out_of_order_timestamps_catch_unsuppressed_or_premature_debug
                     "bucket": BUCKET,
                     "object": OBJECT,
                     "version_id": None,
-                    "pool": 0,
-                    "set": 0,
-                    "error": "Storage error: DeleteRecoveryLegacyAmbiguous",
+                    "error": "Storage error: delete recovery found an ambiguous legacy residue; operator inspection is required",
                 }
             ),
             json.dumps(
@@ -363,9 +369,7 @@ def test_validator_out_of_order_timestamps_catch_unsuppressed_or_premature_debug
                     "bucket": BUCKET,
                     "object": OBJECT,
                     "version_id": None,
-                    "pool": 0,
-                    "set": 0,
-                    "error": "Storage error: DeleteRecoveryLegacyAmbiguous",
+                    "error": "Storage error: delete recovery found an ambiguous legacy residue; operator inspection is required",
                 }
             ),
         ]
@@ -391,9 +395,7 @@ def test_validator_storage_heal_re_emits_error_after_15min_suppression_window_ex
             "bucket": BUCKET,
             "object": OBJECT,
             "version_id": None,
-            "pool": 0,
-            "set": 0,
-            "error": "Storage error: DeleteRecoveryLegacyAmbiguous",
+            "error": "Storage error: delete recovery found an ambiguous legacy residue; operator inspection is required",
         }
     )
     assert LEGACY_AMBIGUITY_SUPPRESSION_WINDOW_SECONDS == 900
@@ -495,11 +497,18 @@ def test_validator_mutation_accepted_risk_on_blocked_delete_legacy_ambiguous_fai
         validate_risk_acceptance_rejection(rejection, parked)
 
 
-def test_validator_scheduler_ndjson_accepts_single_error_and_rejects_mutations() -> None:
-    events = parse_rustfs_log_events(_sample_scheduler_ndjson())
-    validate_scheduler_blocked_event(events)
+def test_validator_scheduler_ndjson_accepts_debug_or_single_error_and_rejects_mutations() -> None:
+    # Real RustFS shares the 15-min log_legacy_ambiguity gate across storage.rs and scheduler.rs,
+    # so heal_scheduler_state is emitted at DEBUG (error_count == 0) after storage logs ERROR.
+    debug_events = parse_rustfs_log_events(_sample_scheduler_ndjson(first_level="DEBUG"))
+    validate_scheduler_blocked_event(debug_events)
+
+    # Also allow at most 1 ERROR when scheduler runs without a prior storage ERROR.
+    single_error_events = parse_rustfs_log_events(_sample_scheduler_ndjson(first_level="ERROR"))
+    validate_scheduler_blocked_event(single_error_events)
+
     for bad_field, bad_val in (("state", "failed"), ("level", "ERROR")):
-        mutated = copy.deepcopy(events)
+        mutated = copy.deepcopy(single_error_events)
         mutated[1 if bad_field == "level" else 0][bad_field] = bad_val
         with pytest.raises(AssertionError):
             validate_scheduler_blocked_event(mutated)

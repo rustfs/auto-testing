@@ -290,10 +290,28 @@ def validate_heal_storage_repair_op_logs(
             raise AssertionError("heal_storage_repair_op missing or mismatched bucket/object")
         if "version_id" not in ev or _normalize_version(ev["version_id"]) != wanted_version:
             raise AssertionError(f"heal_storage_repair_op missing or mismatched version_id: {ev.get('version_id')!r}")
-        if "DeleteRecoveryLegacyAmbiguous" not in str(ev.get("error", "")):
-            raise AssertionError(f"heal_storage_repair_op missing DeleteRecoveryLegacyAmbiguous error: {ev.get('error')!r}")
+        err_text = str(ev.get("error", ""))
+        if (
+            "delete recovery found an ambiguous legacy residue" not in err_text
+            and "DeleteRecoveryLegacyAmbiguous" not in err_text
+        ):
+            raise AssertionError(
+                f"heal_storage_repair_op missing DeleteRecoveryLegacyAmbiguous error: {ev.get('error')!r}"
+            )
 
-        scope_key = (ev.get("bucket"), ev.get("object"), wanted_version, ev.get("pool"), ev.get("set"))
+        # RustFS heal_storage_repair_op logs emit `operation`, `bucket`, `object`,
+        # and `version_id` (not `pool`/`set`). MRF replay (`heal_mrf_object_at_incarnation`,
+        # scoped to pool/set) and foreground Admin heals (`recover_delete_transactions` /
+        # `heal_object_at_incarnation` / `heal_object_with_receipt`, unscoped) therefore
+        # occupy distinct suppression scopes keyed by operation.
+        scope_key = (
+            ev.get("operation"),
+            ev.get("bucket"),
+            ev.get("object"),
+            wanted_version,
+            ev.get("pool"),
+            ev.get("set"),
+        )
         ts = _event_timestamp_seconds(ev)
         level = str(ev.get("level", "")).upper()
         if level not in ("ERROR", "DEBUG"):
@@ -442,7 +460,13 @@ def validate_scheduler_blocked_event(
     obj: str = OBJECT,
     version_id: object = None,
 ) -> None:
-    """Validate heal scheduler emits state='blocked_delete_legacy_ambiguous' with object identity."""
+    """Validate heal scheduler emits state='blocked_delete_legacy_ambiguous' with object identity.
+
+    Because `storage.rs` and `scheduler.rs` share the 15-minute `log_legacy_ambiguity`
+    suppression gate, `heal_scheduler_state` is normally emitted at `DEBUG` (`error_count == 0`)
+    when storage already emitted the `ERROR` for the same scope, or at most one `ERROR`
+    (`error_count <= 1`) when invoked without a prior storage `ERROR`.
+    """
     wanted_version = _normalize_version(version_id)
     scheduler_events = [
         ev
@@ -467,8 +491,8 @@ def validate_scheduler_blocked_event(
             error_count += 1
         elif level != "DEBUG":
             raise AssertionError(f"Unexpected scheduler log level {level!r}")
-    if error_count != 1:
-        raise AssertionError(f"Expected 1 ERROR heal_scheduler_state within suppression window, got {error_count}")
+    if error_count > 1:
+        raise AssertionError(f"Expected at most 1 ERROR heal_scheduler_state within suppression window, got {error_count}")
 
 
 # ---------------------------------------------------------------------------
@@ -548,7 +572,14 @@ def _signed_request(
 
 
 @contextmanager
-def _four_disk_rustfs(binary: Path, access_key: str, secret_key: str, root: Path):
+def _four_disk_rustfs(
+    binary: Path,
+    access_key: str,
+    secret_key: str,
+    root: Path,
+    *,
+    log_name: str = "server.log",
+):
     with socket.socket() as listener:
         listener.bind((HOST, 0))
         port = listener.getsockname()[1]
@@ -592,7 +623,7 @@ def _four_disk_rustfs(binary: Path, access_key: str, secret_key: str, root: Path
         REGION,
         *volumes,
     ]
-    with (root / "server.log").open("ab") as log:
+    with (root / log_name).open("wb") as log:
         process = subprocess.Popen(
             cmd, env=env, cwd=root, start_new_session=True, stdin=subprocess.DEVNULL, stdout=log, stderr=log
         )
@@ -627,8 +658,14 @@ def _cluster_active_responsibility_count(payload: dict) -> int:
     return int(payload.get("summary", {}).get("activeResponsibilityCount", 0))
 
 
-def _collect_all_log_events(root: Path) -> list[dict]:
-    events = parse_rustfs_log_events(root / "server.log") if (root / "server.log").is_file() else []
+def _collect_all_log_events(root: Path, *, log_name: str = "server.log") -> list[dict]:
+    """Read RustFS JSON events from one canonical sink without duplicating stdout + file sinks."""
+    stdout_log = root / log_name
+    if stdout_log.is_file():
+        events = parse_rustfs_log_events(stdout_log)
+        if events:
+            return events
+    events = []
     logs_dir = root / "logs"
     if logs_dir.is_dir():
         for path in sorted(logs_dir.rglob("*")):
@@ -643,7 +680,7 @@ def exercise_local_rustfs(binary: Path) -> dict:
     secret_key = f"secret9669-{secrets.token_hex(12)}"
     with tempfile.TemporaryDirectory(prefix="rustfs-9669-") as directory:
         root = Path(directory)
-        with _four_disk_rustfs(binary, access_key, secret_key, root) as (port, disks):
+        with _four_disk_rustfs(binary, access_key, secret_key, root, log_name="server-setup.log") as (port, disks):
             status, body = _signed_request(port, access_key, secret_key, "PUT", f"/{BUCKET}")
             if status != 200:
                 raise AssertionError(f"CreateBucket failed with HTTP {status}: {body.decode('utf-8', 'replace')}")
@@ -703,10 +740,10 @@ def exercise_local_rustfs(binary: Path) -> dict:
             blocked_bucket.unlink()
             held_bucket.rename(blocked_bucket)
 
-        before_disk = inspect_9669_disk_trees(disks, BUCKET, OBJECT)
+        before_restart_disk = inspect_9669_disk_trees(disks, BUCKET, OBJECT)
 
         # Restart RustFS to force durable MRF replay against the 0/4 live xl.meta + 1/4 TxB state.
-        with _four_disk_rustfs(binary, access_key, secret_key, root) as (port, disks):
+        with _four_disk_rustfs(binary, access_key, secret_key, root, log_name="server-replay.log") as (port, disks):
             status, _ = _signed_request(port, access_key, secret_key, "HEAD", f"/{BUCKET}/{OBJECT}")
             if status != 404:
                 raise AssertionError(f"Expected 404 HEAD for deleted object, got HTTP {status}")
@@ -730,6 +767,30 @@ def exercise_local_rustfs(binary: Path) -> dict:
                 time.sleep(0.25)
             if parked_snapshot is None or parked_row is None:
                 raise AssertionError("MRF responsibility did not park as blocked_delete_legacy_ambiguous")
+
+            # Verify TxB xl.meta.bkp and 0/4 live xl.meta survived MRF replay & returning-drive
+            # TxA convergence on disks[3], then snapshot the post-park steady state before Admin heal.
+            parked_disk = inspect_9669_disk_trees(disks, BUCKET, OBJECT)
+            if any(d["live_xl_meta_present"] for d in parked_disk["drives"]):
+                raise AssertionError("MRF replay resurrected live xl.meta on at least one drive")
+            before_amb = next(d for d in before_restart_disk["drives"] if d["tx_b"]["state"] == "LegacyAmbiguous")
+            parked_amb = next(
+                (d for d in parked_disk["drives"] if d["tx_b"]["state"] == "LegacyAmbiguous"),
+                None,
+            )
+            if parked_amb is None or (
+                parked_amb["disk"],
+                parked_amb["tx_b"]["backup_sha256"],
+                parked_amb["tx_b"]["backup_size"],
+            ) != (
+                before_amb["disk"],
+                before_amb["tx_b"]["backup_sha256"],
+                before_amb["tx_b"]["backup_size"],
+            ):
+                raise AssertionError("TxB LegacyAmbiguous xl.meta.bkp was modified or dropped during MRF replay")
+            for b_drv, p_drv in zip(before_restart_disk["drives"], parked_disk["drives"]):
+                if b_drv.get("tx_a") is not None and p_drv.get("tx_a") != b_drv.get("tx_a"):
+                    raise AssertionError(f"Existing TxA receipt on drive {b_drv['disk']} mutated during MRF replay")
 
             # Verify quiescence across backoff ticks.
             timeline = []
@@ -805,9 +866,9 @@ def exercise_local_rustfs(binary: Path) -> dict:
                     time.sleep(0.2)
 
             after_disk = inspect_9669_disk_trees(disks, BUCKET, OBJECT)
-            validate_9669_on_disk_preservation(before_disk, after_disk, require_tx_a=False)
+            validate_9669_on_disk_preservation(parked_disk, after_disk, require_tx_a=False)
 
-            events = _collect_all_log_events(root)
+            events = _collect_all_log_events(root, log_name="server-replay.log")
             validate_heal_storage_repair_op_logs(events, bucket=BUCKET, obj=OBJECT, version_id=None, expected_attempts=2)
             validate_scheduler_blocked_event(events, bucket=BUCKET, obj=OBJECT, version_id=None)
 
