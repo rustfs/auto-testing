@@ -358,7 +358,7 @@ def _make_handler(state: _MockS3State):
                         f"<CompleteMultipartUploadResult><Bucket>{bucket}</Bucket>"
                         f"<Key>{key}</Key><ETag>{etag}</ETag></CompleteMultipartUploadResult>"
                     ).encode()
-                    self._send(200, xml, {"Content-Type": "application/xml"})
+                    self._send(200, xml, {"Content-Type": "application/xml", "x-amz-version-id": vid})
                     return
 
                 self._xml_err(400, "InvalidRequest")
@@ -385,14 +385,20 @@ def _make_handler(state: _MockS3State):
                     self._send(404)
                     return
                 rec = hist[-1]
+                req_algo = self.headers.get("x-amz-server-side-encryption-customer-algorithm")
+                req_key = self.headers.get("x-amz-server-side-encryption-customer-key")
+                req_md5 = self.headers.get("x-amz-server-side-encryption-customer-key-md5")
+                has_ssec_hdrs = any((req_algo, req_key, req_md5))
                 if rec.get("ssec_md5"):
-                    req_md5 = self.headers.get("x-amz-server-side-encryption-customer-key-md5")
                     if not req_md5:
                         self._send(400)
                         return
                     if req_md5 != rec["ssec_md5"]:
                         self._send(403)
                         return
+                elif has_ssec_hdrs and state.defect != "ssec_on_unencrypted_200":
+                    self._send(400)
+                    return
                 body = rec["body"]
                 hdrs = {"ETag": rec["etag"], "Content-Length": str(len(body))}
                 if "partNumber" in q and rec.get("part_bodies"):
@@ -404,6 +410,8 @@ def _make_handler(state: _MockS3State):
                         ck = rec.get("part_checksums", {}).get(pnum)
                         if state.defect == "wrong_part_checksum" and rec.get("part_checksums"):
                             ck = "AAAAAAAAAAAAAAAAAAAAAA=="
+                        elif state.defect in ("omit_part_checksum", "omit_part1_checksum"):
+                            ck = None
                         if alg and ck:
                             hdrs[f"x-amz-checksum-{alg.lower()}"] = ck
                 hdrs.update(rec["meta"])
@@ -533,6 +541,8 @@ def _make_handler(state: _MockS3State):
                     for name, kind in page:
                         if kind == "prefix":
                             parts.append(f"<CommonPrefixes><Prefix>{name}</Prefix></CommonPrefixes>")
+                            if state.defect == "dup_common_prefix":
+                                parts.append(f"<CommonPrefixes><Prefix>{name}</Prefix></CommonPrefixes>")
                         else:
                             parts.append(f"<Contents><Key>{name}</Key><ETag>{state.objects[bucket][name][-1]['etag']}</ETag></Contents>")
                     parts.append("</ListBucketResult>")
@@ -595,14 +605,20 @@ def _make_handler(state: _MockS3State):
                 if not rec or rec["delete_marker"]:
                     self._xml_err(404, "NoSuchKey")
                     return
+                req_algo = self.headers.get("x-amz-server-side-encryption-customer-algorithm")
+                req_key = self.headers.get("x-amz-server-side-encryption-customer-key")
+                req_md5 = self.headers.get("x-amz-server-side-encryption-customer-key-md5")
+                has_ssec_hdrs = any((req_algo, req_key, req_md5))
                 if rec.get("ssec_md5") and state.defect != "ssec_keyless_get_200":
-                    req_md5 = self.headers.get("x-amz-server-side-encryption-customer-key-md5")
                     if not req_md5:
                         self._xml_err(400, "InvalidRequest", "missing SSE-C key")
                         return
                     if req_md5 != rec["ssec_md5"]:
                         self._xml_err(403, "AccessDenied", "SSE-C key mismatch")
                         return
+                elif not rec.get("ssec_md5") and has_ssec_hdrs and state.defect != "ssec_on_unencrypted_200":
+                    self._xml_err(400, "InvalidRequest", "object is not encrypted with SSE-C")
+                    return
                 hdrs = {"ETag": rec["etag"]}
                 hdrs.update(rec["meta"])
                 hdrs.update(self._cors_headers(bucket))
@@ -617,6 +633,8 @@ def _make_handler(state: _MockS3State):
                         ck = rec.get("part_checksums", {}).get(pnum)
                         if state.defect == "wrong_part_checksum" and rec.get("part_checksums"):
                             ck = "AAAAAAAAAAAAAAAAAAAAAA=="
+                        elif state.defect in ("omit_part_checksum", "omit_part2_checksum"):
+                            ck = None
                         if alg and ck:
                             hdrs[f"x-amz-checksum-{alg.lower()}"] = ck
                 rng_hdr = self.headers.get("Range")
@@ -771,6 +789,8 @@ class S3CompatRegressionsTest(unittest.TestCase):
             ("S3C-1421", "zero_byte_suffix_range_200"),
             ("S3C-1422", "ssec_mpu_keyless_complete_200"),
             ("S3C-1422", "wrong_part_checksum"),
+            ("S3C-1422", "omit_part1_checksum"),
+            ("S3C-1422", "omit_part2_checksum"),
             ("S3C-1422", "wrong_seam_range_bytes"),
             ("S3C-1422", "ssec_keyless_get_200"),
             ("S3C-1423", "dup_delete_returns_error"),

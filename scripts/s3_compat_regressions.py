@@ -1006,7 +1006,7 @@ def case_s3c_1422(ctx: S3CompatContext) -> dict[str, Any]:
             hp1 = client.request("HEAD", f"/{bucket}/{key_name}", query={"partNumber": "1"}, headers=read_hdrs)
             require_status(hp1, (200, 206), f"{algo} HEAD ?partNumber=1")
             got_ck1 = hp1.header(cksum_hdr)
-            if got_ck1 is not None and got_ck1 != ck1:
+            if got_ck1 is None or got_ck1 != ck1:
                 raise CaseFailed(f"{algo} HEAD ?partNumber=1 returned {cksum_hdr}={got_ck1!r}, expected {ck1!r}")
 
             gp2 = client.request("GET", f"/{bucket}/{key_name}", query={"partNumber": "2"}, headers=read_hdrs)
@@ -1014,7 +1014,7 @@ def case_s3c_1422(ctx: S3CompatContext) -> dict[str, Any]:
             if gp2.body != p2:
                 raise CaseFailed(f"{algo} GET ?partNumber=2 body mismatch: {len(gp2.body)}B vs {len(p2)}B")
             got_ck2 = gp2.header(cksum_hdr)
-            if got_ck2 is not None and got_ck2 != ck2:
+            if got_ck2 is None or got_ck2 != ck2:
                 raise CaseFailed(f"{algo} GET ?partNumber=2 returned {cksum_hdr}={got_ck2!r}, expected {ck2!r}")
 
             # Verify cross-part seam SSE-C Range GET (#10114/#10126).
@@ -1038,7 +1038,8 @@ def case_s3c_1422(ctx: S3CompatContext) -> dict[str, Any]:
                 raise CaseFailed(f"{algo} keyless GET of SSE-C MPU returned {keyless_get.status}")
             verified[algo] = {
                 "keyless_complete_status": keyless.status,
-                "part1_checksum_checked": got_ck1 == ck1 if got_ck1 is not None else "header-omitted",
+                "part1_checksum_checked": True,
+                "part2_checksum_checked": True,
                 "part2_bytes": len(gp2.body),
                 "seam_bytes": len(seam.body),
             }

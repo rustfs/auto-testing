@@ -245,6 +245,8 @@ class S3ReferenceModel:
                 return ssec_err
             if provided_md5 != rec.ssec_key_md5:
                 return OracleOutcome(status=403, error_code="AccessDenied")
+        elif ssec_key is not None or ssec_md5_override is not None:
+            return OracleOutcome(status=400, error_code="InvalidRequest")
 
         payload = rec.body
         part_cksum: str | None = None
@@ -385,6 +387,8 @@ class S3ReferenceModel:
                 return ssec_err
             if provided_md5 != up.ssec_key_md5:
                 return OracleOutcome(status=403, error_code="AccessDenied")
+        elif ssec_key is not None or ssec_md5_override is not None:
+            return OracleOutcome(status=400, error_code="InvalidRequest")
         computed: str | None = None
         if up.checksum_algo:
             computed = compute_checksum(up.checksum_algo, data)
@@ -668,15 +672,19 @@ def generate_op_trace(
         ops.append(S3Op("enable_versioning", {}))
 
     known_keys: list[str] = []
-    ssec_keys: dict[str, str] = {}
+    latest_ssec: dict[str, str | None] = {}
     version_syms: list[tuple[str, str]] = []
+    version_ssec: dict[tuple[str, str], str | None] = {}
     sym_seq = 0
     mpu_seq = 0
 
     # Ensure deterministic seed coverage of folded-prefix & 0B suffix range early.
-    ops.append(S3Op("put", {"key": "zero.bin", "size": 0, "seed": f"{seed}-z", "sym": f"v{sym_seq}"}))
+    zero_sym = f"v{sym_seq}"
+    ops.append(S3Op("put", {"key": "zero.bin", "size": 0, "seed": f"{seed}-z", "sym": zero_sym}))
     known_keys.append("zero.bin")
-    version_syms.append(("zero.bin", f"v{sym_seq}"))
+    latest_ssec["zero.bin"] = None
+    version_syms.append(("zero.bin", zero_sym))
+    version_ssec[("zero.bin", zero_sym)] = None
     sym_seq += 1
     ops.append(S3Op("get", {"key": "zero.bin", "range": "bytes=-1"}))
 
@@ -703,25 +711,33 @@ def generate_op_trace(
             )
             if key not in known_keys:
                 known_keys.append(key)
-            if ssec_seed:
-                ssec_keys[key] = ssec_seed
-            else:
-                ssec_keys.pop(key, None)
+            latest_ssec[key] = ssec_seed
             version_syms.append((key, sym))
+            version_ssec[(key, sym)] = ssec_seed
         elif choice in (3, 4):
             target_key = rng.choice(known_keys) if known_keys else key
             rng_header = rng.choice([None, "bytes=0-15", "bytes=-1", "bytes=-64", "bytes=999999-"])
-            use_wrong_key = rng.random() < 0.2
-            ssec_seed = ssec_keys.get(target_key)
-            if use_wrong_key and ssec_seed:
-                ssec_seed = f"{ssec_seed}-wrong"
-            elif rng.random() < 0.15 and target_key in ssec_keys:
-                ssec_seed = None  # missing customer key
             vid_sym = None
             if versioned and version_syms and rng.random() < 0.3:
                 cand = [vs for vs in version_syms if vs[0] == target_key]
                 if cand:
                     vid_sym = rng.choice(cand)[1]
+            if vid_sym is not None:
+                has_live_target = True
+                expected_ssec = version_ssec.get((target_key, vid_sym))
+            else:
+                has_live_target = target_key in latest_ssec
+                expected_ssec = latest_ssec.get(target_key)
+
+            use_wrong_key = rng.random() < 0.2
+            ssec_seed = expected_ssec
+            if expected_ssec is not None:
+                if use_wrong_key:
+                    ssec_seed = f"{expected_ssec}-wrong"
+                elif rng.random() < 0.15:
+                    ssec_seed = None  # missing customer key
+            elif has_live_target and rng.random() < 0.15:
+                ssec_seed = f"spurious-ssec-{seed}-{step}"  # SSE-C on unencrypted object -> 400 InvalidRequest
             ops.append(
                 S3Op(
                     "get",
@@ -736,6 +752,7 @@ def generate_op_trace(
         elif choice == 5:
             target_key = rng.choice(known_keys) if known_keys else key
             ops.append(S3Op("delete", {"key": target_key}))
+            latest_ssec.pop(target_key, None)
         elif choice == 6:
             batch_keys = [rng.choice(_KEY_POOL) for _ in range(rng.randint(2, 5))]
             # Inject duplicate + missing key
@@ -743,6 +760,8 @@ def generate_op_trace(
             batch_keys.append("non-existent-ephyra.txt")
             rng.shuffle(batch_keys)
             ops.append(S3Op("delete_batch", {"items": [[k, None] for k in batch_keys]}))
+            for k in batch_keys:
+                latest_ssec.pop(k, None)
         elif choice == 7:
             ops.append(
                 S3Op(
@@ -783,6 +802,9 @@ def generate_op_trace(
             )
             if mpu_key not in known_keys:
                 known_keys.append(mpu_key)
+            latest_ssec[mpu_key] = ssec_seed
+            version_syms.append((mpu_key, msym))
+            version_ssec[(mpu_key, msym)] = ssec_seed
         else:
             ops.append(
                 S3Op(
@@ -916,8 +938,9 @@ def execute_op_trace(
                 q = {"versionId": live_vid} if live_vid else None
                 resp = client.request("GET", f"/{bucket}/{key}", query=q, headers=hdrs)
                 if resp.status != o_res.status:
-                    # Allow 400 vs 403 equivalence on wrong/missing SSE-C customer key across S3 dialects.
-                    if not (o_res.status in (400, 403) and resp.status in (400, 403)):
+                    # Allow 400 vs 403 equivalence on wrong SSE-C customer key across S3 dialects;
+                    # missing SSE-C key or SSE-C on unencrypted objects must strictly return 400.
+                    if not (o_res.error_code == "AccessDenied" and ssec_key is not None and resp.status in (400, 403)):
                         raise CaseFailed(
                             f"step {step_idx} GET {key} (range={rng_hdr}): expected HTTP {o_res.status}, got {resp.status} ({resp.text()[:160]})"
                         )
@@ -984,7 +1007,7 @@ def execute_op_trace(
                             got_keys.append(k)
                     for cp in xml_find_all(root, "CommonPrefixes"):
                         cp_pfx = xml_find_text(cp, "Prefix")
-                        if cp_pfx is not None and cp_pfx not in got_cps:
+                        if cp_pfx is not None:
                             got_cps.append(cp_pfx)
                     trunc = (xml_find_text(root, "IsTruncated") or "").lower() == "true"
                     if not trunc:
@@ -1007,9 +1030,7 @@ def execute_op_trace(
                         continuation_token=o_tok,
                     )
                     exp_keys.extend(o_page.contents)
-                    for cp in o_page.common_prefixes:
-                        if cp not in exp_cps:
-                            exp_cps.append(cp)
+                    exp_cps.extend(o_page.common_prefixes)
                     if not o_page.is_truncated:
                         break
                     o_tok = o_page.next_continuation_token
@@ -1103,18 +1124,36 @@ def execute_op_trace(
                     raise CaseFailed(
                         f"step {step_idx} CompleteMultipartUpload expected {o_comp.status}, got {comp.status} ({comp.text()[:160]})"
                     )
+                live_vid = comp.header("x-amz-version-id")
+                if o_comp.version_id and "sym" in p:
+                    sym_to_oracle_vid[str(p["sym"])] = o_comp.version_id
+                    if live_vid:
+                        sym_to_live_vid[str(p["sym"])] = live_vid
 
-                # Verify partNumber=2 checksum & body
+                # Verify partNumber=1 HEAD checksum and partNumber=2 GET checksum & body unconditionally
+                read_hdrs = {"x-amz-checksum-mode": "ENABLED", **ssec_hdrs}
+                hp1 = pool.next_client().request(
+                    "HEAD",
+                    f"/{bucket}/{key}",
+                    query={"partNumber": "1"},
+                    headers=read_hdrs,
+                )
+                if hp1.status not in (200, 206):
+                    raise CaseFailed(f"step {step_idx} HEAD ?partNumber=1 mismatch (status={hp1.status})")
+                got_ck1 = hp1.header(ck_hdr)
+                if got_ck1 is None or got_ck1 != ck1:
+                    raise CaseFailed(f"step {step_idx} HEAD ?partNumber=1 checksum {got_ck1!r} != {ck1!r}")
+
                 gp2 = pool.next_client().request(
                     "GET",
                     f"/{bucket}/{key}",
                     query={"partNumber": "2"},
-                    headers={"x-amz-checksum-mode": "ENABLED", **ssec_hdrs},
+                    headers=read_hdrs,
                 )
                 if gp2.status not in (200, 206) or gp2.body != p2:
                     raise CaseFailed(f"step {step_idx} GET ?partNumber=2 mismatch (status={gp2.status})")
                 got_ck2 = gp2.header(ck_hdr)
-                if got_ck2 is not None and got_ck2 != ck2:
+                if got_ck2 is None or got_ck2 != ck2:
                     raise CaseFailed(f"step {step_idx} GET ?partNumber=2 checksum {got_ck2!r} != {ck2!r}")
 
                 # Cross-part seam Range GET
@@ -1158,6 +1197,8 @@ def run_perf_cliff_probe(
     max_ms_per_key: float | None = None,
 ) -> dict[str, Any]:
     """Measure deep-prefix + high-tombstone + tiny `max_keys` ListObjectsV2 `ms_per_returned_key`."""
+    if num_live_keys <= 0:
+        raise CaseFailed(f"perf-cliff requires num_live_keys > 0, got {num_live_keys}")
     bucket = unique_bucket("ephyra-perf")
     create_resp = pool.next_client(0).request("PUT", f"/{bucket}")
     if create_resp.status not in (200, 204):
@@ -1165,8 +1206,9 @@ def run_perf_cliff_probe(
 
     try:
         pct = max(0, min(90, tombstone_ratio_pct))
-        total_created = min(600, max(num_live_keys, (num_live_keys * 100) // max(1, 100 - pct)))
+        total_created = max(num_live_keys, min(600, (num_live_keys * 100) // max(1, 100 - pct)))
         tombstones = max(0, total_created - num_live_keys)
+        expected_live_keys = total_created - tombstones
         base_prefix = "".join(f"d{d}/" for d in range(prefix_depth))
         all_keys = [
             f"{base_prefix}f{i % max(1, fanout_dirs):02d}/k-{i:04d}"
@@ -1197,10 +1239,12 @@ def run_perf_cliff_probe(
 
         returned_keys = 0
         returned_prefixes = 0
+        seen_keys: list[str] = []
         pages = 0
         token: str | None = None
+        max_pages = max(250, total_created + 10)
         t0 = time.monotonic()
-        for _ in range(max(250, total_created + 10)):
+        for _ in range(max_pages):
             q: dict[str, str] = {"list-type": "2", "max-keys": str(max_keys)}
             if base_prefix:
                 q["prefix"] = base_prefix
@@ -1213,15 +1257,42 @@ def run_perf_cliff_probe(
             if lresp.status != 200:
                 raise CaseFailed(f"perf-cliff ListObjectsV2 failed: HTTP {lresp.status}")
             root = lresp.xml()
-            returned_keys += len(xml_find_all(root, "Contents"))
+            contents = xml_find_all(root, "Contents")
+            returned_keys += len(contents)
+            for item in contents:
+                k_text = xml_find_text(item, "Key")
+                if k_text is not None:
+                    seen_keys.append(k_text)
             returned_prefixes += len(xml_find_all(root, "CommonPrefixes"))
             if (xml_find_text(root, "IsTruncated") or "").lower() != "true":
                 break
             token = xml_find_text(root, "NextContinuationToken")
             if not token:
-                break
+                raise CaseFailed(
+                    f"perf-cliff ListObjectsV2 IsTruncated=true without NextContinuationToken on page {pages}"
+                )
+        else:
+            raise CaseFailed(f"perf-cliff ListObjectsV2 exceeded {max_pages}-page budget without completing")
         list_ms = (time.monotonic() - t0) * 1000.0
-        returned_total = max(1, returned_keys + returned_prefixes)
+        returned_total = returned_keys + returned_prefixes
+        if returned_total <= 0:
+            raise CaseFailed("perf-cliff ListObjectsV2 returned 0 total entries (returned_total <= 0)")
+        if not use_delimiter:
+            if returned_keys != expected_live_keys:
+                raise CaseFailed(
+                    f"perf-cliff ListObjectsV2 returned {returned_keys} live keys, expected {expected_live_keys}"
+                )
+            expected_sorted_keys = sorted(all_keys[tombstones:])
+            if seen_keys != expected_sorted_keys:
+                raise CaseFailed(
+                    f"perf-cliff ListObjectsV2 key set mismatch: got {len(seen_keys)} keys, expected {len(expected_sorted_keys)}"
+                )
+        else:
+            expected_prefixes = len({k[len(base_prefix) :].split("/", 1)[0] + "/" for k in all_keys[tombstones:]})
+            if returned_prefixes != expected_prefixes:
+                raise CaseFailed(
+                    f"perf-cliff ListObjectsV2 returned {returned_prefixes} prefixes, expected {expected_prefixes}"
+                )
         ms_per_returned_key = list_ms / float(returned_total)
 
         report = {

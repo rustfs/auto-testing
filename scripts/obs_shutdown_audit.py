@@ -28,6 +28,7 @@ import json
 import os
 from pathlib import Path
 import re
+import shlex
 import subprocess
 import sys
 import time
@@ -225,6 +226,36 @@ def classify_log_text(node: str, text: str) -> NodeLogClassification:
     return result
 
 
+_JOURNALCTL_RC_PREFIX = "__OBS_AUDIT_JOURNALCTL_RC__="
+_JOURNALCTL_RC_RE = re.compile(r"^__OBS_AUDIT_JOURNALCTL_RC__=(.+)$")
+
+
+def _parse_host_target(target: str) -> tuple[str | None, int | None]:
+    """Extract normalized (hostname, port) from URL, bare host, host:port, or IPv6 literal."""
+    raw = target.strip()
+    if not raw:
+        return None, None
+    if "://" not in raw:
+        # Handle unbracketed IPv6 literals such as "::1" alongside "[::1]:9000" and "node1:9000".
+        if raw.count(":") > 1 and not raw.startswith("["):
+            normalized = f"http://[{raw}]"
+        else:
+            normalized = f"http://{raw}"
+    else:
+        normalized = raw
+    try:
+        parsed = urllib.parse.urlsplit(normalized)
+        return parsed.hostname, parsed.port
+    except ValueError:
+        return None, None
+
+
+def _extract_hostname(target: str) -> str | None:
+    """Extract normalized hostname from a URL, bare host, host:port, or IPv6 target."""
+    hostname, _ = _parse_host_target(target)
+    return hostname
+
+
 def _ssh_fetch_node_logs_and_sysinfo(
     host: str,
     *,
@@ -235,14 +266,17 @@ def _ssh_fetch_node_logs_and_sysinfo(
     timeout: float,
 ) -> NodeLogClassification:
     """Fetch journalctl + rustfs FD/RSS metrics over SSH from a single storage node."""
-    # Allow host to be a URL (http://b601-n001:9000) or bare hostname (b601-n001).
-    hostname = urllib.parse.urlsplit(host).hostname if "://" in host else host.split(":")[0]
+    hostname = _extract_hostname(host)
     if not hostname:
         return NodeLogClassification(node=host, error=f"invalid node host: {host!r}")
+    if not unit or not unit.strip():
+        return NodeLogClassification(node=hostname, error="systemd unit must not be empty")
 
-    since_flag = f"--since {subprocess.list2cmdline([since])}" if since else "-n 2000"
+    quoted_unit = shlex.quote(unit)
+    since_flag = f"--since {shlex.quote(since)}" if since else "-n 2000"
     remote_cmd = (
-        f"journalctl -u {unit} --no-pager {since_flag} 2>&1; "
+        f"journalctl -u {quoted_unit} --no-pager {since_flag}; "
+        f'jrc=$?; printf "\\n{_JOURNALCTL_RC_PREFIX}%s\\n" "$jrc"; '
         "PID=$(pgrep -x rustfs | head -n1); "
         'if [ -n "$PID" ]; then '
         '  grep -E "^VmRSS:" "/proc/$PID/status" 2>/dev/null || true; '
@@ -268,10 +302,39 @@ def _ssh_fetch_node_logs_and_sysinfo(
     except (OSError, subprocess.TimeoutExpired) as exc:
         return NodeLogClassification(node=hostname, error=f"ssh failed: {exc}")
 
-    if proc.returncode != 0 and not proc.stdout:
-        return NodeLogClassification(node=hostname, error=f"ssh exit {proc.returncode}: {proc.stderr.strip()[:200]}")
+    if proc.returncode != 0:
+        detail = (proc.stderr or proc.stdout).strip()[:200]
+        return NodeLogClassification(node=hostname, error=f"ssh exit {proc.returncode}: {detail}")
 
-    return classify_log_text(hostname, proc.stdout)
+    jrc: int | None = None
+    cleaned_lines: list[str] = []
+    for line in proc.stdout.splitlines():
+        m = _JOURNALCTL_RC_RE.match(line.strip())
+        if m:
+            try:
+                jrc = int(m.group(1).strip())
+            except ValueError:
+                return NodeLogClassification(
+                    node=hostname,
+                    error=f"invalid journalctl exit marker {m.group(1)!r}",
+                )
+            continue
+        cleaned_lines.append(line)
+
+    if jrc is None:
+        detail = proc.stderr.strip()[:200]
+        return NodeLogClassification(
+            node=hostname,
+            error=f"journalctl exit marker missing{': ' + detail if detail else ''}",
+        )
+    if jrc != 0:
+        detail = (proc.stderr or "\n".join(cleaned_lines)).strip()[:200]
+        return NodeLogClassification(
+            node=hostname,
+            error=f"journalctl exit {jrc}{': ' + detail if detail else ''}",
+        )
+
+    return classify_log_text(hostname, "\n".join(cleaned_lines))
 
 
 def audit_logs_parallel(
@@ -420,8 +483,28 @@ def run_degraded_delete_marker_heal(
     if effective_cap < 1:
         raise CaseFailed(f"max_workers must be >= 1, got {effective_cap}")
 
-    fault_set = {urllib.parse.urlsplit(n).hostname or n for n in fault_nodes}
-    healthy_clients = [c for c in clients if c.hostname not in fault_set] or [clients[0]]
+    normalized_fault_nodes = [str(n).strip() for n in fault_nodes if str(n).strip()]
+    has_cmd_fault = bool(normalized_fault_nodes and stop_cmd and stop_cmd.strip())
+    if fault_hook is None and not has_cmd_fault:
+        raise CaseFailed(
+            "degraded-delete-marker-heal requires fault_hook or both --fault-nodes and --stop-cmd"
+        )
+
+    fault_set: set[str] = set()
+    fault_hostports: set[tuple[str, int]] = set()
+    for raw_node in normalized_fault_nodes:
+        host, port = _parse_host_target(raw_node)
+        if not host:
+            raise CaseFailed(f"invalid fault node target: {raw_node!r}")
+        fault_set.add(host)
+        if port is not None:
+            fault_hostports.add((host, port))
+
+    healthy_clients = [c for c in clients if c.hostname not in fault_set]
+    if not healthy_clients and fault_hostports:
+        healthy_clients = [c for c in clients if (c.hostname, c.port) not in fault_hostports]
+    if not healthy_clients:
+        healthy_clients = [clients[0]]
     writer = healthy_clients[0]
 
     bucket = unique_bucket("dm-heal")
@@ -457,12 +540,16 @@ def run_degraded_delete_marker_heal(
         # Stop/isolate target fault node(s)
         stopped = False
         if fault_hook is not None:
-            fault_hook(True, list(fault_nodes))
+            fault_hook(True, list(normalized_fault_nodes))
             stopped = True
-        elif fault_nodes and stop_cmd:
-            for node in fault_nodes:
+        elif normalized_fault_nodes and stop_cmd and stop_cmd.strip():
+            for node in normalized_fault_nodes:
                 _run_hook_command(stop_cmd, node)
             stopped = True
+        else:
+            raise CaseFailed(
+                "degraded-delete-marker-heal requires fault_hook or both --fault-nodes and --stop-cmd"
+            )
 
         try:
             # During degraded state: write degraded object and create DeleteMarker on target.bin
@@ -480,9 +567,9 @@ def run_degraded_delete_marker_heal(
         finally:
             if stopped:
                 if fault_hook is not None:
-                    fault_hook(False, list(fault_nodes))
+                    fault_hook(False, list(normalized_fault_nodes))
                 elif start_cmd:
-                    for node in fault_nodes:
+                    for node in normalized_fault_nodes:
                         _run_hook_command(start_cmd, node)
 
         # Wait for all endpoints to report ready after rejoin (bounded poll)
@@ -546,7 +633,7 @@ def run_degraded_delete_marker_heal(
             "status": "PASS",
             "bucket": bucket,
             "endpoints_verified": len(verified_endpoints),
-            "fault_nodes": list(fault_nodes),
+            "fault_nodes": list(normalized_fault_nodes),
             "v1_id": v1_id,
             "delete_marker_id": dm_id,
         }
