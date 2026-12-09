@@ -1175,9 +1175,11 @@ def run_perf_cliff_probe(
 
         payload = b"x" * 64
         for idx, k in enumerate(all_keys):
-            put = pool.next_client(idx).request("PUT", f"/{bucket}/{k}", body=payload)
+            cli = pool.next_client(idx)
+            put = cli.request("PUT", f"/{bucket}/{k}", body=payload)
             if put.status not in (200, 204):
-                raise CaseFailed(f"perf-cliff seed PUT {k} failed: HTTP {put.status}")
+                snippet = put.body.decode("utf-8", "replace").strip().replace("\n", " ")[:240]
+                raise CaseFailed(f"perf-cliff seed PUT {k} on {cli.endpoint} failed: HTTP {put.status} ({snippet})")
 
         if tombstones > 0:
             del_items = [(k, None) for k in all_keys[:tombstones]]
