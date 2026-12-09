@@ -42,6 +42,21 @@ class HostExpansionTests(unittest.TestCase):
         self.assertEqual(hosts[99], "http://b601-n100:9000")
         self.assertEqual(hosts[-1], "http://b601-n128:9000")
 
+    def test_expand_256_node_pattern(self) -> None:
+        hosts = expand_host_pattern("http://n{001...256}:9000")
+        self.assertEqual(len(hosts), 256)
+        self.assertEqual(len(set(hosts)), 256)
+        self.assertEqual(hosts[0], "http://n001:9000")
+        self.assertEqual(hosts[99], "http://n100:9000")
+        self.assertEqual(hosts[127], "http://n128:9000")
+        self.assertEqual(hosts[-1], "http://n256:9000")
+
+        bare = expand_host_pattern("n{001...256}")
+        self.assertEqual(len(bare), 256)
+        self.assertEqual(len(set(bare)), 256)
+        self.assertEqual(bare[0], "n001")
+        self.assertEqual(bare[-1], "n256")
+
     def test_resolve_endpoints_dedup_and_nested_braces(self) -> None:
         urls = resolve_endpoints(
             ["http://n001:9000, http://n002:9000"],
@@ -376,6 +391,88 @@ class ObsShutdownAuditTests(unittest.TestCase):
         self.assertEqual(fail_report["compression_lock_timeouts"], 1)
         self.assertEqual(fail_report["namespace_lock_quorum_errors"], 1)
         self.assertEqual(len(fail_report["violations"]), 1)
+
+    def test_multipool_presets_and_256_node_1024_drive_parallel_audit(self) -> None:
+        exp_32 = obs_audit.expand_multipool_preset("32x2_expand", host_prefix="b701-n")
+        self.assertEqual(exp_32.topology, "32x2+32x2+64x2")
+        self.assertEqual(exp_32.nodes_count, 128)
+        self.assertEqual(exp_32.total_drives, 256)
+        self.assertEqual([p.nodes_count for p in exp_32.pools], [32, 32, 64])
+
+        exp_128x4 = obs_audit.expand_multipool_preset("128x4", host_prefix="b701-n")
+        self.assertEqual(exp_128x4.nodes_count, 128)
+        self.assertEqual(exp_128x4.total_drives, 512)
+
+        exp_64_expand = obs_audit.expand_multipool_preset("64x2_expand")
+        self.assertEqual(exp_64_expand.topology, "64x2+64x2+128x2")
+        self.assertEqual(exp_64_expand.nodes_count, 256)
+        self.assertEqual(exp_64_expand.total_drives, 512)
+        self.assertEqual([p.nodes_count for p in exp_64_expand.pools], [64, 64, 128])
+        self.assertEqual(exp_64_expand.pools[0].nodes[0], "n001")
+        self.assertEqual(exp_64_expand.pools[1].nodes[0], "n065")
+        self.assertEqual(exp_64_expand.pools[2].nodes[0], "n129")
+        self.assertEqual(exp_64_expand.pools[2].nodes[-1], "n256")
+        self.assertEqual(len(set(exp_64_expand.hosts)), 256)
+
+        exp_256x2 = obs_audit.expand_multipool_preset("256x2")
+        self.assertEqual(exp_256x2.nodes_count, 256)
+        self.assertEqual(exp_256x2.total_drives, 512)
+
+        exp_256x4 = obs_audit.expand_multipool_preset("256x4", host_prefix="b702-n")
+        self.assertEqual(exp_256x4.topology, "256x4")
+        self.assertEqual(exp_256x4.nodes_count, 256)
+        self.assertEqual(exp_256x4.total_drives, 1024)
+        self.assertEqual(exp_256x4.hosts[0], "b702-n001")
+        self.assertEqual(exp_256x4.hosts[-1], "b702-n256")
+        self.assertEqual(len(set(exp_256x4.hosts)), 256)
+
+        args = obs_audit.parse_args(
+            ["--mode", "audit-logs", "--topology-preset", "256x4", "--host-prefix", "b702-n"]
+        )
+        self.assertEqual(args.workers, 96)
+        self.assertEqual(args.topology_preset, "256x4")
+        self.assertEqual(args.host_prefix, "b702-n")
+
+        with self.assertRaises(CaseFailed):
+            obs_audit.expand_multipool_preset("unknown-preset")
+
+        def fake_256_clean_fetcher(node: str) -> obs_audit.NodeLogClassification:
+            idx = int(node.split("-n")[1])
+            return obs_audit.classify_log_text(
+                node,
+                f'{{"body":"graceful shutdown complete","attributes":{{"open_fds":{400 + idx},"rss_mib":{300.0 + idx}}}}}',
+            )
+
+        clean_256 = obs_audit.audit_logs_parallel(exp_256x4.hosts, fetcher=fake_256_clean_fetcher)
+        self.assertEqual(clean_256["status"], "PASS")
+        self.assertEqual(clean_256["nodes_audited"], 256)
+        self.assertEqual(clean_256["workers_used"], 96)
+        self.assertEqual(clean_256["compression_lock_timeouts"], 0)
+        self.assertEqual(clean_256["namespace_lock_quorum_errors"], 0)
+        self.assertEqual(clean_256["panic_or_oom_count"], 0)
+        self.assertEqual(clean_256["fd_min"], 401)
+        self.assertEqual(clean_256["fd_max"], 656)
+        self.assertEqual(clean_256["rss_mib_min"], 301.0)
+        self.assertEqual(clean_256["rss_mib_max"], 556.0)
+
+        injected_lock_log = (
+            "Dec 09 07:12:04 b702-n193 rustfs[4321]: ERROR Failed to persist compression total to backend: "
+            "Lock error: Lock acquisition timeout for resource '.rustfs.sys/buckets/.compression.json@latest' after 8s\n"
+            "VmRSS: 524288 kB\nopen_fds=620\n"
+        )
+
+        def fake_256_lock_timeout_fetcher(node: str) -> obs_audit.NodeLogClassification:
+            if node == "b702-n193":
+                return obs_audit.classify_log_text(node, injected_lock_log)
+            return fake_256_clean_fetcher(node)
+
+        fail_256 = obs_audit.audit_logs_parallel(exp_256x4.hosts, fetcher=fake_256_lock_timeout_fetcher)
+        self.assertEqual(fail_256["status"], "FAIL")
+        self.assertEqual(fail_256["nodes_audited"], 256)
+        self.assertEqual(fail_256["workers_used"], 96)
+        self.assertEqual(fail_256["compression_lock_timeouts"], 1)
+        self.assertEqual(len(fail_256["violations"]), 1)
+        self.assertEqual(fail_256["violations"][0]["node"], "b702-n193")
 
     def test_degraded_delete_marker_heal_against_multi_endpoint_stub(self) -> None:
         state = _MockS3State()

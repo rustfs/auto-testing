@@ -1,20 +1,22 @@
 #!/usr/bin/env python3
-"""128-node parallel observability shutdown audit & degraded DeleteMarker heal gate.
+"""128- and 256-node (up to 1,024-drive) parallel observability shutdown audit & degraded DeleteMarker heal gate.
 
 Zero external pip dependencies (Python 3 stdlib + ``scripts/lib/s3_sigv4.py``).
 
 Modes:
 - `audit-logs`:
-  Expands 1..128+ node lists/brace patterns (`b601-n{001...128}`) and uses
-  `ThreadPoolExecutor(max_workers=64)` to scan `journalctl -u rustfs` (via SSH),
-  local log files, or OTLP JSONL exports in parallel (<10s for 128 nodes).
+  Expands 1..256+ node lists, brace patterns (`b702-n{001...256}`), or built-in
+  multi-pool `--topology-preset` layouts (`32x2_expand`, `128x4`, `64x2_expand`,
+  `256x2`, `256x4`) and uses `ThreadPoolExecutor(max_workers=96)` by default to
+  scan `journalctl -u rustfs` (via SSH), local log files, or OTLP JSONL exports
+  in parallel across 128- and 256-node / 1,024-drive clusters.
   Asserts 0 occurrences of `.compression.json` lock acquisition timeouts or
   `NamespaceLockQuorumUnavailable` (`BUG-NEW-2`), and aggregates process FD and
   RSS memory min/max across all audited nodes.
 - `degraded-delete-marker-heal`:
   Exercises pre/during/post degraded-node versioned `DeleteMarker` writes and
-  rejoin heal verification (`#10106`) across multi-node endpoints (up to 128 nodes
-  verified in parallel).
+  rejoin heal verification (`#10106`) across multi-node endpoints (up to 256+
+  nodes verified in parallel).
 """
 
 from __future__ import annotations
@@ -48,6 +50,100 @@ from scripts.lib.s3_sigv4 import (
     xml_find_all,
     xml_find_text,
 )
+
+
+DEFAULT_MAX_WORKERS = 96
+
+# Built-in 128- and 256-node (up to 1,024-drive) topology presets mapped to
+# ordered (nodes_in_pool, drives_per_node) pool definitions.
+TOPOLOGY_PRESETS: dict[str, tuple[tuple[int, int], ...]] = {
+    "32x2_expand": ((32, 2), (32, 2), (64, 2)),
+    "128x4": ((128, 4),),
+    "64x2_expand": ((64, 2), (64, 2), (128, 2)),
+    "256x2": ((256, 2),),
+    "256x4": ((256, 4),),
+}
+
+
+@dataclass(frozen=True)
+class PoolTopologySlice:
+    """Single server pool slice inside an expanded multi-pool topology preset."""
+
+    pool_index: int
+    nodes_count: int
+    drives_per_node: int
+    total_drives: int
+    nodes: tuple[str, ...]
+
+
+@dataclass(frozen=True)
+class MultipoolPresetExpansion:
+    """Expanded node and drive layout for a named multi-pool topology preset."""
+
+    preset: str
+    topology: str
+    host_prefix: str
+    nodes_count: int
+    total_drives: int
+    pools: tuple[PoolTopologySlice, ...]
+    hosts: tuple[str, ...]
+
+
+def expand_multipool_preset(
+    preset: str,
+    *,
+    host_prefix: str = "n",
+    scheme: str | None = None,
+    port: int | None = None,
+) -> MultipoolPresetExpansion:
+    """Expand a named 128- or 256-node cluster topology preset into host/endpoint targets."""
+    pool_defs = TOPOLOGY_PRESETS.get(preset)
+    if pool_defs is None:
+        supported = ", ".join(TOPOLOGY_PRESETS)
+        raise CaseFailed(f"unknown topology preset {preset!r}; expected one of: {supported}")
+    prefix = host_prefix.strip()
+    if not prefix:
+        raise CaseFailed("host_prefix must be a non-empty string")
+
+    total_nodes = sum(nodes_in_pool for nodes_in_pool, _ in pool_defs)
+    width = max(3, len(str(total_nodes)))
+    base_hosts = expand_host_pattern(f"{prefix}{{{1:0{width}d}...{total_nodes:0{width}d}}}")
+
+    formatted_hosts: list[str] = []
+    for raw_host in base_hosts:
+        target = raw_host
+        if scheme and "://" not in target:
+            target = f"{scheme}://{target}"
+        if port is not None and ":" not in target.split("://")[-1]:
+            target = f"{target}:{port}"
+        formatted_hosts.append(target)
+
+    pools: list[PoolTopologySlice] = []
+    offset = 0
+    for idx, (nodes_in_pool, drives_per_node) in enumerate(pool_defs, start=1):
+        pool_hosts = tuple(formatted_hosts[offset : offset + nodes_in_pool])
+        offset += nodes_in_pool
+        pools.append(
+            PoolTopologySlice(
+                pool_index=idx,
+                nodes_count=nodes_in_pool,
+                drives_per_node=drives_per_node,
+                total_drives=nodes_in_pool * drives_per_node,
+                nodes=pool_hosts,
+            )
+        )
+
+    topology = "+".join(f"{n}x{d}" for n, d in pool_defs)
+    total_drives = sum(p.total_drives for p in pools)
+    return MultipoolPresetExpansion(
+        preset=preset,
+        topology=topology,
+        host_prefix=prefix,
+        nodes_count=total_nodes,
+        total_drives=total_drives,
+        pools=tuple(pools),
+        hosts=tuple(formatted_hosts),
+    )
 
 
 _COMPRESSION_LOCK_RE = re.compile(
@@ -182,14 +278,17 @@ def audit_logs_parallel(
     nodes: Sequence[str],
     *,
     fetcher: Callable[[str], NodeLogClassification],
-    max_workers: int = 64,
+    max_workers: int | None = DEFAULT_MAX_WORKERS,
     fail_on_ssh_error: bool = True,
 ) -> dict[str, Any]:
-    """Audit logs across 1..128+ nodes in parallel using ThreadPoolExecutor(max_workers=64)."""
+    """Audit logs across 1..256+ nodes in parallel using ThreadPoolExecutor(max_workers=96 by default)."""
     if not nodes:
         raise CaseFailed("audit-logs requires at least one node or log input")
+    effective_cap = DEFAULT_MAX_WORKERS if max_workers is None else max_workers
+    if effective_cap < 1:
+        raise CaseFailed(f"max_workers must be >= 1, got {effective_cap}")
     t0 = time.monotonic()
-    workers = max(1, min(max_workers, len(nodes)))
+    workers = max(1, min(effective_cap, len(nodes)))
     results: list[NodeLogClassification] = []
 
     with ThreadPoolExecutor(max_workers=workers) as pool:
@@ -311,12 +410,15 @@ def run_degraded_delete_marker_heal(
     stop_cmd: str | None = None,
     start_cmd: str | None = None,
     rejoin_wait_secs: float = 20.0,
-    max_workers: int = 64,
+    max_workers: int | None = DEFAULT_MAX_WORKERS,
     fault_hook: Callable[[bool, Sequence[str]], None] | None = None,
 ) -> dict[str, Any]:
     """Verify versioned DeleteMarker durability and heal across node stop + rejoin (#10106)."""
     if not clients:
         raise CaseFailed("degraded-delete-marker-heal requires at least one S3 endpoint")
+    effective_cap = DEFAULT_MAX_WORKERS if max_workers is None else max_workers
+    if effective_cap < 1:
+        raise CaseFailed(f"max_workers must be >= 1, got {effective_cap}")
 
     fault_set = {urllib.parse.urlsplit(n).hostname or n for n in fault_nodes}
     healthy_clients = [c for c in clients if c.hostname not in fault_set] or [clients[0]]
@@ -400,7 +502,7 @@ def run_degraded_delete_marker_heal(
                 if pending:
                     time.sleep(0.25)
 
-        # Verify across ALL endpoints (up to 128 nodes) in parallel
+        # Verify across ALL endpoints (up to 256+ nodes) in parallel
         def _verify_endpoint(c: SigV4Client) -> str:
             r_latest = c.request("GET", f"/{bucket}/target.bin")
             if r_latest.status != 404:
@@ -433,7 +535,7 @@ def run_degraded_delete_marker_heal(
                 raise CaseFailed(f"{c.endpoint} post-rejoin ListObjectsV2 got {live_keys}, expected ['degraded.bin', 'keep.bin']")
             return c.endpoint
 
-        workers = max(1, min(max_workers, len(clients)))
+        workers = max(1, min(effective_cap, len(clients)))
         verified_endpoints: list[str] = []
         with ThreadPoolExecutor(max_workers=workers) as pool:
             futs = [pool.submit(_verify_endpoint, c) for c in clients]
@@ -458,12 +560,42 @@ def run_degraded_delete_marker_heal(
 
 
 def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
-    parser = argparse.ArgumentParser(description="128-node parallel observability shutdown & degraded DeleteMarker heal audit")
+    parser = argparse.ArgumentParser(
+        description="128- and 256-node (up to 1,024-drive) parallel observability shutdown & degraded DeleteMarker heal audit"
+    )
     parser.add_argument("--mode", choices=("audit-logs", "degraded-delete-marker-heal"), required=True)
-    parser.add_argument("--nodes", action="append", default=[], help="Comma-separated hostnames or brace patterns e.g. b601-n{001...128}")
+    parser.add_argument("--nodes", action="append", default=[], help="Comma-separated hostnames or brace patterns e.g. b702-n{001...256}")
     parser.add_argument("--endpoints", action="append", default=[], help="Comma-separated endpoint URLs")
-    parser.add_argument("--host-pattern", action="append", default=[], help="Brace pattern e.g. http://b601-n{001...128}:9000")
-    parser.add_argument("--workers", type=int, default=64, help="ThreadPoolExecutor max_workers (default 64)")
+    parser.add_argument("--host-pattern", action="append", default=[], help="Brace pattern e.g. http://b702-n{001...256}:9000")
+    parser.add_argument(
+        "--topology-preset",
+        choices=tuple(TOPOLOGY_PRESETS.keys()),
+        default=None,
+        help="Built-in 128- or 256-node topology preset (32x2_expand, 128x4, 64x2_expand, 256x2, 256x4)",
+    )
+    parser.add_argument(
+        "--host-prefix",
+        default="n",
+        help="Hostname prefix used with --topology-preset (e.g. b702-n -> b702-n001..b702-n256; default: n)",
+    )
+    parser.add_argument(
+        "--preset-scheme",
+        choices=("http", "https"),
+        default="http",
+        help="URL scheme used when expanding --topology-preset for S3 endpoint verification (default: http)",
+    )
+    parser.add_argument(
+        "--preset-port",
+        type=int,
+        default=9000,
+        help="S3 port used when expanding --topology-preset for S3 endpoint verification (default: 9000)",
+    )
+    parser.add_argument(
+        "--workers",
+        type=int,
+        default=DEFAULT_MAX_WORKERS,
+        help=f"ThreadPoolExecutor max_workers (default {DEFAULT_MAX_WORKERS})",
+    )
     # audit-logs options
     parser.add_argument("--ssh-user", default=os.environ.get("RUSTFS_SSH_USER", "root"))
     parser.add_argument("--ssh-port", type=int, default=int(os.environ.get("RUSTFS_SSH_PORT", "22")))
@@ -491,6 +623,11 @@ def main(argv: Sequence[str] | None = None) -> int:
     args = parse_args(argv)
     try:
         if args.mode == "audit-logs":
+            preset_spec = (
+                expand_multipool_preset(args.topology_preset, host_prefix=args.host_prefix)
+                if args.topology_preset
+                else None
+            )
             if args.otlp_jsonl is not None:
                 by_node = _load_otlp_jsonl_by_node(args.otlp_jsonl)
                 report = audit_logs_parallel(
@@ -506,9 +643,13 @@ def main(argv: Sequence[str] | None = None) -> int:
                     max_workers=args.workers,
                 )
             else:
-                targets = resolve_endpoints(args.nodes, args.host_pattern or args.endpoints, default=None)
+                explicit_targets = resolve_endpoints(args.nodes, args.host_pattern or args.endpoints, default=None)
+                preset_hosts = list(preset_spec.hosts) if preset_spec is not None else []
+                targets = resolve_endpoints(explicit_targets, preset_hosts, default=None)
                 if not targets:
-                    raise CaseFailed("audit-logs requires --nodes, --host-pattern, --log-files, or --otlp-jsonl")
+                    raise CaseFailed(
+                        "audit-logs requires --nodes, --host-pattern, --topology-preset, --log-files, or --otlp-jsonl"
+                    )
                 report = audit_logs_parallel(
                     targets,
                     fetcher=lambda host: _ssh_fetch_node_logs_and_sysinfo(
@@ -522,6 +663,10 @@ def main(argv: Sequence[str] | None = None) -> int:
                     max_workers=args.workers,
                     fail_on_ssh_error=not args.allow_ssh_errors,
                 )
+            if preset_spec is not None:
+                report["topology_preset"] = preset_spec.preset
+                report["topology"] = preset_spec.topology
+                report["expected_drives"] = preset_spec.total_drives
             if args.json_out:
                 args.json_out.parent.mkdir(parents=True, exist_ok=True)
                 args.json_out.write_text(json.dumps(report, indent=2) + "\n", encoding="utf-8")
@@ -529,9 +674,20 @@ def main(argv: Sequence[str] | None = None) -> int:
             return 0 if report["status"] == "PASS" else 1
 
         # mode == degraded-delete-marker-heal
+        preset_spec = (
+            expand_multipool_preset(
+                args.topology_preset,
+                host_prefix=args.host_prefix,
+                scheme=args.preset_scheme,
+                port=args.preset_port,
+            )
+            if args.topology_preset
+            else None
+        )
+        preset_endpoints = list(preset_spec.hosts) if preset_spec is not None else []
         ep_urls = resolve_endpoints(
             args.endpoints,
-            args.host_pattern,
+            [*args.host_pattern, *preset_endpoints],
             default=os.environ.get("RUSTFS_ENDPOINT", "http://127.0.0.1:9000"),
         )
         clients = [
@@ -555,6 +711,10 @@ def main(argv: Sequence[str] | None = None) -> int:
             rejoin_wait_secs=args.rejoin_wait_secs,
             max_workers=args.workers,
         )
+        if preset_spec is not None:
+            report["topology_preset"] = preset_spec.preset
+            report["topology"] = preset_spec.topology
+            report["expected_drives"] = preset_spec.total_drives
         if args.json_out:
             args.json_out.parent.mkdir(parents=True, exist_ok=True)
             args.json_out.write_text(json.dumps(report, indent=2) + "\n", encoding="utf-8")
