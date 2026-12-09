@@ -5,6 +5,7 @@ from __future__ import annotations
 import base64
 from contextlib import ExitStack, contextmanager
 from datetime import datetime
+import http.client
 from importlib.resources import as_file, files
 import json
 import os
@@ -459,7 +460,7 @@ class DeploymentRunner:
     def available_disks(self, instance_id: str | None = None, *, expected_disks: int | None = None):
         target = instance_id or self.instance
         disks_expected = self.disks_per_node if expected_disks is None else expected_disks
-        rows = self.life.disks(InstanceId=target)
+        rows = self.life.disks(InstanceId=target, PageSize=100)
         self.life.record_disks(rows)
         system = [disk for disk in rows if disk.get("Type") == "system"]
         data = [disk for disk in rows if disk.get("Type") == "data"]
@@ -787,7 +788,7 @@ class DeploymentRunner:
                 try:
                     with opener.open(ep + health_path, timeout=3) as response:
                         return response.status == 200
-                except OSError:
+                except (OSError, http.client.HTTPException):
                     return False
 
             wait_for(healthy, self.remaining(120), f"RustFS readiness ({health_path}) on {handle['meta']['name']}")
@@ -1343,7 +1344,7 @@ class DeploymentRunner:
             try:
                 with opener.open(endpoint + "/minio/health/live", timeout=3) as response:
                     return response.status == 200
-            except OSError:
+            except (OSError, http.client.HTTPException):
                 return False
 
         wait_for(healthy, self.remaining(90), "RustFS health")

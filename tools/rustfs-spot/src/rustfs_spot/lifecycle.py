@@ -703,7 +703,7 @@ class Lifecycle:
             for row in rows:
                 iid = self.owned("instance", row)
                 present_ids.append(iid)
-                self.record_disks(self.disks(InstanceId=iid))
+                self.record_disks(self.disks(InstanceId=iid, PageSize=100))
             for start in range(0, len(present_ids), 100):
                 batch = present_ids[start : start + 100]
                 params = {f"InstanceId.{idx}": iid for idx, iid in enumerate(batch, 1)}
@@ -875,13 +875,26 @@ class Lifecycle:
                         return
                     discovered = self.discover_instances()
                     merged = list(dict.fromkeys([*self.instance_ids(), *discovered]))
-                    if not merged and (instance_intent.get("state") == "pending" or any_pool_pending):
-                        found = wait_for(
-                            lambda: self.discover_instances() or None,
-                            20,
-                            "recovery of uncertain instance creation",
-                        )
-                        merged = list(dict.fromkeys(found))
+                    if len(merged) < expected_instances and (
+                        instance_intent.get("state") == "pending" or any_pool_pending
+                    ):
+                        def probe_remaining() -> list[str] | None:
+                            current = list(dict.fromkeys([*merged, *self.discover_instances()]))
+                            if len(current) > len(merged):
+                                merged[:] = current
+                            if len(merged) >= expected_instances:
+                                return list(merged)
+                            return None
+
+                        try:
+                            merged = wait_for(
+                                probe_remaining,
+                                20,
+                                "recovery of uncertain instance creation",
+                            )
+                        except TimeoutError:
+                            if not merged:
+                                raise
                     if merged:
                         self.resources["instances"] = merged
                         self.resources["instance"] = merged[0]

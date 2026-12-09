@@ -5,6 +5,7 @@ from __future__ import annotations
 import argparse
 from contextlib import ExitStack, contextmanager
 from decimal import Decimal
+import http.client
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import io
 import json
@@ -1461,6 +1462,290 @@ class MultiPoolLifecycleAndStagedExpansionTests(unittest.TestCase):
         self.assertEqual(len(dispatched), 1)
         self.assertEqual(len(dispatched[0][0]), 6)
         self.assertTrue(result["cleanup_verified"])
+
+    def test_available_disks_passes_page_size_100_for_16_disk_node(self):
+        run_id = "rustfs-spot-20261209-103000-disks16node"
+        instance_id = "i-p0n01"
+        disk_calls: list[dict] = []
+        all_disks = [
+            {
+                "DiskId": "d-sys00",
+                "DiskName": f"{run_id}-p0-system",
+                "InstanceId": instance_id,
+                "Type": "system",
+                "Status": "InUse",
+                "DeleteWithInstance": True,
+                "Tags": {"Tag": [{"TagKey": RUN_ID_TAG_KEY, "TagValue": run_id}]},
+            }
+        ]
+        for idx in range(1, 17):
+            all_disks.append(
+                {
+                    "DiskId": f"d-data{idx:02d}",
+                    "DiskName": f"{run_id}-p0-data{idx}",
+                    "InstanceId": instance_id,
+                    "Device": f"/dev/vd{chr(ord('a') + idx)}",
+                    "Type": "data",
+                    "Status": "InUse",
+                    "DeleteWithInstance": True,
+                    "Tags": {"Tag": [{"TagKey": RUN_ID_TAG_KEY, "TagValue": run_id}]},
+                }
+            )
+
+        class DefaultPageSizeTenAPI:
+            profile = "rustfs-spot"
+
+            def query(self, service: str, operation: str, region: str | None = None, **params) -> dict:
+                if operation != "DescribeDisks":
+                    raise AssertionError(f"Unexpected call: {service} {operation}")
+                disk_calls.append(dict(params))
+                # Emulate Aliyun ECS default PageSize=10 when PageSize is omitted.
+                page_size = int(params.get("PageSize", 10))
+                page_num = int(params.get("PageNumber", 1))
+                rows = [d for d in all_disks if d.get("InstanceId") == params.get("InstanceId")]
+                start = (page_num - 1) * page_size
+                return {"Disks": {"Disk": rows[start : start + page_size]}, "TotalCount": len(rows)}
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            journal = Journal(
+                root,
+                {
+                    "schema": 1,
+                    "run_id": run_id,
+                    "region": REGION,
+                    "zone": ZONE,
+                    "node_count": 1,
+                    "disks_per_node": 16,
+                    "pool_count": 1,
+                    "pools": [{"pool_index": 0, "nodes": 1, "disks_per_node": 16}],
+                    "resources": {"instance": instance_id, "instances": [instance_id]},
+                    "creation": {},
+                    "cleanup": {},
+                },
+            )
+            life = Lifecycle(DefaultPageSizeTenAPI(), journal)
+            runner = DeploymentRunner(
+                life,
+                argparse.Namespace(region=REGION, zone=ZONE, suite="scanner"),
+                Disk("cloud_essd", 20, "PL0"),
+                root,
+                {},
+                {},
+                time.monotonic() + 600,
+            )
+            mapping = runner.available_disks(instance_id, expected_disks=16)
+
+        self.assertIsNotNone(mapping)
+        self.assertEqual(len(mapping), 16)
+        self.assertEqual(len(disk_calls), 1)
+        self.assertEqual(disk_calls[0]["InstanceId"], instance_id)
+        self.assertEqual(disk_calls[0]["PageSize"], 100)
+        self.assertEqual(len(life.resources["disks"]), 17)
+
+    def test_wait_nodes_ready_retries_on_http_remote_disconnected(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            journal = Journal(
+                root,
+                {
+                    "schema": 1,
+                    "run_id": "rustfs-spot-20261209-103000-readyretry",
+                    "region": REGION,
+                    "zone": ZONE,
+                    "node_count": 1,
+                    "disks_per_node": 4,
+                    "resources": {"instance": "i-p0n01", "instances": ["i-p0n01"]},
+                    "creation": {},
+                    "cleanup": {},
+                },
+            )
+            life = Lifecycle(Mock(), journal)
+            runner = DeploymentRunner(
+                life,
+                argparse.Namespace(region=REGION, zone=ZONE, suite="scanner"),
+                Disk("cloud_essd", 20, "PL0"),
+                root,
+                {},
+                {},
+                time.monotonic() + 600,
+            )
+
+            master = Mock()
+            master.poll.return_value = None
+            endpoint = "http://127.0.0.1:19901"
+            handles = [{"meta": {"name": "p0n1", "local_s3_endpoint": endpoint}, "master": master}]
+
+            attempts = {"count": 0}
+
+            class FakeResponse:
+                status = 200
+
+                def __enter__(self):
+                    return self
+
+                def __exit__(self, *_exc):
+                    return False
+
+            class FlakyOpener:
+                def open(self, url: str, timeout: int = 3):
+                    attempts["count"] += 1
+                    if attempts["count"] == 1:
+                        raise http.client.RemoteDisconnected("Remote end closed connection without response")
+                    self.last_url = url
+                    return FakeResponse()
+
+            flaky = FlakyOpener()
+
+            def stepping_wait(probe, _seconds, description, **_):
+                for _ in range(5):
+                    val = probe()
+                    if val:
+                        return val
+                raise TimeoutError(description)
+
+            with patch("rustfs_spot.deployment.build_opener", return_value=flaky), patch(
+                "rustfs_spot.deployment.wait_for", side_effect=stepping_wait
+            ):
+                checked = runner._wait_nodes_ready(handles, s3_client=None, health_path="/health/ready")
+
+        self.assertEqual(checked, [endpoint])
+        self.assertEqual(attempts["count"], 2)
+        self.assertEqual(flaky.last_url, f"{endpoint}/health/ready")
+
+    def test_cleanup_recover_instances_waits_for_delayed_pool1_straggler_when_pool0_already_recorded(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            api = MultiPoolCloudFixture()
+            run_id = "rustfs-spot-20261209-103000-p1straggler"
+            api.vpc = {"VpcId": "vpc-mp1", "VpcName": run_id, "Status": "Available"}
+            api.vswitch = {"VSwitchId": "vsw-mp1", "VSwitchName": run_id, "VpcId": "vpc-mp1", "Status": "Available"}
+            api.sg = {"SecurityGroupId": "sg-mp1", "SecurityGroupName": run_id, "VpcId": "vpc-mp1"}
+
+            # Pool 0 has 4 recorded instances already visible on ECS.
+            pool0_ids = [f"i-p0n0{idx}" for idx in range(1, 5)]
+            for idx, iid in enumerate(pool0_ids, 1):
+                api.instances[iid] = {
+                    "InstanceId": iid,
+                    "InstanceName": f"{run_id}-p0n00{idx}",
+                    "VpcAttributes": {"VpcId": "vpc-mp1"},
+                    "Status": "Running",
+                    "Tags": {
+                        "Tag": [
+                            {"TagKey": MANAGED_BY_TAG_KEY, "TagValue": MANAGED_BY_TAG_VALUE},
+                            {"TagKey": RUN_ID_TAG_KEY, "TagValue": run_id},
+                            {"TagKey": POOL_INDEX_TAG_KEY, "TagValue": "0"},
+                        ]
+                    },
+                }
+                did = f"d-p0n0{idx}d01"
+                api.disks[did] = {
+                    "DiskId": did,
+                    "DiskName": f"{run_id}-p0-data1",
+                    "InstanceId": iid,
+                    "Type": "data",
+                    "Status": "InUse",
+                    "Tags": {"Tag": [{"TagKey": RUN_ID_TAG_KEY, "TagValue": run_id}]},
+                }
+
+            # Pool 1 launch failed partially/transiently: 1 straggler appears only on the 3rd DescribeInstances poll.
+            straggler_id = "i-p1n01"
+            straggler_row = {
+                "InstanceId": straggler_id,
+                "InstanceName": f"{run_id}-p1n001",
+                "VpcAttributes": {"VpcId": "vpc-mp1"},
+                "Status": "Running",
+                "Tags": {
+                    "Tag": [
+                        {"TagKey": MANAGED_BY_TAG_KEY, "TagValue": MANAGED_BY_TAG_VALUE},
+                        {"TagKey": RUN_ID_TAG_KEY, "TagValue": run_id},
+                        {"TagKey": POOL_INDEX_TAG_KEY, "TagValue": "1"},
+                    ]
+                },
+            }
+            straggler_disk = {
+                "DiskId": "d-p1n01d01",
+                "DiskName": f"{run_id}-p1-data1",
+                "InstanceId": straggler_id,
+                "Type": "data",
+                "Status": "InUse",
+                "Tags": {"Tag": [{"TagKey": RUN_ID_TAG_KEY, "TagValue": run_id}]},
+            }
+            orig_query = api.query
+            describe_polls = {"count": 0}
+
+            def delayed_query(service: str, operation: str, region: str | None = None, **params) -> dict:
+                if operation == "DescribeInstances" and "InstanceIds" not in params:
+                    describe_polls["count"] += 1
+                    if describe_polls["count"] == 3 and straggler_id not in api.instances:
+                        api.instances[straggler_id] = straggler_row
+                        api.disks[straggler_disk["DiskId"]] = straggler_disk
+                return orig_query(service, operation, region, **params)
+
+            api.query = delayed_query  # type: ignore[method-assign]
+
+            journal = Journal(
+                Path(tmp),
+                {
+                    "schema": 1,
+                    "run_id": run_id,
+                    "identity": IDENTITY,
+                    "region": REGION,
+                    "zone": ZONE,
+                    "topology": "4x4+4x4",
+                    "node_count": 8,
+                    "disks_per_node": 4,
+                    "pool_count": 2,
+                    "pools": [
+                        {"pool_index": 0, "nodes": 4, "disks_per_node": 4},
+                        {"pool_index": 1, "nodes": 4, "disks_per_node": 4},
+                    ],
+                    "resources": {
+                        "vpc": "vpc-mp1",
+                        "vswitch": "vsw-mp1",
+                        "security_group": "sg-mp1",
+                        "instance": pool0_ids[0],
+                        "instances": list(pool0_ids),
+                        "pool_instances": {"0": list(pool0_ids)},
+                    },
+                    "creation": {
+                        "instance": {"client_token": "tok", "state": "pending", "expected_count": 8},
+                        "pools": {
+                            "0": {"client_token": "tok0", "state": "identified", "expected_count": 4},
+                            "1": {"client_token": "tok1", "state": "pending", "expected_count": 4},
+                        },
+                    },
+                    "cleanup": {},
+                },
+            )
+            life = Lifecycle(api, journal)
+            wait_descriptions: list[str] = []
+
+            def stepping_wait(probe, _seconds, description, **_):
+                wait_descriptions.append(description)
+                for _ in range(4):
+                    val = probe()
+                    if val:
+                        return val
+                raise TimeoutError(description)
+
+            with patch("rustfs_spot.lifecycle.wait_for", side_effect=stepping_wait), patch(
+                "rustfs_spot.lifecycle.time.sleep"
+            ):
+                verified = life.cleanup()
+
+            self.assertTrue(verified)
+            self.assertIn("recovery of uncertain instance creation", wait_descriptions)
+            self.assertIn(straggler_id, life.resources["instances"])
+            self.assertEqual(len(life.resources["instances"]), 5)
+            self.assertEqual(life.state["cleanup"]["reconcile_instance"]["status"], "verified")
+            self.assertEqual(life.state["cleanup_proof"]["residual_instances"], 0)
+            self.assertEqual(life.state["cleanup_proof"]["residual_disks"], 0)
+            self.assertTrue(life.state["cleanup_proof"]["zero_residual_verified"])
+            self.assertEqual(api.instances, {})
+            self.assertEqual(api.disks, {})
+            self.assertIsNone(api.sg)
+            self.assertIsNone(api.vswitch)
+            self.assertIsNone(api.vpc)
 
 
 if __name__ == "__main__":

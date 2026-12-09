@@ -11,7 +11,7 @@ from itertools import chain
 
 from .aliyun import Aliyun, CloudError
 from .config import Budget, Disk, ECS_MAX_DATA_DISKS, Search, section
-from .topology import Topology, validate_multipool_stripe_contract
+from .topology import Topology
 
 
 SPEC_BATCH_SIZE = 10
