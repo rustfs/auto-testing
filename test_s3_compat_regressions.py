@@ -1,18 +1,21 @@
 #!/usr/bin/env python3
-"""Contract & mutation unit tests for scripts/s3_compat_regressions.py (S3C-1408..S3C-1419)."""
+"""Contract & mutation unit tests for scripts/s3_compat_regressions.py (S3C-1408..S3C-1420)."""
 
 from __future__ import annotations
 
+import base64
 import hashlib
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
 from pathlib import Path
+import re
 import sys
 import tempfile
 import threading
 import unittest
 import urllib.parse
 import xml.etree.ElementTree as ET
+from xml.sax.saxutils import escape as xml_escape
 
 ROOT = Path(__file__).resolve().parent
 if str(ROOT) not in sys.path:
@@ -226,17 +229,48 @@ def _make_handler(state: _MockS3State):
                     root = ET.fromstring(body)
                     deleted_xml = []
                     errors_xml = []
+                    versioning = bool(state.buckets.get(bucket, {}).get("versioning"))
                     for obj in root.iter():
                         if obj.tag.rsplit("}", 1)[-1] == "Object":
                             k_elem = next((c for c in obj if c.tag.rsplit("}", 1)[-1] == "Key"), None)
                             if k_elem is None or k_elem.text is None:
                                 continue
                             k = k_elem.text
+                            v_elem = next((c for c in obj if c.tag.rsplit("}", 1)[-1] == "VersionId"), None)
+                            vid = v_elem.text if (v_elem is not None and v_elem.text) else None
                             if k.startswith("/") and state.defect == "leading_slash_invalid_arg":
-                                errors_xml.append(f"<Error><Key>{k}</Key><Code>InvalidArgument</Code></Error>")
+                                errors_xml.append(f"<Error><Key>{xml_escape(k)}</Key><Code>InvalidArgument</Code></Error>")
+                            elif vid:
+                                hist = state.objects.get(bucket, {}).get(k, [])
+                                hist = [rec for rec in hist if rec.get("version_id") != vid]
+                                if hist:
+                                    state.objects[bucket][k] = hist
+                                else:
+                                    state.objects.get(bucket, {}).pop(k, None)
+                                deleted_xml.append(
+                                    f"<Deleted><Key>{xml_escape(k)}</Key><VersionId>{xml_escape(vid)}</VersionId></Deleted>"
+                                )
+                            elif versioning:
+                                dm_id = state.next_id("dm")
+                                state.objects.get(bucket, {}).setdefault(k, []).append(
+                                    {
+                                        "delete_marker": True,
+                                        "version_id": dm_id,
+                                        "body": b"",
+                                        "etag": "",
+                                        "meta": {},
+                                        "expires": None,
+                                        "tag_count": 0,
+                                        "mpu": False,
+                                    }
+                                )
+                                deleted_xml.append(
+                                    f"<Deleted><Key>{xml_escape(k)}</Key><DeleteMarker>true</DeleteMarker>"
+                                    f"<DeleteMarkerVersionId>{xml_escape(dm_id)}</DeleteMarkerVersionId></Deleted>"
+                                )
                             else:
                                 state.objects.get(bucket, {}).pop(k, None)
-                                deleted_xml.append(f"<Deleted><Key>{k}</Key></Deleted>")
+                                deleted_xml.append(f"<Deleted><Key>{xml_escape(k)}</Key></Deleted>")
                     resp_xml = f"<DeleteResult>{''.join(deleted_xml)}{''.join(errors_xml)}</DeleteResult>".encode()
                     self._send(200, resp_xml, {"Content-Type": "application/xml"})
                     return
@@ -379,23 +413,39 @@ def _make_handler(state: _MockS3State):
                             return
                         prefix = q.get("prefix", "")
                         max_keys = int(q.get("max-keys", "1000"))
+                        key_marker = q.get("key-marker")
+                        ver_marker = q.get("version-id-marker")
                         entries = []
                         for k, hist in sorted(state.objects[bucket].items()):
                             if prefix and not k.startswith(prefix):
                                 continue
                             for rec in hist:
                                 entries.append((k, rec))
+                        if key_marker:
+                            start_idx = 0
+                            for idx, (k, rec) in enumerate(entries):
+                                if k > key_marker or (k == key_marker and (not ver_marker or rec["version_id"] == ver_marker)):
+                                    start_idx = idx + (1 if k == key_marker and ver_marker and rec["version_id"] == ver_marker else 0)
+                                    break
+                            else:
+                                start_idx = len(entries)
+                            entries = entries[start_idx:]
                         truncated = len(entries) > max_keys
                         shown = entries[:max_keys]
                         parts = ["<ListVersionsResult>", f"<IsTruncated>{'true' if truncated else 'false'}</IsTruncated>"]
-                        if truncated:
-                            parts.append(f"<NextKeyMarker>{shown[-1][0]}</NextKeyMarker>")
+                        if truncated and shown:
+                            parts.append(f"<NextKeyMarker>{xml_escape(shown[-1][0])}</NextKeyMarker>")
+                            parts.append(f"<NextVersionIdMarker>{xml_escape(shown[-1][1]['version_id'])}</NextVersionIdMarker>")
                         for k, rec in shown:
                             if rec.get("delete_marker"):
-                                parts.append(f"<DeleteMarker><Key>{k}</Key><VersionId>{rec['version_id']}</VersionId></DeleteMarker>")
+                                parts.append(
+                                    f"<DeleteMarker><Key>{xml_escape(k)}</Key><VersionId>{xml_escape(rec['version_id'])}</VersionId></DeleteMarker>"
+                                )
                             else:
                                 etag = "" if (rec["mpu"] and state.defect == "empty_mpu_version_etag") else rec["etag"]
-                                parts.append(f"<Version><Key>{k}</Key><VersionId>{rec['version_id']}</VersionId><ETag>{etag}</ETag></Version>")
+                                parts.append(
+                                    f"<Version><Key>{xml_escape(k)}</Key><VersionId>{xml_escape(rec['version_id'])}</VersionId><ETag>{xml_escape(etag)}</ETag></Version>"
+                                )
                         parts.append("</ListVersionsResult>")
                         self._send(200, "".join(parts).encode(), {"Content-Type": "application/xml"})
                         return
@@ -409,28 +459,205 @@ def _make_handler(state: _MockS3State):
                         self._xml_err(400, "InvalidArgument", "Invalid argument")
                         return
                     max_keys = int(q.get("max-keys", "1000"))
-                    token = q.get("continuation-token")
-                    keys = sorted(
+
+                    if q.get("list-type") == "2":
+                        token = q.get("continuation-token")
+                        keys = sorted(
+                            k
+                            for k, hist in state.objects[bucket].items()
+                            if hist and not hist[-1].get("delete_marker") and k.startswith(prefix)
+                        )
+                        start = 0
+                        if token:
+                            if state.defect == "zero_byte_prefix_loop":
+                                start = 0
+                            else:
+                                start = int(token)
+                        page = keys[start : start + max_keys]
+                        truncated = (start + max_keys) < len(keys)
+                        parts = [
+                            "<ListBucketResult>",
+                            f"<IsTruncated>{'true' if truncated else 'false'}</IsTruncated>",
+                        ]
+                        if truncated:
+                            parts.append(f"<NextContinuationToken>{start + max_keys}</NextContinuationToken>")
+                        for k in page:
+                            parts.append(
+                                f"<Contents><Key>{xml_escape(k)}</Key><ETag>{xml_escape(state.objects[bucket][k][-1]['etag'])}</ETag></Contents>"
+                            )
+                        parts.append("</ListBucketResult>")
+                        self._send(200, "".join(parts).encode(), {"Content-Type": "application/xml"})
+                        return
+
+                    # ListObjects V1 (supports delimiter, marker, NextMarker, CommonPrefixes)
+                    delimiter = q.get("delimiter", "")
+                    marker = q.get("marker", "")
+                    dm_count = sum(
+                        1
+                        for k, hist in state.objects[bucket].items()
+                        if k.startswith(prefix) and hist and hist[-1].get("delete_marker")
+                    )
+
+                    def _cache_tag(payload_obj: dict) -> str:
+                        raw = json.dumps(payload_obj, separators=(",", ":")).encode("utf-8")
+                        b64 = base64.b64encode(raw).decode("ascii")
+                        return f"[rustfs_cache:v2,scan:1,payload:{b64}]"
+
+                    if delimiter and dm_count >= 1000:
+                        if state.defect == "v1_rewrap_cache_marker":
+                            if not marker:
+                                nm = "p/A/" + _cache_tag(
+                                    {
+                                        "version": 1,
+                                        "bucket": bucket,
+                                        "prefix": prefix,
+                                        "delimiter": delimiter,
+                                        "after": "p/C/0500",
+                                        "pending_prefix": "p/C/",
+                                        "fallback": "p/A/",
+                                    }
+                                )
+                                cp_list = ["p/A/"]
+                            else:
+                                nm = marker + _cache_tag(
+                                    {
+                                        "version": 1,
+                                        "bucket": bucket,
+                                        "prefix": prefix,
+                                        "delimiter": delimiter,
+                                        "after": "p/C/0500",
+                                        "pending_prefix": "p/C/",
+                                        "fallback": marker,
+                                    }
+                                )
+                                cp_list = []
+                            parts = [
+                                "<ListBucketResult>",
+                                f"<Prefix>{xml_escape(prefix)}</Prefix>",
+                                "<IsTruncated>true</IsTruncated>",
+                                f"<NextMarker>{xml_escape(nm)}</NextMarker>",
+                            ]
+                            for cp in cp_list:
+                                parts.append(f"<CommonPrefixes><Prefix>{xml_escape(cp)}</Prefix></CommonPrefixes>")
+                            parts.append("</ListBucketResult>")
+                            self._send(200, "".join(parts).encode(), {"Content-Type": "application/xml"})
+                            return
+
+                        if state.defect == "v1_nested_fallback_cache_marker":
+                            nm = _cache_tag(
+                                {
+                                    "version": 1,
+                                    "bucket": bucket,
+                                    "prefix": prefix,
+                                    "delimiter": delimiter,
+                                    "after": "p/C/0500",
+                                    "pending_prefix": "p/C/",
+                                    "fallback": marker if marker else "p/A/",
+                                }
+                            )
+                            cp_list = [] if marker else ["p/A/"]
+                            parts = [
+                                "<ListBucketResult>",
+                                f"<Prefix>{xml_escape(prefix)}</Prefix>",
+                                "<IsTruncated>true</IsTruncated>",
+                                f"<NextMarker>{xml_escape(nm)}</NextMarker>",
+                            ]
+                            for cp in cp_list:
+                                parts.append(f"<CommonPrefixes><Prefix>{xml_escape(cp)}</Prefix></CommonPrefixes>")
+                            parts.append("</ListBucketResult>")
+                            self._send(200, "".join(parts).encode(), {"Content-Type": "application/xml"})
+                            return
+
+                        if state.defect == "v1_loop_without_reaching_pg":
+                            if not marker:
+                                nm = "p/C/0000"
+                                cp_list = ["p/A/"]
+                            else:
+                                idx = int(marker.rsplit("/", 1)[-1]) if marker.startswith("p/C/") else 0
+                                nm = f"p/C/{idx + 1:04d}"
+                                cp_list = ["p/C/"] if idx == 0 else []
+                            parts = [
+                                "<ListBucketResult>",
+                                f"<Prefix>{xml_escape(prefix)}</Prefix>",
+                                "<IsTruncated>true</IsTruncated>",
+                                f"<NextMarker>{xml_escape(nm)}</NextMarker>",
+                            ]
+                            for cp in cp_list:
+                                parts.append(f"<CommonPrefixes><Prefix>{xml_escape(cp)}</Prefix></CommonPrefixes>")
+                            parts.append("</ListBucketResult>")
+                            self._send(200, "".join(parts).encode(), {"Content-Type": "application/xml"})
+                            return
+
+                    live_keys = sorted(
                         k
                         for k, hist in state.objects[bucket].items()
                         if hist and not hist[-1].get("delete_marker") and k.startswith(prefix)
                     )
-                    start = 0
-                    if token:
-                        if state.defect == "zero_byte_prefix_loop":
-                            start = 0
+                    items: list[tuple[str, str]] = []
+                    seen_cp: set[str] = set()
+                    for k in live_keys:
+                        rest = k[len(prefix) :]
+                        if delimiter and delimiter in rest:
+                            cp = prefix + rest[: rest.index(delimiter) + len(delimiter)]
+                            if cp not in seen_cp:
+                                seen_cp.add(cp)
+                                items.append((cp, "prefix"))
                         else:
-                            start = int(token)
-                    page = keys[start : start + max_keys]
-                    truncated = (start + max_keys) < len(keys)
+                            items.append((k, "key"))
+                    items.sort(key=lambda entry: entry[0])
+
+                    if delimiter and dm_count >= 1000 and state.defect != "v1_plain_single_page":
+                        if not marker:
+                            nm = _cache_tag(
+                                {
+                                    "version": 1,
+                                    "bucket": bucket,
+                                    "prefix": prefix,
+                                    "delimiter": delimiter,
+                                    "after": "p/C/1499",
+                                    "pending_prefix": "p/C/",
+                                    "fallback": "p/A/",
+                                }
+                            )
+                            page_items = [entry for entry in items if entry[0] == "p/A/"]
+                            parts = [
+                                "<ListBucketResult>",
+                                f"<Prefix>{xml_escape(prefix)}</Prefix>",
+                                "<IsTruncated>true</IsTruncated>",
+                                f"<NextMarker>{xml_escape(nm)}</NextMarker>",
+                            ]
+                            for name, kind in page_items:
+                                if kind == "prefix":
+                                    parts.append(f"<CommonPrefixes><Prefix>{xml_escape(name)}</Prefix></CommonPrefixes>")
+                                else:
+                                    parts.append(
+                                        f"<Contents><Key>{xml_escape(name)}</Key><ETag>{xml_escape(state.objects[bucket][name][-1]['etag'])}</ETag></Contents>"
+                                    )
+                            parts.append("</ListBucketResult>")
+                            self._send(200, "".join(parts).encode(), {"Content-Type": "application/xml"})
+                            return
+                        m_payload = re.search(r"\[rustfs_cache:[^\]]*?payload:([A-Za-z0-9+/=_-]+)", marker)
+                        if m_payload:
+                            decoded = json.loads(base64.b64decode(m_payload.group(1) + "==").decode("utf-8"))
+                            marker = decoded.get("fallback", "")
+
+                    filtered = [entry for entry in items if not marker or entry[0] > marker]
+                    page = filtered[:max_keys]
+                    truncated = len(filtered) > max_keys
                     parts = [
                         "<ListBucketResult>",
+                        f"<Prefix>{xml_escape(prefix)}</Prefix>",
                         f"<IsTruncated>{'true' if truncated else 'false'}</IsTruncated>",
                     ]
-                    if truncated:
-                        parts.append(f"<NextContinuationToken>{start + max_keys}</NextContinuationToken>")
-                    for k in page:
-                        parts.append(f"<Contents><Key>{k}</Key><ETag>{state.objects[bucket][k][-1]['etag']}</ETag></Contents>")
+                    if truncated and page:
+                        parts.append(f"<NextMarker>{xml_escape(page[-1][0])}</NextMarker>")
+                    for name, kind in page:
+                        if kind == "prefix":
+                            parts.append(f"<CommonPrefixes><Prefix>{xml_escape(name)}</Prefix></CommonPrefixes>")
+                        else:
+                            parts.append(
+                                f"<Contents><Key>{xml_escape(name)}</Key><ETag>{xml_escape(state.objects[bucket][name][-1]['etag'])}</ETag></Contents>"
+                            )
                     parts.append("</ListBucketResult>")
                     self._send(200, "".join(parts).encode(), {"Content-Type": "application/xml"})
                     return
@@ -540,6 +767,8 @@ def _make_handler(state: _MockS3State):
 
 
 class _QuietHTTPServer(ThreadingHTTPServer):
+    request_queue_size = 128
+
     def handle_error(self, request, client_address):
         exc = sys.exc_info()[1]
         if isinstance(exc, (BrokenPipeError, ConnectionResetError)):
@@ -563,11 +792,30 @@ class S3CompatRegressionsTest(unittest.TestCase):
             server.server_close()
             thread.join(timeout=2)
 
-    def test_all_twelve_cases_pass_against_compliant_stub(self):
+    def test_all_cases_pass_against_compliant_stub(self):
         for cid in mod.CASES:
             with self.subTest(case=cid):
                 detail = self._run_with_stub(cid)
                 self.assertIsInstance(detail, dict)
+
+    def test_s3c_1420_passes_single_page_plain_listing(self):
+        detail = self._run_with_stub("S3C-1420", defect="v1_plain_single_page")
+        self.assertEqual(detail["common_prefixes"], ["p/A/", "p/C/", "p/G/"])
+        self.assertEqual(detail["delete_markers"], 2000)
+        self.assertEqual(detail["pages"], 1)
+
+    def test_s3c_1420_fails_on_rewrapped_cache_marker_and_loop(self):
+        with self.assertRaises(CaseFailed) as rewrap_ctx:
+            self._run_with_stub("S3C-1420", defect="v1_rewrap_cache_marker")
+        self.assertIn("rustfs_cache", str(rewrap_ctx.exception))
+
+        with self.assertRaises(CaseFailed) as nested_ctx:
+            self._run_with_stub("S3C-1420", defect="v1_nested_fallback_cache_marker")
+        self.assertIn("rustfs_cache", str(nested_ctx.exception))
+
+        with self.assertRaises(CaseFailed) as loop_ctx:
+            self._run_with_stub("S3C-1420", defect="v1_loop_without_reaching_pg")
+        self.assertIn("exceeded", str(loop_ctx.exception))
 
     def test_cli_list_and_json_report(self):
         state = _MockS3State()
@@ -630,6 +878,9 @@ class S3CompatRegressionsTest(unittest.TestCase):
             ("S3C-1417", "cond_mpu_200"),
             ("S3C-1418", "large_meta_503"),
             ("S3C-1419", "killed_mpu_503"),
+            ("S3C-1420", "v1_rewrap_cache_marker"),
+            ("S3C-1420", "v1_nested_fallback_cache_marker"),
+            ("S3C-1420", "v1_loop_without_reaching_pg"),
         ]
         for cid, defect in mutations:
             with self.subTest(case=cid, defect=defect):
