@@ -661,6 +661,10 @@ class IntegrityTests(unittest.TestCase):
         cluster = Mock()
         cluster.s3.return_value = nullcontext(self.s3)
         self.s3.list_parts.return_value = {"Parts": [part]}
+        self.s3.get_paginator.return_value.paginate.return_value = [
+            {"Uploads": [{"Key": MPU_KEY, "UploadId": "keep-id"}]},
+            {"Uploads": [{"Key": MPU_ABORT_KEY, "UploadId": "abort-id"}]},
+        ]
         fence = ClientError(
             {"ResponseMetadata": {"HTTPStatusCode": 503, "RequestId": "fence"},
              "Error": {"Code": "SlowDown"}}, "Multipart"
@@ -676,6 +680,8 @@ class IntegrityTests(unittest.TestCase):
         self.assertTrue(phases["rebalance-multipart-mutations"]["pass"])
         self.assertEqual({entry["status"] for entry in receipt["calls"].values()}, {503})
         self.assertEqual(receipt["operationId"], "move")
+        self.s3.get_paginator.assert_called_once_with("list_multipart_uploads")
+        self.assertEqual(receipt["uploadListings"]["1"], [[MPU_KEY, "keep-id"], [MPU_ABORT_KEY, "abort-id"]])
         self.s3.abort_multipart_upload.side_effect = None
         missing_upload = ClientError({"Error": {"Code": "NoSuchUpload"}}, "ListParts")
         missing_key = ClientError({"ResponseMetadata": {"HTTPStatusCode": 404}}, "HeadObject")
