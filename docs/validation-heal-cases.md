@@ -1083,7 +1083,7 @@ Manually review after each item satisfies the design's common contract, that bra
 
 ### Docker regression for a held responsibility after object deletion
 
-Run `scripts/validation_heal/mrf_held_deleted_docker.sh <local-rustfs-image>` on a host with Docker, curl with SigV4 support, jq, and OpenSSL. The case uses three disposable nodes with three data directories per node and EC:3. It commits a degraded unversioned PUT and observes the matching responsibility enter `held_unverified_legacy`. It deletes the object through a different peer and checks HEAD and all nine storage directories. The owner must automatically discharge the exact responsibility, with no operator action, and keep it discharged across coordinator restart. See rustfs/rustfs#9825 and rustfs/backlog#3397.
+Run `scripts/validation_heal/mrf_held_deleted_docker.sh <local-rustfs-image> [3|4]` on a host with Docker, curl with SigV4 support, jq, and OpenSSL. The default uses three nodes with three drives each and EC:3. Pass `4` for the three-node, twelve-drive EC:4 topology from rustfs/rustfs#9810. Two degraded unversioned PUTs become held responsibilities. DELETE through another peer must remove the selected object from every drive and retire its original responsibility. After restarting the original coordinator, all peers must still return HEAD 404 for that key and return the original bytes of the live control. The live control must retain its original owner, ID, and bucket incarnation. See rustfs/rustfs#9825 and rustfs/backlog#3397.
 
 <a id="E05-offline-put-admission"></a>
 
@@ -1798,6 +1798,8 @@ Source assertions:
 
 - Requests from multiple sources stress the bounded queue, mixing duplicate tasks, different priorities, and multiple buckets
 - Full/Dropped/Merged semantics match the actual tasks; a drop must not drop durable responsibility; within the predeclared load window there is no unbounded buildup and no false health report.
+
+Native branch `quorum-cooldown` (rustfs/rustfs#10164): Run `scripts/run-heal-pressure-regressions.sh RUSTFS_CHECKOUT CANDIDATE_SHA quorum-cooldown`. Two distinct errors from one erasure set open a finite cooldown. Repeated failures of one object cannot cool the set, an in-flight failure cannot extend a cooldown, and rotation must reach work behind the failing prefix. A queued repair in that set stays pending while a healthy set dispatches, becomes eligible again after expiry, and keeps its durable MRF responsibility. This branch records native scheduler and replay evidence. The H1/H2 fleet procedure above is a separate acceptance result.
 
 First save the failure scene and the physical and state evidence, stop this case's writes and in-flight tasks, then undo this case's fault per RECOVER. When a concurrent version has already changed, do not blindly restore the old xl.meta; recovery must not serve as a product fix. Mark an unrestored environment DIRTY, and keep this case's backup and the original failure result.
 
