@@ -64,7 +64,9 @@ FULL_CASES = tuple(name for name in CASES if name not in LEGACY_MANAGEMENT_CASES
 RC_CASES = {name for name in CASES if name.startswith(("tier-", "replication-", "all-features-"))}
 SCANNER_CASES = {"scanner-cold", "scanner-hot-rebalance"}
 TIER_CASES = {"tier-hot-rebalance", "tier-hot-no-rebalance", "all-features-hot-rebalance"}
-CONTEXTS = ("original", "scanner-after-upgrade", "tier-after-upgrade", "bucket-metadata-after-upgrade", "fresh-target")
+DEFAULT_CONTEXTS = ("original", "scanner-after-upgrade", "tier-after-upgrade", "bucket-metadata-after-upgrade", "fresh-target")
+REPLICATION_RESTART_CONTEXT = "replication-restart-without-scanner"
+CONTEXTS = (*DEFAULT_CONTEXTS, REPLICATION_RESTART_CONTEXT)
 UBUNTU_26_04_FIXTURE = "ubuntu@sha256:59ece4bf6b7ecc5850550e13c2703fd252715fa4b0108bddb402651f68274c4c"
 
 
@@ -75,6 +77,8 @@ def follow_up_contexts(name):
         yield "scanner-after-upgrade"
     if name in TIER_CASES:
         yield "tier-after-upgrade"
+    if name == "replication-cold-no-rebalance":
+        yield REPLICATION_RESTART_CONTEXT
     if CASES[name][2] != "none" and name not in SCANNER_CASES | TIER_CASES:
         yield "bucket-metadata-after-upgrade"
     if CASES[name][2] != "none" or name in SCANNER_CASES | TIER_CASES or name in RC_CASES:
@@ -228,7 +232,7 @@ class Plan:
         pool.require(isinstance(cases, (list, tuple)) and cases and all(
             isinstance(case, str) and case in CASES for case in cases
         ) and len(cases) == len(set(cases)), f"Invalid or repeated case names: {cases}")
-        contexts = config.get("contexts", list(CONTEXTS))
+        contexts = config.get("contexts", list(DEFAULT_CONTEXTS))
         pool.require(
             isinstance(contexts, list) and contexts and all(isinstance(context, str) and context in CONTEXTS for context in contexts)
             and len(contexts) == len(set(contexts)), f"Invalid or repeated test contexts: {contexts}",
@@ -655,6 +659,7 @@ def run_case(plan, name, source, target, rc, image, work, evidence, binary_diges
         upgrade = "fresh"
     defer_tier = context == "tier-after-upgrade"
     defer_scanner = context == "scanner-after-upgrade" or (defer_tier and name != "all-features-hot-rebalance")
+    restart_replication_source = context == REPLICATION_RESTART_CONTEXT
     allocations = plan.scenario.pool_allocations()
     if expansion == "none":
         allocations = allocations[:plan.existing_pools]
@@ -677,7 +682,7 @@ def run_case(plan, name, source, target, rc, image, work, evidence, binary_diges
     )
     if features.peers:
         server_env["RUSTFS_OUTBOUND_ALLOW_ORIGINS"] = ",".join(f"http://node{node}:9000" for node in features.peers)
-    if defer_scanner or name in LEGACY_MANAGEMENT_CASES:
+    if defer_scanner or restart_replication_source or name in LEGACY_MANAGEMENT_CASES:
         server_env["RUSTFS_SCANNER_ENABLED"] = "false"
     with pool.fixture(
         target, image, evidence, name, nodes, node_drives=nodes_drives, scratch=work, server_env=server_env,
@@ -817,6 +822,37 @@ def run_case(plan, name, source, target, rc, image, work, evidence, binary_diges
             verify_recovery(cluster, active, ledger, fault, plan.timeout)
         phases["current"] = "feature-workload"
         started_features = features.begin_operations(cluster, active, ledger)
+        if restart_replication_source:
+            phases["current"] = "replication-source-restart"
+            deletes = features.replica_delete_receipts
+            pool.write_json(cluster.evidence / "replication-peer-down-delete-responses.json", deletes)
+            pool.require([reply["action"] for reply in deletes] == ["purge-version", "create-marker"]
+                         and all(reply["status"] == 204 and reply["versionId"] for reply in deletes)
+                         and not features.replica_pending_deletes,
+                         "The source must acknowledge both deletes before the restart")
+            pool.require(not cluster.state(features.replica)["Running"], "The replication target must remain stopped")
+            ledger.record_checkpoint(cluster, active, "replication-peer-down-before-source-restart", phases)
+            previous_processes = cluster.processes(active)
+            cluster.stop(active)
+            cluster.start(active)
+            cluster.wait_ready(active)
+            wait_fixture_write_quorum(cluster, active, "replication-source-restart")
+            restarted_processes = cluster.processes(active)
+            pool.require(all(restarted_processes[node] != previous_processes[node] for node in active),
+                         "The outage checkpoint did not restart every source node")
+            scanner_env = '{{range .Config.Env}}{{if eq . "RUSTFS_SCANNER_ENABLED=false"}}disabled{{end}}{{end}}'
+            scanner_disabled = {
+                node: pool.run("docker", "inspect", "--format", scanner_env, cluster.name(node)) == "disabled"
+                for node in active
+            }
+            pool.require(all(scanner_disabled.values()), "The restarted source must keep Scanner disabled")
+            pool.require(not cluster.state(features.replica)["Running"], "The replication target restarted too early")
+            pool.write_json(cluster.evidence / "replication-source-restart.json", {
+                "before": previous_processes, "after": restarted_processes,
+                "scannerDisabled": scanner_disabled, "targetRunning": False,
+            })
+            verify_binaries(cluster, active_digests, "replication-source-restart")
+            ledger.record_checkpoint(cluster, active, "replication-peer-down-after-source-restart", phases)
         phases["current"] = "rebalance"
         operation = None
         try:

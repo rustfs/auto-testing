@@ -167,6 +167,7 @@ class Features:
         self.rc = rc
         self.phases = phases
         self.replica_pending_deletes = []
+        self.replica_delete_receipts = []
         self.replica_purged_versions = []
 
     def _cli(self, cluster, *args):
@@ -469,10 +470,17 @@ class Features:
         while self.replica_pending_deletes:
             version = self.replica_pending_deletes[0]
             if version is None:
-                delete_with_marker(s3, ledger, REPL_BUCKET, REPL_HISTORY_KEY)
+                reply = delete_with_marker(s3, ledger, REPL_BUCKET, REPL_HISTORY_KEY)
             else:
-                delete_noncurrent_version(s3, ledger, REPL_BUCKET, REPL_HISTORY_KEY, version)
+                reply = delete_noncurrent_version(s3, ledger, REPL_BUCKET, REPL_HISTORY_KEY, version)
                 self.replica_purged_versions.append(version)
+            response = reply.get("ResponseMetadata", {})
+            self.replica_delete_receipts.append({
+                "action": "create-marker" if version is None else "purge-version",
+                "versionId": reply.get("VersionId") if version is None else version,
+                "status": response.get("HTTPStatusCode"),
+                "requestId": response.get("RequestId"),
+            })
             self.replica_pending_deletes.pop(0)
 
     def _verify_replica_backlog(self, _feature, cluster, ledger, timeout):
