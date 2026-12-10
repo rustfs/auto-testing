@@ -253,6 +253,9 @@ RUSTFS_CONSOLE_ADDRESS="${RUSTFS_CONSOLE_ADDRESS}"
 RUSTFS_CONSOLE_ENABLE=${RUSTFS_CONSOLE_ENABLE}
 RUSTFS_OBS_LOGGER_LEVEL=${RUSTFS_OBS_LOGGER_LEVEL}
 RUSTFS_OBS_LOG_DIRECTORY="${RUSTFS_OBS_LOG_DIRECTORY}"
+RUSTFS_OBS_LOG_STDOUT_ENABLED=true
+RUSTFS_SCANNER_CYCLE=1
+RUSTFS_SCANNER_START_DELAY_SECS=1
 RUSTFS_REPLICATION_ALLOW_LOOPBACK_TARGET=true
 EOF
 }
@@ -766,6 +769,7 @@ run_all_bucket_tests() {
   run_test REP-109 "PeerTargetVisibility"               test_rep109
   run_test REP-110 "DeleteReplicatedEndState"           test_rep110
   run_test REP-111 "ExistingObjectsLateVersioning"      test_rep111
+  run_test REP-112 "ExpiredRetentionStopsAutomaticRetry" test_rep112
 }
 
 test_rep101() {
@@ -1071,6 +1075,51 @@ test_rep111() {
   rm_bucket_force main rep111-src
   rm_bucket_force site2 rep111-dst
 }
+
+# REP-112 exercises an expired-retention error from a real RustFS target.
+test_rep112() (
+  local src="rep112-src-$$" dst="rep112-dst-$$" key="expired.bin" arn until before after node
+  trap 'rm_bucket_force main "$src"; rm_bucket_force site2 "$dst"' EXIT
+  aws_run s3api create-bucket --bucket "${src}" --object-lock-enabled-for-bucket
+  assert_aws_ok "create Object Lock source" || return 1
+  aws_run_site2 s3api create-bucket --bucket "${dst}" --object-lock-enabled-for-bucket
+  assert_aws_ok "create Object Lock target" || return 1
+  make_test_file "${TEST_TMP}/rep112" 4096
+  until="$(date -u -d '+10 seconds' +%FT%TZ)"
+  aws_run s3api put-object --bucket "${src}" --key "${key}" --body "${TEST_TMP}/rep112" \
+    --checksum-algorithm CRC32 --object-lock-mode COMPLIANCE --object-lock-retain-until-date "${until}"
+  assert_aws_ok "write version with COMPLIANCE retention" || return 1
+  sleep 11
+  arn="$(register_replication_target "${src}" "${dst}")" || return 1
+  put_replication_rule "${src}" "${arn}" || return 1
+  aws_wait_ep "${API_ENDPOINT}" "expired version reports FAILED" --expect-true \
+    s3api head-object --bucket "${src}" --key "${key}" --query 'ReplicationStatus == `"FAILED"`' --output text || return 1
+
+  rejection_count() {
+    local member lines count total=0
+    for member in "${NODES[@]}"; do
+      lines="$(ssh "${SSH_OPTS[@]}" "${SSH_USER}@${member}" \
+        "if [ \"\$(id -u)\" -ne 0 ]; then sudo -n journalctl -o cat -u ${RUSTFS_SERVICE}; else journalctl -o cat -u ${RUSTFS_SERVICE}; fi")" || return 1
+      count="$(awk -v bucket="${src}" -v object="${key}" 'index($0, "replication_object_failed") && index($0, bucket) && index($0, object) && tolower($0) ~ /retain until date must be in the future/ { n++ } END { print n+0 }' <<< "${lines}")" || return 1
+      total=$((total + count))
+    done
+    printf '%s\n' "${total}"
+  }
+
+  before="$(rejection_count)" || return 1
+  [ "${before}" = 1 ] || { echo "expected one target rejection, got ${before}"; return 1; }
+  for node in "${NODES[@]}"; do service_action restart "${node}"; done
+  wait_http_live "${API_ENDPOINT}"
+  aws_run s3api put-object --bucket "${src}" --key unlocked.bin --body "${TEST_TMP}/rep112"
+  assert_aws_ok "write unlocked control object after restart" || return 1
+  aws_wait_ep "${SITE2_ENDPOINT}" "unlocked object reaches target" \
+    s3api head-object --bucket "${dst}" --key unlocked.bin || return 1
+  sleep 10
+  after="$(rejection_count)" || return 1
+  [ "${after}" = "${before}" ] || { echo "expired version retried after restart (${before} -> ${after})"; return 1; }
+  aws_wait_ep "${API_ENDPOINT}" "expired version remains FAILED" --expect-true \
+    s3api head-object --bucket "${src}" --key "${key}" --query 'ReplicationStatus == `"FAILED"`' --output text
+)
 
 # ==================== Site replication test cases ====================
 
