@@ -66,7 +66,8 @@ SCANNER_CASES = {"scanner-cold", "scanner-hot-rebalance"}
 TIER_CASES = {"tier-hot-rebalance", "tier-hot-no-rebalance", "all-features-hot-rebalance"}
 DEFAULT_CONTEXTS = ("original", "scanner-after-upgrade", "tier-after-upgrade", "bucket-metadata-after-upgrade", "fresh-target")
 REPLICATION_RESTART_CONTEXT = "replication-restart-without-scanner"
-CONTEXTS = (*DEFAULT_CONTEXTS, REPLICATION_RESTART_CONTEXT)
+MARKER_ONLY_CONTEXT = "replication-marker-only"
+CONTEXTS = (*DEFAULT_CONTEXTS, REPLICATION_RESTART_CONTEXT, MARKER_ONLY_CONTEXT)
 UBUNTU_26_04_FIXTURE = "ubuntu@sha256:59ece4bf6b7ecc5850550e13c2703fd252715fa4b0108bddb402651f68274c4c"
 
 
@@ -79,6 +80,7 @@ def follow_up_contexts(name):
         yield "tier-after-upgrade"
     if name == "replication-cold-no-rebalance":
         yield REPLICATION_RESTART_CONTEXT
+        yield MARKER_ONLY_CONTEXT
     if CASES[name][2] != "none" and name not in SCANNER_CASES | TIER_CASES:
         yield "bucket-metadata-after-upgrade"
     if CASES[name][2] != "none" or name in SCANNER_CASES | TIER_CASES or name in RC_CASES:
@@ -675,6 +677,7 @@ def run_case(plan, name, source, target, rc, image, work, evidence, binary_diges
     defer_tier = context == "tier-after-upgrade"
     defer_scanner = context == "scanner-after-upgrade" or (defer_tier and name != "all-features-hot-rebalance")
     restart_replication_source = context == REPLICATION_RESTART_CONTEXT
+    marker_only = context == MARKER_ONLY_CONTEXT
     allocations = plan.scenario.pool_allocations()
     if expansion == "none":
         allocations = allocations[:plan.existing_pools]
@@ -697,7 +700,7 @@ def run_case(plan, name, source, target, rc, image, work, evidence, binary_diges
     )
     if features.peers:
         server_env["RUSTFS_OUTBOUND_ALLOW_ORIGINS"] = ",".join(f"http://node{node}:9000" for node in features.peers)
-    if defer_scanner or restart_replication_source or name in LEGACY_MANAGEMENT_CASES:
+    if defer_scanner or restart_replication_source or marker_only or name in LEGACY_MANAGEMENT_CASES:
         server_env["RUSTFS_SCANNER_ENABLED"] = "false"
     with pool.fixture(
         target, image, evidence, name, nodes, node_drives=nodes_drives, scratch=work, server_env=server_env,
@@ -728,7 +731,7 @@ def run_case(plan, name, source, target, rc, image, work, evidence, binary_diges
         if features.peers or features.expiry:
             ledger.checkpoint(cluster, existing, "source-before-features", null_tag_alias_nodes=null_tag_alias_nodes)
         phases["current"] = "source-features"
-        features.prepare(cluster, existing, ledger)
+        features.prepare(cluster, existing, ledger, marker_only=marker_only)
         if not defer_tier:
             features.activate_tier(cluster, existing[0], ledger, plan.timeout, "source")
         ledger.checkpoint(cluster, existing, "source", null_tag_alias_nodes=null_tag_alias_nodes)
@@ -836,7 +839,15 @@ def run_case(plan, name, source, target, rc, image, work, evidence, binary_diges
         if fault and fault.kind == "heal":
             verify_recovery(cluster, active, ledger, fault, plan.timeout)
         phases["current"] = "feature-workload"
-        started_features = features.begin_operations(cluster, active, ledger)
+        if marker_only:
+            try:
+                features.verify_marker_only_purge(cluster, active, ledger, plan.timeout)
+            except (AssertionError, ClientError) as error:
+                phases["replication-marker-only-purge"] = {"pass": False, "error": str(error)}
+            else:
+                phases["replication-marker-only-purge"] = {"pass": True}
+        else:
+            started_features = features.begin_operations(cluster, active, ledger)
         if restart_replication_source:
             phases["current"] = "replication-source-restart"
             deletes = features.replica_delete_receipts
@@ -886,7 +897,8 @@ def run_case(plan, name, source, target, rc, image, work, evidence, binary_diges
             if rebalance != "none":
                 phases["rebalance"] = {"pass": True, "operationId": operation}
         phases["current"] = "feature-convergence"
-        features.settle_operations(cluster, active, ledger, started_features, plan.timeout)
+        if not marker_only:
+            features.settle_operations(cluster, active, ledger, started_features, plan.timeout)
         if fault and fault.kind == "scanner":
             phases["current"] = "scanner-recovery"
             try:

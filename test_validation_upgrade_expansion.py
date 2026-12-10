@@ -127,19 +127,21 @@ class PlanTests(unittest.TestCase):
             with self.assertRaisesRegex(AssertionError, "context must apply"):
                 Plan.load(path, ["rolling-upgrade"])
 
-    def test_replication_restart_context_is_opt_in_and_requires_the_matching_case(self):
-        context = "replication-restart-without-scanner"
-        self.assertNotIn(context, Plan.load(EXAMPLE, None).contexts)
+    def test_replication_contexts_are_opt_in_and_require_the_matching_case(self):
+        default_contexts = Plan.load(EXAMPLE, None).contexts
         document = json.loads(EXAMPLE.read_text())
         document["rc"] = document["target"]
-        document["contexts"] = [context]
         with TemporaryDirectory() as directory:
             path = Path(directory) / "plan.json"
-            path.write_text(json.dumps(document))
-            plan = Plan.load(path, ["replication-cold-no-rebalance"])
-            self.assertEqual(plan.contexts, (context,))
-            with self.assertRaisesRegex(AssertionError, "context must apply"):
-                Plan.load(path, ["replication-cold-rebalance"])
+            for context in ("replication-restart-without-scanner", "replication-marker-only"):
+                with self.subTest(context=context):
+                    self.assertNotIn(context, default_contexts)
+                    document["contexts"] = [context]
+                    path.write_text(json.dumps(document))
+                    plan = Plan.load(path, ["replication-cold-no-rebalance"])
+                    self.assertEqual(plan.contexts, (context,))
+                    with self.assertRaisesRegex(AssertionError, "context must apply"):
+                        Plan.load(path, ["replication-cold-rebalance"])
 
     @patch("scripts.validation_pool.upgrade_expansion.run_case")
     def test_failed_phase_remains_failed_after_multipart_completion(self, run_case):

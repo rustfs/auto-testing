@@ -50,6 +50,8 @@ Set `"contexts": ["original"]` to run the original path alone or select a diagno
 
 Select `"contexts": ["replication-restart-without-scanner"]` with `replication-cold-no-rebalance` to test durable replay independently. The source acknowledges the version purge and the delete-marker creation while the target is stopped. It then restarts every source node with Scanner disabled, verifies the original versions and queued object by full SHA-256 across the healthy nodes, and starts the target. The recovery check requires the original marker and the exact version removal to converge without resending either delete. This context must be selected explicitly.
 
+Select `"contexts": ["replication-marker-only"]` with `replication-cold-no-rebalance` to exercise an older rule that replicates delete markers while regular version deletion is disabled. Preserve the rule through the upgrade and keep Scanner disabled. After the target receives the exact source marker, explicitly remove that version on the source and require the legacy watcher to remove the target marker. Verify the surviving version's full SHA-256 on every healthy node before the marker, with the marker visible, and after the source purge.
+
 ## Run an exact pair on a dedicated Linux test host
 
 Use Docker, Python with boto3, curl, dpkg-deb, ext4 tooling and noninteractive sudo for loop devices. Fetch public release metadata and Actions artifacts with authenticated `gh`. The checked-in example pins one beta.11-to-nightly pair for deterministic manual execution.
