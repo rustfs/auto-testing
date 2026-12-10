@@ -25,13 +25,13 @@ from scripts.validation_pool.upgrade_expansion import (
     attempt_rebalance_delete, candidate_qualification, exercise_multipart_fence, frozen_tier_add_failure,
     retry_rebalance_delete, rolling_delete, run_attempt, tier_candidate_compatibility, verify_aborted_upload,
 )
-from scripts.validation_pool.upgrade_tier_capture import client_state, issue_tier_add
-from scripts.validation_pool.upgrade_features import Features, REPL_BUCKET, TIER_BUCKET
+from scripts.validation_pool.upgrade_features import Features, REPL_BUCKET, TIER_BUCKET, inject_before_expansion
 from scripts.validation_pool.upgrade_integrity import (
     Ledger, METADATA, MPU_ABORT_KEY, MPU_KEY, NIL_UUID, Object, PendingUpload, TAGS, VERSIONED, Version,
     create_fixture_bucket, delete_noncurrent_version, delete_with_marker, local_object_reads, overwrite_version,
     verify_object, verify_versions, wait_fixture_write_quorum,
 )
+from scripts.validation_pool.upgrade_tier_capture import client_state, issue_tier_add
 from scripts.validation_pool.upgrade_tier_transactions import (
     ALL_NODES, INTENT_SCHEMA, TierCapture, canonical_json, matches_etag, require_interrupted_client,
 )
@@ -76,6 +76,25 @@ class PlanTests(unittest.TestCase):
 
     @patch.object(resolver, "release")
     @patch.object(resolver, "version")
+    def test_resolver_can_rerun_one_case_with_the_full_fixture_settings(self, version, release):
+        example = json.loads(EXAMPLE.read_text())
+        version.side_effect = lambda selector, directory, role: example[role]
+        release.return_value = {"version": resolver.CLI_VERSION}
+        with TemporaryDirectory() as directory:
+            output = Path(directory) / "resolved"
+            resolver.main([
+                "--from-version", "1.0.0-beta.11", "--to-version", "validation:10:1",
+                "--coverage", "full", "--case", "scanner-hot-rebalance", "--output-dir", str(output),
+                "--fixture-runtime", "ubuntu-26.04",
+            ])
+            plan = json.loads((output / "plan.json").read_text())
+        self.assertEqual(plan["cases"], ["scanner-hot-rebalance"])
+        self.assertEqual((plan["source"], plan["target"]), (example["source"], example["target"]))
+        self.assertEqual(plan["fixture_image"], UBUNTU_26_04_FIXTURE)
+        self.assertEqual(plan["rc"], release.return_value)
+
+    @patch.object(resolver, "release")
+    @patch.object(resolver, "version")
     def test_legacy_management_is_a_separate_configurable_case(self, version, release):
         example = json.loads(EXAMPLE.read_text())
         version.side_effect = lambda selector, directory, role: example[role]
@@ -114,6 +133,22 @@ class PlanTests(unittest.TestCase):
             self.assertEqual(Plan.load(path, ["scanner-cold"]).contexts, ("scanner-after-upgrade",))
             with self.assertRaisesRegex(AssertionError, "context must apply"):
                 Plan.load(path, ["rolling-upgrade"])
+
+    def test_replication_contexts_are_opt_in_and_require_the_matching_case(self):
+        default_contexts = Plan.load(EXAMPLE, None).contexts
+        document = json.loads(EXAMPLE.read_text())
+        document["rc"] = document["target"]
+        with TemporaryDirectory() as directory:
+            path = Path(directory) / "plan.json"
+            for context in ("replication-restart-without-scanner", "replication-marker-only"):
+                with self.subTest(context=context):
+                    self.assertNotIn(context, default_contexts)
+                    document["contexts"] = [context]
+                    path.write_text(json.dumps(document))
+                    plan = Plan.load(path, ["replication-cold-no-rebalance"])
+                    self.assertEqual(plan.contexts, (context,))
+                    with self.assertRaisesRegex(AssertionError, "context must apply"):
+                        Plan.load(path, ["replication-cold-rebalance"])
 
     @patch("scripts.validation_pool.upgrade_expansion.run_case")
     def test_failed_phase_remains_failed_after_multipart_completion(self, run_case):
@@ -515,6 +550,25 @@ class IntegrityTests(unittest.TestCase):
             report = json.loads((cluster.evidence / "upgrade-integrity.json").read_text())
         self.assertEqual(report, {"1": {"error": "corruption"}, "2": {"verifiedObjectsAndVersions": 9}})
 
+    @patch("scripts.validation_pool.upgrade_features.pool.run")
+    def test_scanner_read_failure_keeps_the_original_result_and_continues_after_restart(self, run):
+        nodes = (1, 2, 3, 4)
+        cluster = Mock()
+        cluster.name.return_value = "scanner-owner"
+        cluster.admin_ok.side_effect = [{"enabled": True, "metrics": {"current_cycle_active": True}}, {}]
+        phases = {}
+        with TemporaryDirectory() as directory:
+            cluster.evidence = Path(directory)
+            with patch.object(Ledger, "checkpoint", side_effect=[AssertionError("first read returned HTTP 503"), None]) as reads:
+                fault = inject_before_expansion(cluster, nodes, "scanner-hot-rebalance", Ledger(), 1, phases)
+        run.assert_called_once_with("docker", "kill", "scanner-owner")
+        cluster.start.assert_called_once_with((1,))
+        cluster.wait_ready.assert_called_once_with(nodes)
+        self.assertEqual([call.args[-2:] for call in reads.call_args_list], [((2, 3, 4), "scanner-owner-down"), (nodes, "scanner-owner-restarted")])
+        self.assertEqual((fault.kind, fault.node), ("scanner", 1))
+        self.assertEqual(phases["scanner-owner-down"], {"pass": False, "error": "first read returned HTTP 503"})
+        self.assertTrue(phases["scanner-owner-restarted"]["pass"])
+
     def test_checkpoint_keeps_full_reading_after_a_head_503(self):
         cluster = Mock()
         cluster.s3.return_value = nullcontext(self.s3)
@@ -759,6 +813,10 @@ class IntegrityTests(unittest.TestCase):
         cluster = Mock()
         cluster.s3.return_value = nullcontext(self.s3)
         self.s3.list_parts.return_value = {"Parts": [part]}
+        self.s3.get_paginator.return_value.paginate.return_value = [
+            {"Uploads": [{"Key": MPU_KEY, "UploadId": "keep-id"}]},
+            {"Uploads": [{"Key": MPU_ABORT_KEY, "UploadId": "abort-id"}]},
+        ]
         fence = ClientError(
             {"ResponseMetadata": {"HTTPStatusCode": 503, "RequestId": "fence"},
              "Error": {"Code": "SlowDown"}}, "Multipart"
@@ -774,6 +832,8 @@ class IntegrityTests(unittest.TestCase):
         self.assertTrue(phases["rebalance-multipart-mutations"]["pass"])
         self.assertEqual({entry["status"] for entry in receipt["calls"].values()}, {503})
         self.assertEqual(receipt["operationId"], "move")
+        self.s3.get_paginator.assert_called_once_with("list_multipart_uploads")
+        self.assertEqual(receipt["uploadListings"]["1"], [[MPU_KEY, "keep-id"], [MPU_ABORT_KEY, "abort-id"]])
         self.s3.abort_multipart_upload.side_effect = None
         missing_upload = ClientError({"Error": {"Code": "NoSuchUpload"}}, "ListParts")
         missing_key = ClientError({"ResponseMetadata": {"HTTPStatusCode": 404}}, "HeadObject")

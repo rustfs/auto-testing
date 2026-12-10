@@ -119,11 +119,11 @@ def inject_before_expansion(cluster, active, name, ledger, timeout, phases):
     pool.run("docker", "kill", cluster.name(owner))
     survivors = tuple(node for node in active if node != owner)
     try:
-        ledger.checkpoint(cluster, survivors, "scanner-owner-down")
+        ledger.record_checkpoint(cluster, survivors, "scanner-owner-down", phases)
     finally:
         cluster.start((owner,))
     cluster.wait_ready(active)
-    ledger.checkpoint(cluster, active, "scanner-owner-restarted")
+    ledger.record_checkpoint(cluster, active, "scanner-owner-restarted", phases)
     return Fault("scanner", owner, progress=before)
 
 
@@ -168,6 +168,7 @@ class Features:
         self.rc = rc
         self.phases = phases
         self.replica_pending_deletes = []
+        self.replica_delete_receipts = []
         self.replica_purged_versions = []
 
     def _cli(self, cluster, *args):
@@ -190,7 +191,7 @@ class Features:
         client.put_bucket_lifecycle_configuration(Bucket=bucket, LifecycleConfiguration={"Rules": rules})
         ledger.lifecycle[bucket] = client.get_bucket_lifecycle_configuration(Bucket=bucket)["Rules"]
 
-    def prepare(self, cluster, nodes, ledger, *, peer_binary=None):
+    def prepare(self, cluster, nodes, ledger, *, marker_only=False, peer_binary=None):
         source = nodes[0]
         if self.peers:
             cluster.stage(self.peers, "/data/rustfs1")
@@ -228,14 +229,75 @@ class Features:
                     peer.put_bucket_versioning(Bucket=REPL_BUCKET, VersioningConfiguration={"Status": "Enabled"})
                 create_fixture_bucket(s3, REPL_BUCKET, self.phases, node=source)
                 s3.put_bucket_versioning(Bucket=REPL_BUCKET, VersioningConfiguration={"Status": "Enabled"})
+                replicate = "delete-marker,existing-objects" if marker_only else "delete,delete-marker,existing-objects"
                 self._cli(
                     cluster, "bucket", "replication", "add", f"source/{REPL_BUCKET}", "--remote-bucket",
-                    f"peer/{REPL_BUCKET}", "--replicate", "delete,delete-marker,existing-objects",
+                    f"peer/{REPL_BUCKET}", "--replicate", replicate,
                     "--healthcheck-seconds", "1", "--force",
                 )
                 ledger.replication[REPL_BUCKET] = s3.get_bucket_replication(Bucket=REPL_BUCKET)["ReplicationConfiguration"]
                 pool.require(ledger.replication[REPL_BUCKET].get("Rules"), "Expected active bucket replication")
                 seed_versions(s3, ledger, REPL_BUCKET)
+
+    def verify_marker_only_purge(self, cluster, nodes, ledger, timeout):
+        key = "legacy-rule/marker-purge"
+        body = payload(key, 4097)
+        receipt = {}
+        rows = ledger.versions[REPL_BUCKET]
+        with cluster.s3(nodes[0]) as source, cluster.s3(self.replica) as peer:
+            configured = source.get_bucket_replication(Bucket=REPL_BUCKET)["ReplicationConfiguration"]["Rules"]
+            pool.require(configured and all(rule.get("DeleteReplication", {}).get("Status") != "Enabled"
+                                           and rule.get("DeleteMarkerReplication", {}).get("Status") == "Enabled"
+                                           for rule in configured), "Expected the marker-only source rule after upgrade")
+            written, data = put(source, REPL_BUCKET, key, body)
+            version = written["VersionId"]
+            rows.append(Version(key, version, True, data))
+
+            def target_versions():
+                return peer.list_object_versions(Bucket=REPL_BUCKET, Prefix=key)
+
+            def readbacks(label):
+                receipt[label] = checked = {}
+                for node in (*nodes, self.replica):
+                    with cluster.s3(node) as s3, local_object_reads(s3):
+                        reply = s3.get_object(Bucket=REPL_BUCKET, Key=key, VersionId=version)
+                        size, digest = stream_digest(reply)
+                        checked[node] = {"versionId": reply.get("VersionId"), "size": size, "sha256": digest}
+                        pool.require((size, digest) == (data.size, data.sha256), f"node{node}: legacy rule changed the object body")
+
+            try:
+                pool.wait_for("the legacy rule's original replica", lambda: any(
+                    row["VersionId"] == version for row in target_versions().get("Versions", [])
+                ), timeout, poll_interval=0.10)
+                readbacks("before-marker")
+                created = delete_with_marker(source, ledger, REPL_BUCKET, key)
+                marker = created["VersionId"]
+                receipt["create"] = {"status": created["ResponseMetadata"]["HTTPStatusCode"], "versionId": marker}
+
+                def marker_on_target():
+                    return any(row["VersionId"] == marker for row in target_versions().get("DeleteMarkers", []))
+
+                try:
+                    pool.wait_for("the marker from the legacy rule", marker_on_target, 30, poll_interval=0.10)
+                    readbacks("marker-visible")
+                finally:
+                    purged = source.delete_object(Bucket=REPL_BUCKET, Key=key, VersionId=marker)
+                    receipt["purge"] = {"status": purged["ResponseMetadata"]["HTTPStatusCode"],
+                                        "versionId": purged.get("VersionId")}
+                    rows[:] = [row for row in rows if row.key != key]
+                    rows.append(Version(key, version, True, data))
+                pool.require(receipt["create"]["status"] == receipt["purge"]["status"] == 204
+                             and receipt["purge"]["versionId"] == marker,
+                             "The source did not accept both marker operations")
+                try:
+                    pool.wait_for("legacy watcher removes the exact target marker", lambda: not marker_on_target(),
+                                  25, poll_interval=0.10)
+                    receipt["targetMarkerPurged"] = True
+                finally:
+                    readbacks("after-source-purge")
+            finally:
+                pool.write_json(cluster.evidence / "replication-marker-only-receipts.json", receipt)
+
     def activate_tier(self, cluster, node, ledger, timeout, stage):
         self._run_feature_phases(f"activation-{stage}", {"tier": self.tier}, self._activate_tier,
                                  cluster, node, ledger, timeout)
@@ -497,10 +559,17 @@ class Features:
         while self.replica_pending_deletes:
             version = self.replica_pending_deletes[0]
             if version is None:
-                delete_with_marker(s3, ledger, REPL_BUCKET, REPL_HISTORY_KEY)
+                reply = delete_with_marker(s3, ledger, REPL_BUCKET, REPL_HISTORY_KEY)
             else:
-                delete_noncurrent_version(s3, ledger, REPL_BUCKET, REPL_HISTORY_KEY, version)
+                reply = delete_noncurrent_version(s3, ledger, REPL_BUCKET, REPL_HISTORY_KEY, version)
                 self.replica_purged_versions.append(version)
+            response = reply.get("ResponseMetadata", {})
+            self.replica_delete_receipts.append({
+                "action": "create-marker" if version is None else "purge-version",
+                "versionId": reply.get("VersionId") if version is None else version,
+                "status": response.get("HTTPStatusCode"),
+                "requestId": response.get("RequestId"),
+            })
             self.replica_pending_deletes.pop(0)
 
     def _verify_replica_backlog(self, _feature, cluster, ledger, timeout):

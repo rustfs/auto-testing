@@ -69,7 +69,10 @@ FULL_CASES = tuple(name for name in CASES if name not in LEGACY_MANAGEMENT_CASES
 RC_CASES = {name for name in CASES if name.startswith(("tier-", "replication-", "all-features-"))}
 SCANNER_CASES = {"scanner-cold", "scanner-hot-rebalance"}
 TIER_CASES = {"tier-hot-rebalance", "tier-hot-no-rebalance", "all-features-hot-rebalance"}
-CONTEXTS = ("original", "scanner-after-upgrade", "tier-after-upgrade", "bucket-metadata-after-upgrade", "fresh-target")
+DEFAULT_CONTEXTS = ("original", "scanner-after-upgrade", "tier-after-upgrade", "bucket-metadata-after-upgrade", "fresh-target")
+REPLICATION_RESTART_CONTEXT = "replication-restart-without-scanner"
+MARKER_ONLY_CONTEXT = "replication-marker-only"
+CONTEXTS = (*DEFAULT_CONTEXTS, REPLICATION_RESTART_CONTEXT, MARKER_ONLY_CONTEXT)
 FROZEN_TIER_ADD_SOURCE = (
     "1c8088d0b2af0a1afc8df128014b2176037a0622",
     "ae77d173c520d523b7fd48fea93e8f8c4ad0c496b16cb47f14660677621424d5",
@@ -84,6 +87,9 @@ def follow_up_contexts(name):
         yield "scanner-after-upgrade"
     if name in TIER_CASES:
         yield "tier-after-upgrade"
+    if name == "replication-cold-no-rebalance":
+        yield REPLICATION_RESTART_CONTEXT
+        yield MARKER_ONLY_CONTEXT
     if CASES[name][2] != "none" and name not in SCANNER_CASES | TIER_CASES:
         yield "bucket-metadata-after-upgrade"
     if CASES[name][2] != "none" or name in SCANNER_CASES | TIER_CASES or name in RC_CASES:
@@ -237,7 +243,7 @@ class Plan:
         pool.require(isinstance(cases, (list, tuple)) and cases and all(
             isinstance(case, str) and case in CASES for case in cases
         ) and len(cases) == len(set(cases)), f"Invalid or repeated case names: {cases}")
-        contexts = config.get("contexts", list(CONTEXTS))
+        contexts = config.get("contexts", list(DEFAULT_CONTEXTS))
         pool.require(
             isinstance(contexts, list) and contexts and all(isinstance(context, str) and context in CONTEXTS for context in contexts)
             and len(contexts) == len(set(contexts)), f"Invalid or repeated test contexts: {contexts}",
@@ -456,13 +462,26 @@ def exercise_multipart_fence(cluster, nodes, ledger, status, operation, phases):
         }),
         ("abort_multipart_upload", MPU_ABORT_KEY, abort_upload.upload_id, {}),
     ]
-    receipts, failures = {}, []
+    receipts, listings, failures = {}, {}, []
+    expected_uploads = sorted((key, pending.upload_id) for key, pending in ledger.uploads.items())
     for node in nodes:
-        try:
-            with cluster.s3(node) as s3:
+        with cluster.s3(node) as s3:
+            try:
                 ledger.verify_pending_upload(s3)
-        except (AssertionError, ClientError) as error:
-            failures.append(f"node{node} ListParts during migration: {error}")
+            except (AssertionError, ClientError) as error:
+                failures.append(f"node{node} ListParts during migration: {error}")
+            observed = listings[node] = []
+            try:
+                pages = s3.get_paginator("list_multipart_uploads").paginate(
+                    Bucket=pool.BUCKET, PaginationConfig={"PageSize": 1},
+                )
+                for ordinal, page in enumerate(pages, start=1):
+                    pool.require(ordinal <= len(expected_uploads), "Unexpected multipart listing page")
+                    observed.extend((row["Key"], row["UploadId"]) for row in page.get("Uploads", []))
+                pool.require(sorted(observed) == expected_uploads,
+                             "Paginated listing differs from the existing user uploads")
+            except (AssertionError, ClientError) as error:
+                failures.append(f"node{node} ListMultipartUploads during migration: {error}")
     with cluster.s3(nodes[-1]) as s3:
         for action, key, upload_id, arguments in calls:
             active_before = rebalance_active(status(), operation, require_progress=False)
@@ -495,7 +514,9 @@ def exercise_multipart_fence(cluster, nodes, ledger, status, operation, phases):
                 else:
                     ledger.aborted_uploads[key] = upload_id
             failures.append(f"{action} was accepted after observing active migration")
-    pool.write_json(cluster.evidence / "rebalance-multipart-fence.json", {"operationId": operation, "calls": receipts})
+    pool.write_json(cluster.evidence / "rebalance-multipart-fence.json", {
+        "operationId": operation, "calls": receipts, "uploadListings": listings,
+    })
     phases["rebalance-multipart-mutations"] = (
         {"pass": False, "error": "; ".join(failures)} if failures else {"pass": True}
     )
@@ -664,6 +685,8 @@ def run_case(plan, name, source, target, rc, image, work, evidence, binary_diges
         upgrade = "fresh"
     defer_tier = context == "tier-after-upgrade"
     defer_scanner = context == "scanner-after-upgrade" or (defer_tier and name != "all-features-hot-rebalance")
+    restart_replication_source = context == REPLICATION_RESTART_CONTEXT
+    marker_only = context == MARKER_ONLY_CONTEXT
     allocations = plan.scenario.pool_allocations()
     if expansion == "none":
         allocations = allocations[:plan.existing_pools]
@@ -686,7 +709,7 @@ def run_case(plan, name, source, target, rc, image, work, evidence, binary_diges
     )
     if features.peers:
         server_env["RUSTFS_OUTBOUND_ALLOW_ORIGINS"] = ",".join(f"http://node{node}:9000" for node in features.peers)
-    if defer_scanner or name in LEGACY_MANAGEMENT_CASES:
+    if defer_scanner or restart_replication_source or marker_only or name in LEGACY_MANAGEMENT_CASES:
         server_env["RUSTFS_SCANNER_ENABLED"] = "false"
     with pool.fixture(
         target, image, evidence, name, nodes, node_drives=nodes_drives, scratch=work, server_env=server_env,
@@ -717,7 +740,7 @@ def run_case(plan, name, source, target, rc, image, work, evidence, binary_diges
         if features.peers or features.expiry:
             ledger.checkpoint(cluster, existing, "source-before-features", null_tag_alias_nodes=null_tag_alias_nodes)
         phases["current"] = "source-features"
-        features.prepare(cluster, existing, ledger)
+        features.prepare(cluster, existing, ledger, marker_only=marker_only)
         if not defer_tier:
             features.activate_tier(cluster, existing[0], ledger, plan.timeout, "source")
         ledger.checkpoint(cluster, existing, "source", null_tag_alias_nodes=null_tag_alias_nodes)
@@ -825,7 +848,46 @@ def run_case(plan, name, source, target, rc, image, work, evidence, binary_diges
         if fault and fault.kind == "heal":
             verify_recovery(cluster, active, ledger, fault, plan.timeout)
         phases["current"] = "feature-workload"
-        started_features = features.begin_operations(cluster, active, ledger)
+        if marker_only:
+            try:
+                features.verify_marker_only_purge(cluster, active, ledger, plan.timeout)
+            except (AssertionError, ClientError) as error:
+                phases["replication-marker-only-purge"] = {"pass": False, "error": str(error)}
+            else:
+                phases["replication-marker-only-purge"] = {"pass": True}
+        else:
+            started_features = features.begin_operations(cluster, active, ledger)
+        if restart_replication_source:
+            phases["current"] = "replication-source-restart"
+            deletes = features.replica_delete_receipts
+            pool.write_json(cluster.evidence / "replication-peer-down-delete-responses.json", deletes)
+            pool.require([reply["action"] for reply in deletes] == ["purge-version", "create-marker"]
+                         and all(reply["status"] == 204 and reply["versionId"] for reply in deletes)
+                         and not features.replica_pending_deletes,
+                         "The source must acknowledge both deletes before the restart")
+            pool.require(not cluster.state(features.replica)["Running"], "The replication target must remain stopped")
+            ledger.record_checkpoint(cluster, active, "replication-peer-down-before-source-restart", phases)
+            previous_processes = cluster.processes(active)
+            cluster.stop(active)
+            cluster.start(active)
+            cluster.wait_ready(active)
+            wait_fixture_write_quorum(cluster, active, "replication-source-restart")
+            restarted_processes = cluster.processes(active)
+            pool.require(all(restarted_processes[node] != previous_processes[node] for node in active),
+                         "The outage checkpoint did not restart every source node")
+            scanner_env = '{{range .Config.Env}}{{if eq . "RUSTFS_SCANNER_ENABLED=false"}}disabled{{end}}{{end}}'
+            scanner_disabled = {
+                node: pool.run("docker", "inspect", "--format", scanner_env, cluster.name(node)) == "disabled"
+                for node in active
+            }
+            pool.require(all(scanner_disabled.values()), "The restarted source must keep Scanner disabled")
+            pool.require(not cluster.state(features.replica)["Running"], "The replication target restarted too early")
+            pool.write_json(cluster.evidence / "replication-source-restart.json", {
+                "before": previous_processes, "after": restarted_processes,
+                "scannerDisabled": scanner_disabled, "targetRunning": False,
+            })
+            verify_binaries(cluster, active_digests, "replication-source-restart")
+            ledger.record_checkpoint(cluster, active, "replication-peer-down-after-source-restart", phases)
         phases["current"] = "rebalance"
         operation = None
         try:
@@ -844,7 +906,8 @@ def run_case(plan, name, source, target, rc, image, work, evidence, binary_diges
             if rebalance != "none":
                 phases["rebalance"] = {"pass": True, "operationId": operation}
         phases["current"] = "feature-convergence"
-        features.settle_operations(cluster, active, ledger, started_features, plan.timeout)
+        if not marker_only:
+            features.settle_operations(cluster, active, ledger, started_features, plan.timeout)
         if fault and fault.kind == "scanner":
             phases["current"] = "scanner-recovery"
             try:
