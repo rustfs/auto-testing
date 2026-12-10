@@ -95,6 +95,8 @@ Replay copies the old drive trees onto fresh isolated ext4 filesystems and check
 
 `candidateQualification` can accept the pinned beta.11 package's known TierAdd prepare-lock timeout or commit-replay precondition failure. The original case must have no other failed phase, the independently seeded `tier-after-upgrade` continuation must pass, and the historical transition and both transaction checks must pass. The result retains the original failed response and identifies the accepted frozen source limitation. Other source artifacts and other TierAdd errors retain their original failure verdict.
 
+The version-only GitHub Actions `full` workflow runs with the resolved plan. Its Tier cases record transaction recovery as `not-verified` and exit nonzero. Use the capture and replay commands above on a dedicated test host to complete the recovery checks for the selected artifact pair.
+
 ## Run an exact pair on a dedicated Linux test host
 
 Use Docker, Python with boto3, curl, dpkg-deb, ext4 tooling and noninteractive sudo for loop devices. Fetch public release metadata and Actions artifacts with authenticated `gh`. The checked-in example pins one beta.11-to-nightly pair for deterministic manual execution.
