@@ -451,13 +451,26 @@ def exercise_multipart_fence(cluster, nodes, ledger, status, operation, phases):
         }),
         ("abort_multipart_upload", MPU_ABORT_KEY, abort_upload.upload_id, {}),
     ]
-    receipts, failures = {}, []
+    receipts, listings, failures = {}, {}, []
+    expected_uploads = sorted((key, pending.upload_id) for key, pending in ledger.uploads.items())
     for node in nodes:
-        try:
-            with cluster.s3(node) as s3:
+        with cluster.s3(node) as s3:
+            try:
                 ledger.verify_pending_upload(s3)
-        except (AssertionError, ClientError) as error:
-            failures.append(f"node{node} ListParts during migration: {error}")
+            except (AssertionError, ClientError) as error:
+                failures.append(f"node{node} ListParts during migration: {error}")
+            observed = listings[node] = []
+            try:
+                pages = s3.get_paginator("list_multipart_uploads").paginate(
+                    Bucket=pool.BUCKET, PaginationConfig={"PageSize": 1},
+                )
+                for ordinal, page in enumerate(pages, start=1):
+                    pool.require(ordinal <= len(expected_uploads), "Unexpected multipart listing page")
+                    observed.extend((row["Key"], row["UploadId"]) for row in page.get("Uploads", []))
+                pool.require(sorted(observed) == expected_uploads,
+                             "Paginated listing differs from the existing user uploads")
+            except (AssertionError, ClientError) as error:
+                failures.append(f"node{node} ListMultipartUploads during migration: {error}")
     with cluster.s3(nodes[-1]) as s3:
         for action, key, upload_id, arguments in calls:
             active_before = rebalance_active(status(), operation, require_progress=False)
@@ -490,7 +503,9 @@ def exercise_multipart_fence(cluster, nodes, ledger, status, operation, phases):
                 else:
                     ledger.aborted_uploads[key] = upload_id
             failures.append(f"{action} was accepted after observing active migration")
-    pool.write_json(cluster.evidence / "rebalance-multipart-fence.json", {"operationId": operation, "calls": receipts})
+    pool.write_json(cluster.evidence / "rebalance-multipart-fence.json", {
+        "operationId": operation, "calls": receipts, "uploadListings": listings,
+    })
     phases["rebalance-multipart-mutations"] = (
         {"pass": False, "error": "; ".join(failures)} if failures else {"pass": True}
     )
