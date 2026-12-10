@@ -133,7 +133,9 @@ def inspect_9669_disk_trees(
                 if not child.is_dir():
                     continue
                 finished_marker = child / "delete-commit-finished"
-                receipt_file = child / "delete-quorum-committed.json"
+                receipt_file = child / "delete-quorum-committed"
+                if not receipt_file.is_file():
+                    receipt_file = child / "delete-quorum-committed.json"
                 backup_file = child / "xl.meta.bkp"
                 if finished_marker.exists() or receipt_file.exists():
                     receipt_data = {}
@@ -741,6 +743,25 @@ def exercise_local_rustfs(binary: Path) -> dict:
             held_bucket.rename(blocked_bucket)
 
         before_restart_disk = inspect_9669_disk_trees(disks, BUCKET, OBJECT)
+        # Degraded DELETE ran with disks[3] blocked, so disks[0..2] must hold committed TxA
+        # receipts (`delete-quorum-committed`) while disks[3] has not yet received TxA.
+        online_tx_a_ids = set()
+        for idx in range(3):
+            tx_a = before_restart_disk["drives"][idx].get("tx_a")
+            if (
+                not isinstance(tx_a, dict)
+                or tx_a.get("state") not in ("QuorumCommitted", "CommitFinished")
+                or not tx_a.get("receipt_sha256")
+            ):
+                raise AssertionError(f"Expected committed TxA receipt on online drive {idx} before restart, got {tx_a!r}")
+            online_tx_a_ids.add(tx_a["transaction_id"])
+        if len(online_tx_a_ids) != 1:
+            raise AssertionError(f"Expected a single shared TxA transaction across disks[0..2], got {online_tx_a_ids!r}")
+        expected_tx_a_id = next(iter(online_tx_a_ids))
+        if before_restart_disk["drives"][3].get("tx_a") is not None:
+            raise AssertionError(
+                f"Blocked drive 3 should not hold TxA before restart, got {before_restart_disk['drives'][3].get('tx_a')!r}"
+            )
 
         # Restart RustFS to force durable MRF replay against the 0/4 live xl.meta + 1/4 TxB state.
         with _four_disk_rustfs(binary, access_key, secret_key, root, log_name="server-replay.log") as (port, disks):
@@ -768,8 +789,9 @@ def exercise_local_rustfs(binary: Path) -> dict:
             if parked_snapshot is None or parked_row is None:
                 raise AssertionError("MRF responsibility did not park as blocked_delete_legacy_ambiguous")
 
-            # Verify TxB xl.meta.bkp and 0/4 live xl.meta survived MRF replay & returning-drive
-            # TxA convergence on disks[3], then snapshot the post-park steady state before Admin heal.
+            # Verify TxB xl.meta.bkp and 0/4 live xl.meta survived MRF replay, and that TxA
+            # converged to CommitFinished across all 4/4 drives (disks[0..2] + returning disks[3]),
+            # then snapshot the post-park steady state before Admin heal.
             parked_disk = inspect_9669_disk_trees(disks, BUCKET, OBJECT)
             if any(d["live_xl_meta_present"] for d in parked_disk["drives"]):
                 raise AssertionError("MRF replay resurrected live xl.meta on at least one drive")
@@ -788,9 +810,17 @@ def exercise_local_rustfs(binary: Path) -> dict:
                 before_amb["tx_b"]["backup_size"],
             ):
                 raise AssertionError("TxB LegacyAmbiguous xl.meta.bkp was modified or dropped during MRF replay")
-            for b_drv, p_drv in zip(before_restart_disk["drives"], parked_disk["drives"]):
-                if b_drv.get("tx_a") is not None and p_drv.get("tx_a") != b_drv.get("tx_a"):
-                    raise AssertionError(f"Existing TxA receipt on drive {b_drv['disk']} mutated during MRF replay")
+            for idx, p_drv in enumerate(parked_disk["drives"]):
+                tx_a = p_drv.get("tx_a")
+                if (
+                    not isinstance(tx_a, dict)
+                    or tx_a.get("transaction_id") != expected_tx_a_id
+                    or tx_a.get("state") != "CommitFinished"
+                    or not tx_a.get("receipt_sha256")
+                ):
+                    raise AssertionError(
+                        f"Expected TxA {expected_tx_a_id} in CommitFinished on drive {idx} after MRF park, got {tx_a!r}"
+                    )
 
             # Verify quiescence across backoff ticks.
             timeline = []
@@ -844,12 +874,12 @@ def exercise_local_rustfs(binary: Path) -> dict:
 
             # Trigger explicit Admin v3 object heal twice within 15-min suppression window.
             heal_body = json.dumps({"recursive": False, "dryRun": False, "remove": False, "recreate": False, "scanMode": 0}).encode("utf-8")
-            for _ in range(2):
+            for attempt in range(1, 3):
                 h_status, h_raw = _signed_request(
                     port, access_key, secret_key, "POST", f"/rustfs/admin/v3/heal/{BUCKET}/{OBJECT}", body=heal_body
                 )
                 if h_status != 200:
-                    raise AssertionError(f"Admin heal trigger failed: HTTP {h_status}")
+                    raise AssertionError(f"Admin heal trigger {attempt} failed: HTTP {h_status}")
                 token = json.loads(h_raw.decode("utf-8"))["clientToken"]
                 poll_deadline = time.monotonic() + 20
                 while time.monotonic() < poll_deadline:
@@ -864,12 +894,29 @@ def exercise_local_rustfs(binary: Path) -> dict:
                     if p_status == 200 and json.loads(p_raw.decode("utf-8")).get("summary") in ("finished", "stopped"):
                         break
                     time.sleep(0.2)
+                else:
+                    raise AssertionError(f"Admin v3 object heal attempt {attempt} timed out before finishing")
 
             after_disk = inspect_9669_disk_trees(disks, BUCKET, OBJECT)
-            validate_9669_on_disk_preservation(parked_disk, after_disk, require_tx_a=False)
+            validate_9669_on_disk_preservation(parked_disk, after_disk, require_tx_a=True)
 
             events = _collect_all_log_events(root, log_name="server-replay.log")
-            validate_heal_storage_repair_op_logs(events, bucket=BUCKET, obj=OBJECT, version_id=None, expected_attempts=2)
+            validate_heal_storage_repair_op_logs(
+                events,
+                bucket=BUCKET,
+                obj=OBJECT,
+                version_id=None,
+                operation="heal_mrf_object_at_incarnation",
+                expected_attempts=1,
+            )
+            validate_heal_storage_repair_op_logs(
+                events,
+                bucket=BUCKET,
+                obj=OBJECT,
+                version_id=None,
+                operation="recover_delete_transactions",
+                expected_attempts=2,
+            )
             validate_scheduler_blocked_event(events, bucket=BUCKET, obj=OBJECT, version_id=None)
 
             # Resolve residue on disk and verify recheck convergence.

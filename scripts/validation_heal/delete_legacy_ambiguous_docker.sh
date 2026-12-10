@@ -212,6 +212,19 @@ jq -e --arg node "$owner_node_id" '
   .[0].reply.code == "invalid_action"
 ' "$evidence/last-response" >/dev/null
 
+# Re-verify responsibility remains blocked_delete_legacy_ambiguous with accepted == null after invalid_action.
+signed -f "$endpoint/rustfs/admin/v4/heal/mrf/cluster/responsibilities" > "$evidence/responsibilities-after-risk.json"
+jq -e --arg node "$owner_node_id" --arg rid "$rid" --arg bucket "$bucket" --arg key "$key" '
+  .pageComplete == true and
+  any(.nodes[]; .nodeId == $node and (.reply.snapshot.heldCount >= 1) and
+    any(.reply.snapshot.responsibilities[]?;
+      .responsibilityId == $rid and
+      .bucket == $bucket and
+      .object == $key and
+      .status == "blocked_delete_legacy_ambiguous" and
+      .accepted == null))
+' "$evidence/responsibilities-after-risk.json" >/dev/null
+
 # Trigger explicit Admin v3 object heal twice within the 15-min suppression window.
 heal_body='{"recursive":false,"dryRun":false,"remove":false,"recreate":false,"scanMode":0}'
 heal_hash="$(printf '%s' "$heal_body" | openssl dgst -sha256 | awk '{print $NF}')"
@@ -244,7 +257,22 @@ from scripts.validation_heal.delete_legacy_ambiguous_9669 import (
 )
 
 events = parse_rustfs_log_events(Path(log_path))
-validate_heal_storage_repair_op_logs(events, bucket=bucket, obj=key, version_id=None, expected_attempts=2)
+validate_heal_storage_repair_op_logs(
+    events,
+    bucket=bucket,
+    obj=key,
+    version_id=None,
+    operation="heal_mrf_object_at_incarnation",
+    expected_attempts=1,
+)
+validate_heal_storage_repair_op_logs(
+    events,
+    bucket=bucket,
+    obj=key,
+    version_id=None,
+    operation="recover_delete_transactions",
+    expected_attempts=2,
+)
 validate_scheduler_blocked_event(events, bucket=bucket, obj=key, version_id=None)
 
 cluster_resp = json.loads(Path(resp_path).read_text())
@@ -264,6 +292,23 @@ validate_mrf_parked_listing_and_quiescence(
     incarnation_id=next(r["bucketIncarnationId"] for r in owner_snapshot["responsibilities"] if r["object"] == key),
 )
 PY
+
+# Verify TxB xl.meta.bkp byte preservation, 0/9 live xl.meta, and 404 HEAD AFTER both Admin v3 heals and BEFORE cleanup.
+post_heal_sha="$(docker exec "${containers[0]}" openssl dgst -sha256 "/data/disk1/$bucket/$key/$txb_uuid/xl.meta.bkp" | awk '{print $NF}')"
+if [[ "$post_heal_sha" != "$txb_sha" ]]; then
+  echo "TxB xl.meta.bkp mutated after Admin v3 heals: $post_heal_sha != $txb_sha" >&2
+  exit 1
+fi
+for node in "${containers[@]}"; do
+  docker exec "$node" sh -ec '
+    for d in /data/disk1 /data/disk2 /data/disk3; do
+      test ! -e "$d/$1/$2/xl.meta"
+    done
+  ' sh "$bucket" "$key"
+done
+for url in "${endpoints[@]}"; do
+  expect_status 404 -I "$url/$bucket/$key"
+done
 
 # Operator resolves TxB residue and calls recheck; MRF converges cleanly while S3 HEAD stays 404.
 docker exec "${containers[0]}" rm -rf "/data/disk1/$bucket/$key/$txb_uuid"

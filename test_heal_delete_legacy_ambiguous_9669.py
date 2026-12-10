@@ -64,7 +64,7 @@ def _seed_real_9669_disks(base_dir: Path, drive_count: int = 12, ambiguous_drive
         tx_a_dir = obj_dir / TX_A_UUID
         tx_a_dir.mkdir(parents=True, exist_ok=True)
         (tx_a_dir / "delete-commit-finished").write_bytes(b"")
-        (tx_a_dir / "delete-quorum-committed.json").write_text(
+        (tx_a_dir / "delete-quorum-committed").write_text(
             json.dumps({"journal": {"committed": True}, "finished": True}),
             encoding="utf-8",
         )
@@ -268,6 +268,10 @@ class HarnessScriptContractTests(unittest.TestCase):
             "blocked_delete_legacy_ambiguous",
             "xl.meta.bkp",
             "validate_heal_storage_repair_op_logs",
+            'operation="heal_mrf_object_at_incarnation"',
+            'operation="recover_delete_transactions"',
+            "responsibilities-after-risk.json",
+            "post_heal_sha",
             "validate_scheduler_blocked_event",
             "validate_mrf_parked_listing_and_quiescence",
         ):
@@ -299,7 +303,7 @@ def test_validator_disk_tree_mutation_fails_closed(mutation: str) -> None:
             (roots[0] / BUCKET / OBJECT / TX_B_UUID / "xl.meta.bkp").write_bytes(b"corrupted")
         elif mutation == "dropped-txa-receipt":
             (roots[3] / BUCKET / OBJECT / TX_A_UUID / "delete-commit-finished").unlink()
-            (roots[3] / BUCKET / OBJECT / TX_A_UUID / "delete-quorum-committed.json").unlink()
+            (roots[3] / BUCKET / OBJECT / TX_A_UUID / "delete-quorum-committed").unlink()
         elif mutation == "live-xl-meta":
             (roots[0] / BUCKET / OBJECT / "xl.meta").write_bytes(b"resurrected")
         after = inspect_9669_disk_trees(roots, BUCKET, OBJECT)
