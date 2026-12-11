@@ -517,6 +517,7 @@ class Case:
             if self.zero_heal_task_timeout:
                 target_endpoint = f'http://node{self.target + 1}:9000/data/rustfs1/mnmd'
                 self.wait_verified_generation(survivors[0], target_endpoint, earliest)
+                self.observe_admin_deadline(survivors[0])
             self.wait_repair(replacement, large, reference)
         except ValueError:
             # Preserve the failed physical verdict even if survivor-backed
@@ -527,8 +528,6 @@ class Case:
             except Exception as exc:
                 self.record('post-failure-read-error', {'type': type(exc).__name__})
             raise
-        if self.zero_heal_task_timeout:
-            self.observe_admin_deadline(survivors[0])
         self.read(names, 'recovered-read')
         self.assertions['allNodeContentVerified'] = True
         self.stop(names)
