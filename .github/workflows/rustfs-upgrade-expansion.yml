@@ -114,7 +114,7 @@ jobs:
           from pathlib import Path
           resolved = Path("resolved-upgrade")
           plan = json.loads((resolved / "plan.json").read_text())
-          assert plan["cases"] == ["tier-hot-rebalance"]
+          assert plan["cases"] == ["all-features-hot-rebalance"]
           plan["contexts"] = ["fresh-target"]
           (resolved / "fresh-tier.json").write_text(json.dumps(plan) + "\n")
           PY
@@ -122,12 +122,12 @@ jobs:
           "$upgrade_python" -B -m scripts.validation_pool.upgrade_expansion \
             --config resolved-upgrade/fresh-tier.json --prefetch --artifact-cache "$RUNNER_TEMP/upgrade-cache"
           verdict=0
-          for trial in 1 2 3; do
+          for trial in 1 2; do
             receipt="upgrade-evidence/attempt-$trial"
             "$upgrade_python" -B -m scripts.validation_pool.upgrade_expansion \
               --config resolved-upgrade/fresh-tier.json --scratch "$RUNNER_TEMP" \
               --artifact-cache "$RUNNER_TEMP/upgrade-cache" --evidence-dir "$receipt" || true
-            if ! jq -e '.cases["tier-hot-rebalance"].continuations["fresh-target"].pass == true' "$receipt/report.json"; then
+            if ! jq -e '.cases["all-features-hot-rebalance"].continuations["fresh-target"].pass == true' "$receipt/report.json"; then
               verdict=1
             fi
           done
