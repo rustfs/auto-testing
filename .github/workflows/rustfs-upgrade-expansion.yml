@@ -104,12 +104,55 @@ jobs:
         with:
           name: resolved-upgrade
           path: resolved-upgrade
-      - name: Run on independent loop-backed drives
+      - uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7
+        with:
+          repository: rustfs/rustfs
+          ref: 3169b2996fc6c9b441c7e5f834c2d8ceb784417c
+          path: tier-codec-source
+          persist-credentials: false
+      - name: Build the locked Tier media readers
+        env:
+          CARGO_BUILD_JOBS: '2'
+          CARGO_INCREMENTAL: '0'
+          CARGO_PROFILE_DEV_DEBUG: '0'
         run: |
+          sudo apt-get -q update
+          sudo apt-get -qy install build-essential cmake pkg-config clang lld libclang-dev libssl-dev protobuf-compiler
           python3 -m venv "$RUNNER_TEMP/upgrade-test"
           "$RUNNER_TEMP/upgrade-test/bin/pip" install boto3==1.40.72
-          "$RUNNER_TEMP/upgrade-test/bin/python" -B -m scripts.validation_pool.upgrade_expansion \
-            --config resolved-upgrade/plan.json --scratch "$RUNNER_TEMP" --evidence-dir upgrade-evidence
+          "$RUNNER_TEMP/upgrade-test/bin/python" -B -m scripts.validation_pool.prepare_tier_intent_reader \
+            --rustfs tier-codec-source --commit 3169b2996fc6c9b441c7e5f834c2d8ceb784417c \
+            --output "$RUNNER_TEMP/tier-codec"
+          (
+            cd "$RUNNER_TEMP/tier-codec"
+            cargo build --locked -p rustfs-ecstore --example tier-intent-payload
+            cargo build --locked -p rustfs-filemeta --example dump_fileinfo
+          )
+          mkdir -p "$RUNNER_TEMP/nightly-tier/tier-tools"
+          (
+            cd "$RUNNER_TEMP/nightly-tier/tier-tools"
+            for reader in tier-intent-payload dump_fileinfo; do
+              install -m 755 "$RUNNER_TEMP/tier-codec/target/debug/examples/$reader" "$reader"
+            done
+            sha256sum tier-intent-payload dump_fileinfo > artifacts.sha256
+            cp "$RUNNER_TEMP/tier-codec/source.json" source.json
+          )
+      - name: Capture beta.11 drives and replay them with the pinned nightly
+        run: |
+          upgrade_work="$RUNNER_TEMP/nightly-tier"
+          cp resolved-upgrade/*.json "$upgrade_work/"
+          ln -s "$GITHUB_WORKSPACE/scripts" "$upgrade_work/scripts"
+          cd "$upgrade_work"
+          upgrade_path="$RUNNER_TEMP/upgrade-test/bin:/usr/sbin:/usr/bin:/sbin:/bin"
+          sudo -n env "PATH=$upgrade_path" python3 -B -m scripts.validation_pool.upgrade_expansion \
+            --config plan.json --prefetch --artifact-cache cache
+          status=0
+          sudo -n env "PATH=$upgrade_path" bash "$GITHUB_WORKSPACE/scripts/validation_pool/run_nightly_tier_replay.sh" || status=$?
+          if [[ -d evidence ]]; then
+            sudo -n cp -a evidence "$GITHUB_WORKSPACE/upgrade-evidence"
+            sudo -n chown -R "$(id -u):$(id -g)" "$GITHUB_WORKSPACE/upgrade-evidence"
+          fi
+          exit "$status"
       - if: always()
         uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
         with:
