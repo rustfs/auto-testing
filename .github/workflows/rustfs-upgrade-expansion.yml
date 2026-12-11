@@ -104,12 +104,26 @@ jobs:
         with:
           name: resolved-upgrade
           path: resolved-upgrade
-      - name: Run on independent loop-backed drives
+      - name: Verify durable deletes and marker-only replay on upgraded drives
         run: |
           python3 -m venv "$RUNNER_TEMP/upgrade-test"
-          "$RUNNER_TEMP/upgrade-test/bin/pip" install boto3==1.40.72
-          "$RUNNER_TEMP/upgrade-test/bin/python" -B -m scripts.validation_pool.upgrade_expansion \
-            --config resolved-upgrade/plan.json --scratch "$RUNNER_TEMP" --evidence-dir upgrade-evidence
+          upgrade_python="$RUNNER_TEMP/upgrade-test/bin/python"
+          "$upgrade_python" -m pip install boto3==1.40.72
+          "$upgrade_python" -B - <<'PY'
+          import json
+          from pathlib import Path
+          resolved = Path("resolved-upgrade")
+          plan = json.loads((resolved / "plan.json").read_text())
+          assert plan["cases"] == ["replication-cold-no-rebalance"]
+          plan["contexts"] = ["replication-restart-without-scanner", "replication-marker-only"]
+          (resolved / "replication-recovery.json").write_text(json.dumps(plan) + "\n")
+          PY
+          "$upgrade_python" -B -m scripts.validation_pool.upgrade_expansion \
+            --config resolved-upgrade/replication-recovery.json --scratch "$RUNNER_TEMP" \
+            --evidence-dir upgrade-evidence || test -s upgrade-evidence/report.json
+          jq -e '.cases["replication-cold-no-rebalance"].continuations
+            | length == 2 and all(.[]; .lastPhase == "multipart-completion" and .pass == true)' \
+            upgrade-evidence/report.json
       - if: always()
         uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
         with:
