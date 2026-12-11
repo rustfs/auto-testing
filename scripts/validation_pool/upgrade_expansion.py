@@ -707,6 +707,8 @@ def run_case(plan, name, source, target, rc, image, work, evidence, binary_diges
         {"RUSTFS_SCANNER_CYCLE": "10", "RUSTFS_SCANNER_START_DELAY_SECS": "2"}
         if name.startswith("scanner") or features.expiry or features.tier else {}
     )
+    if context == "fresh-target" and features.tier:
+        server_env["RUST_LOG"] = "warn,rustfs_ecstore::bucket::lifecycle=debug,rustfs_ecstore::services::tier=debug"
     if features.peers:
         server_env["RUSTFS_OUTBOUND_ALLOW_ORIGINS"] = ",".join(f"http://node{node}:9000" for node in features.peers)
     if defer_scanner or restart_replication_source or marker_only or name in LEGACY_MANAGEMENT_CASES:
