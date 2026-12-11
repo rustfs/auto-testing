@@ -23,13 +23,12 @@ export class BucketsPage {
     await dialog.locator("#bucket-name").fill(name);
 
     if (versioning) {
-      const versioningToggle = dialog
-        .getByRole("checkbox", { name: /versioning/i })
-        .or(dialog.getByRole("switch", { name: /versioning/i }))
-        .first();
+      const versioningToggle = dialog.locator(
+        'xpath=.//label[normalize-space()="Version"]/ancestor::*[@data-slot="field"][1]//*[@role="switch"]',
+      );
       await expect(versioningToggle).toBeVisible();
       await versioningToggle.click();
-      await expect(versioningToggle).toBeChecked();
+      await expect(versioningToggle).toHaveAttribute("aria-checked", "true");
     }
 
     await dialog.getByRole("button", { name: /create|confirm|submit|save/i }).last().click();
@@ -45,21 +44,5 @@ export class BucketsPage {
     await this.page.goto(consolePath(`browser/?bucket=${encodeURIComponent(name)}`), {
       waitUntil: "domcontentloaded",
     });
-  }
-
-  async openBucketSettings(name: string): Promise<Locator> {
-    const row = this.page.getByRole("row").filter({ hasText: name });
-    const settingsButton = row.getByRole("button", { name: /settings|edit|more|actions/i }).first();
-    await expect(settingsButton).toBeVisible();
-    await settingsButton.click();
-
-    const settingsItem = this.page.getByRole("menuitem", { name: /settings|bucket settings/i }).first();
-    if (await settingsItem.isVisible().catch(() => false)) {
-      await settingsItem.click();
-    }
-
-    const dialog = this.page.getByRole("dialog");
-    await expect(dialog).toBeVisible();
-    return dialog;
   }
 }

@@ -23,10 +23,12 @@ export class UsersPage {
     await dialog.locator("#new-user-password").fill(password);
   }
 
-  async selectPolicy(dialog: Locator): Promise<void> {
-    const policySelector = dialog.getByRole("combobox", { name: /policy/i });
-    await expect(policySelector).toBeVisible();
-    await policySelector.click();
-    await this.page.getByRole("option", { name: /read.?only|readonly/i }).first().click();
+  async selectPolicyInCreateForm(dialog: Locator, policyName: string): Promise<void> {
+    await dialog.getByRole("button", { name: /^policy$/i }).click();
+    const option = this.page.locator("[data-slot='command-item']").filter({
+      hasText: new RegExp(`^${policyName.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}$`, "i"),
+    });
+    await expect(option.first()).toBeVisible();
+    await option.first().click();
   }
 }

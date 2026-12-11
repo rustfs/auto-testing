@@ -3,6 +3,7 @@ import os from "node:os";
 import path from "node:path";
 import { test, expect } from "../fixtures";
 import { BucketsPage } from "../pages/buckets-page";
+import { BucketSettingsPage } from "../pages/bucket-settings-page";
 import { createTestData } from "../test-data";
 
 test.describe("Bucket management", { tag: ["@console", "@environment:local"] }, () => {
@@ -56,36 +57,25 @@ test.describe("Bucket management", { tag: ["@console", "@environment:local"] }, 
   }) => {
     const { bucketName } = createTestData();
     const bucketsPage = new BucketsPage(consolePage);
+    const bucketSettingsPage = new BucketSettingsPage(consolePage);
     await bucketsPage.open();
     await bucketsPage.createBucket(bucketName, true);
 
-    const settingsDialog = await bucketsPage.openBucketSettings(bucketName);
-    const versioningToggle = settingsDialog
-      .getByRole("checkbox", { name: /versioning/i })
-      .or(settingsDialog.getByRole("switch", { name: /versioning/i }))
-      .first();
-    await expect(versioningToggle).toBeChecked();
+    await bucketSettingsPage.open(bucketName);
+    await expect(bucketSettingsPage.versioningSwitch).toHaveAttribute("aria-checked", "true");
   });
 
   test("P0-BKT-001 preserves bucket policy input when saving fails", async ({ consolePage }) => {
     const { bucketName } = createTestData();
     const bucketsPage = new BucketsPage(consolePage);
-    await bucketsPage.open();
-    await bucketsPage.createBucket(bucketName);
-    await bucketsPage.openBucket(bucketName);
-
-    await consolePage.getByRole("button", { name: /bucket policy|policy/i }).first().click();
-    const dialog = consolePage.getByRole("dialog");
-    await expect(dialog).toBeVisible();
-    const policyInput = dialog.locator("textarea").first();
-    await expect(policyInput).toBeVisible();
+    const bucketSettingsPage = new BucketSettingsPage(consolePage);
     const policyText = JSON.stringify(
       {
         Version: "2012-10-17",
         Statement: [
           {
             Effect: "Allow",
-            Principal: "*",
+            Principal: { AWS: ["*"] },
             Action: ["s3:GetObject"],
             Resource: [`arn:aws:s3:::${bucketName}/*`],
           },
@@ -94,27 +84,38 @@ test.describe("Bucket management", { tag: ["@console", "@environment:local"] }, 
       null,
       2,
     );
-    await policyInput.fill(policyText);
+    let policySaveCount = 0;
 
-    let policySaveFailed = false;
-    await consolePage.route(/policy/i, async (route) => {
-      const method = route.request().method();
-      if (method === "POST" || method === "PUT") {
-        policySaveFailed = true;
+    await consolePage.route("**/*", async (route) => {
+      const request = route.request();
+      const url = request.url();
+      if (
+        request.method() === "PUT" &&
+        url.includes(`/${bucketName}`) &&
+        /[?&]policy(?:=|&|$)/.test(url)
+      ) {
+        policySaveCount += 1;
         await route.fulfill({
           status: 500,
-          contentType: "application/json",
-          body: JSON.stringify({ message: "Injected policy save failure" }),
+          contentType: "application/xml",
+          body: "<Error><Message>forced policy save failure</Message></Error>",
         });
         return;
       }
-      await route.continue();
+      await route.fallback();
     });
 
-    await dialog.getByRole("button", { name: /save|apply|update/i }).last().click();
-    await expect.poll(() => policySaveFailed).toBe(true);
+    await bucketsPage.open();
+    await bucketsPage.createBucket(bucketName);
+    await bucketSettingsPage.open(bucketName);
+    const dialog = await bucketSettingsPage.openCustomPolicyEditor();
+    const policyInput = dialog.locator("textarea");
+    await policyInput.fill(policyText);
+    await dialog.getByRole("button", { name: /save policy/i }).click();
+
+    await expect.poll(() => policySaveCount).toBe(1);
     await expect(dialog).toBeVisible();
     await expect(policyInput).toHaveValue(policyText);
-    await expect(consolePage.getByText(/failed|error|unable/i).last()).toBeVisible();
+    await expect(consolePage.locator("body")).toContainText(/forced policy save failure|edit failed|failed/i);
   });
 });
