@@ -361,7 +361,14 @@ class Case:
                 previous = cluster
             records = cluster['records']
             if cluster['definitive'] and records:
-                original = generation(records, target, earliest, original=original, allow_incomplete=True)
+                pending = records
+                if len(records) == 1 and isinstance(records[0], dict) and records[0].get('state') == 'incomplete':
+                    reason = records[0].get('reason')
+                    require(isinstance(reason, str) and reason.strip(), 'incomplete replacement has no failure reason')
+                    # Bind the incomplete observation using the unfinished-state validation.
+                    # Only the original, unmodified response can certify completion below.
+                    pending = [{**records[0], 'state': 'running', 'reason': None}]
+                original = generation(pending, target, earliest, original=original)
                 if records[0]['state'] == 'completed':
                     self.assertions['replacementGenerationVerifiedWithZeroAdminTimeout'] = True
                     return
