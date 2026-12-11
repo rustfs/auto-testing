@@ -8,6 +8,7 @@ import subprocess
 import tarfile
 import tempfile
 import types
+import uuid
 import unittest
 from unittest.mock import Mock, patch
 
@@ -96,6 +97,43 @@ class ReplacementEvidenceTests(unittest.TestCase):
                     else:
                         observed = node.mounts()
                         self.assertFalse(observed[0]['endpointIsMountpoint'])
+
+    def test_zero_admin_timeout_requires_verified_completion_for_the_original_target(self):
+        target = 'http://node2:9000/data/rustfs1/mnmd'
+        token = str(uuid.uuid4())
+        record = {'taskId': token, 'generation': token, 'setDiskId': 'pool_0_set_0', 'targetSlots': [target],
+                  'state': 'running', 'reason': None, 'verifiedAt': None}
+
+        def response(entry, *, definitive=True):
+            return 200, json.dumps({'contractVersion': 2, 'scope': 'cluster_survivor_disks',
+                                    'cluster': {'definitive': definitive, 'records': [entry]}}).encode()
+
+        finished = {**record, 'state': 'completed', 'verifiedAt': 101}
+        new_token = str(uuid.uuid4())
+        outcomes = (
+            (finished, None),
+            ({**record, 'state': 'unrecoverable', 'reason': 'Heal task timeout'}, 'unrecoverable'),
+            ({**finished, 'verifiedAt': 99}, 'stale'),
+            ({**finished, 'targetSlots': ['http://node3:9000/data/rustfs1/mnmd']}, 'exact target'),
+            ({**finished, 'taskId': new_token, 'generation': new_token}, 'crossed replacement generations'),
+        )
+        for terminal, expected_error in outcomes:
+            with self.subTest(terminal=terminal), tempfile.TemporaryDirectory() as root:
+                case = self.case(root)
+                with (
+                    patch.object(case, 'endpoint', return_value='http://127.0.0.1:9000'),
+                    patch('scripts.node_replacement.signed_request', side_effect=[
+                        response(finished, definitive=False), response(record), response(terminal),
+                    ]),
+                    patch('scripts.node_replacement.time.sleep'),
+                ):
+                    if expected_error:
+                        with self.assertRaisesRegex(ValueError, expected_error):
+                            case.wait_verified_generation('survivor', target, earliest=100)
+                        self.assertNotIn('replacementGenerationVerifiedWithZeroAdminTimeout', case.assertions)
+                    else:
+                        case.wait_verified_generation('survivor', target, earliest=100)
+                        self.assertTrue(case.assertions['replacementGenerationVerifiedWithZeroAdminTimeout'])
 
     def test_ready_and_complete_object_parts_cannot_hide_missing_pool_metadata(self):
         with tempfile.TemporaryDirectory() as root:
