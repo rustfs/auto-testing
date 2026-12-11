@@ -91,7 +91,7 @@ test.describe("OIDC provider configuration", { tag: ["@console", "@environment:l
     await consolePage.getByLabel("Client ID").fill(clientId);
     await consolePage.getByLabel("Client Secret").fill(clientSecret);
     await consolePage.getByLabel("Scopes").fill(scopes.join(","));
-    await consolePage.getByLabel("Redirect URI").fill(redirectUri);
+    await consolePage.locator("#redirect_uri").fill(redirectUri);
 
     await consolePage.locator("details > summary").click();
     await consolePage.getByLabel("Groups Claim").fill("groups");
