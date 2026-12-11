@@ -13,7 +13,7 @@ export class UsersPage {
     await expect(addUserButton).toBeVisible();
     await addUserButton.click();
 
-    const dialog = this.page.getByRole("dialog");
+    const dialog = this.page.getByRole("dialog").filter({ hasText: /create user/i }).first();
     await expect(dialog).toBeVisible();
     return dialog;
   }
