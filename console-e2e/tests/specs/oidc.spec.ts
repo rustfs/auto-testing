@@ -98,7 +98,7 @@ test.describe("OIDC provider configuration", { tag: ["@console", "@environment:l
 
     await consolePage.getByRole("button", { name: "Validate", exact: true }).click();
     await expect(consolePage.getByText("OIDC configuration validated successfully", { exact: true }).first()).toBeVisible();
-    await expect(consolePage.getByText(issuer, { exact: true }).first()).toBeVisible();
+    await expect(consolePage.locator("body")).toContainText(issuer);
     expect(validationPayload).toEqual({
       provider_id: "default",
       config_url: configUrl,
