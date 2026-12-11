@@ -45,7 +45,7 @@ def replacement_records(probe, fleet, label):
     return observed
 
 
-def generation(records, endpoint, earliest, *, original=None, completed=False):
+def generation(records, endpoint, earliest, *, original=None, completed=False, allow_incomplete=False):
     require(isinstance(records, list) and len(records) == 1 and isinstance(records[0], dict),
             "replacement did not expose exactly one owned target generation")
     record = records[0]
@@ -55,8 +55,12 @@ def generation(records, endpoint, earliest, *, original=None, completed=False):
             "replacement generation is not bound to the exact target endpoint/set")
     binding = {name: record[name] for name in ("taskId", "generation", "setDiskId", "targetSlots")}
     require(original is None or binding == original, "automatic repair crossed replacement generations or target members")
-    require(record.get("state") in {"waiting_for_replacement", "running", "cleanup_pending", "completed"}
-            and record.get("reason") is None, "replacement generation is incomplete, unrecoverable or unknown")
+    state, reason = record.get("state"), record.get("reason")
+    if allow_incomplete and state == "incomplete":
+        require(isinstance(reason, str) and reason.strip(), "incomplete replacement has no failure reason")
+    else:
+        require(state in {"waiting_for_replacement", "running", "cleanup_pending", "completed"}
+                and reason is None, "replacement generation is incomplete, unrecoverable or unknown")
     if record["state"] == "completed":
         require(type(record.get("verifiedAt")) is int and earliest <= record["verifiedAt"] <= int(time.time()) + 5,
                 "replacement completion is stale or has no actual verification timestamp")

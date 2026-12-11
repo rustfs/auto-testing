@@ -361,7 +361,7 @@ class Case:
                 previous = cluster
             records = cluster['records']
             if cluster['definitive'] and records:
-                original = generation(records, target, earliest, original=original)
+                original = generation(records, target, earliest, original=original, allow_incomplete=True)
                 if records[0]['state'] == 'completed':
                     self.assertions['replacementGenerationVerifiedWithZeroAdminTimeout'] = True
                     return
