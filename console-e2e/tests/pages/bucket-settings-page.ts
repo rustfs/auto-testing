@@ -12,7 +12,9 @@ export class BucketSettingsPage {
     await this.page.goto(consolePath(`buckets/?bucket=${encodeURIComponent(bucketName)}`), {
       waitUntil: "domcontentloaded",
     });
-    await expect(this.page.getByRole("heading", { name: /bucket settings/i })).toBeVisible();
+    await expect(
+      this.page.getByRole("navigation", { name: "Bucket navigation" }).getByRole("link", { name: "Bucket Settings" }),
+    ).toBeVisible();
   }
 
   async openCustomPolicyEditor(): Promise<Locator> {
