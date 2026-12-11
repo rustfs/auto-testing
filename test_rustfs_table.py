@@ -52,7 +52,9 @@ signed_rest GET /iceberg/v1/config
                                "method": method, "uri": uri, "status_code": status}) + "\n"
 
         rpc = "http://peer:9000/node_service.NodeService/ReadVersion"
-        unrelated = (event("POST", rpc, "probe-other") + event("POST", rpc, status=503)
+        batch = "http://peer:9000/node_service.NodeService/BatchReadVersion"
+        unrelated = (event("POST", rpc, "probe-other") + event("POST", batch, "probe-other")
+                     + event("POST", batch, status=503)
                      + event("POST", "/node_service.NodeService/ReadVersionExtra"))
         script = r'''
 source ./rustfs-table-test.sh
@@ -64,15 +66,25 @@ check_warehouse_read_versions probe
             for node in ("ingress", "a", "b", "c"):
                 (Path(tmp) / node).mkdir()
             (Path(tmp) / "ingress/rustfs.log").write_text(event("HEAD", "/bucket/tables/id/data/probe"))
-            for counts, passed in [((80, 80, 80), True), ((81, 80, 80), False), ((80, 80, 0), False)]:
-                with self.subTest(counts=counts):
-                    for node, count in zip(("a", "b", "c"), counts):
-                        (Path(tmp) / node / "rustfs.log").write_text(unrelated + event("POST", rpc) * count)
+            scenarios = [
+                ((40, 40, 40), (8, 8, 8), True),
+                ((41, 40, 40), (8, 8, 8), False),  # combined budget
+                ((30, 30, 30), (0, 0, 0), False),  # unary-only regression
+                ((30, 30, 30), (16, 16, 16), False),  # nested checks
+                ((30, 30, 30), (7, 9, 8), False),  # wrong per-peer distribution
+                ((30, 30, 0), (8, 8, 0), False),
+            ]
+            for counts, batches, passed in scenarios:
+                with self.subTest(counts=counts, batches=batches):
+                    for node, count, batched in zip(("a", "b", "c"), counts, batches):
+                        (Path(tmp) / node / "rustfs.log").write_text(
+                            unrelated + event("POST", rpc) * count + event("POST", batch) * batched
+                        )
                     result = subprocess.run(["bash", "-c", script], cwd=ROOT, capture_output=True, text=True,
                                             timeout=10, env={**os.environ, "LOGS": tmp})
                     self.assertEqual(result.returncode == 0, passed, result.stdout + result.stderr)
-                    if all(counts):
-                        self.assertIn(f"ReadVersion={sum(counts)} limit=240", result.stdout)
+                    if batches == (8, 8, 8):
+                        self.assertIn(f"ReadVersion={sum(counts)} BatchReadVersion=24 limit=144", result.stdout)
                     else:
                         self.assertIn("incomplete warehouse HEAD evidence", result.stdout)
 

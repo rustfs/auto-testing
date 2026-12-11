@@ -381,7 +381,7 @@ test_tbl102() {
 
 # ==================== TBL-103: namespace + table CRUD over REST ====================
 check_warehouse_read_versions() {
-  local request_id="$1" node records counts heads reads peers=0 total=0 ingress=0
+  local request_id="$1" node records counts heads reads batches peers=0 total=0 batch_total=0 ingress=0
   [[ "${request_id}" =~ ^[a-zA-Z0-9_-]{1,128}$ ]] || { echo "missing or invalid HEAD request ID"; return 1; }
   for node in "${NODES[@]}"; do
     records="$(remote_root "${node}" <<EOF
@@ -392,24 +392,26 @@ EOF
     counts="$(jq -Rnr --arg rid "${request_id}" '
       [inputs | fromjson? | select(.request_id == $rid and .event == "http_request_completed" and .status_code == 200)]
       | [(map(select(.method == "HEAD")) | length),
-         (map(select(.method == "POST" and (.uri | endswith("/node_service.NodeService/ReadVersion")))) | length)]
+         (map(select(.method == "POST" and (.uri | endswith("/node_service.NodeService/ReadVersion")))) | length),
+         (map(select(.method == "POST" and (.uri | endswith("/node_service.NodeService/BatchReadVersion")))) | length)]
       | @tsv' <<<"${records}")" || return 1
-    read -r heads reads <<<"${counts}"
-    if (( heads == 1 && reads == 0 )); then
+    read -r heads reads batches <<<"${counts}"
+    if (( heads == 1 && reads == 0 && batches == 0 )); then
       ingress=$((ingress + 1))
-    elif (( heads == 0 && reads > 0 )); then
+    elif (( heads == 0 && reads > 0 && batches == 8 )); then
       peers=$((peers + 1))
     else
-      echo "incomplete warehouse HEAD evidence on ${node}: HEAD=${heads} ReadVersion=${reads}"
+      echo "incomplete warehouse HEAD evidence on ${node}: HEAD=${heads} ReadVersion=${reads} BatchReadVersion=${batches}"
       return 1
     fi
     total=$((total + reads))
+    batch_total=$((batch_total + batches))
   done
-  # A warm HEAD uses about 17 rounds of reads across 3 peers x 4 drives.
-  # Allow quorum variation but catch two extra checks of five restore objects.
-  local limit=$((20 * 3 * 4))
-  echo "warehouse HEAD request=${request_id} ingress=${ingress} peers=${peers} ReadVersion=${total} limit=${limit}"
-  (( ingress == 1 && peers == 3 && total <= limit ))
+  # Two independent control observations each use one batch per remote drive.
+  # Allow all 12 remote drives for each of the ten other metadata lookups.
+  local limit=$((12 * 3 * 4))
+  echo "warehouse HEAD request=${request_id} ingress=${ingress} peers=${peers} ReadVersion=${total} BatchReadVersion=${batch_total} limit=${limit}"
+  (( ingress == 1 && peers == 3 && total + batch_total <= limit ))
 }
 
 check_warehouse_head() {
