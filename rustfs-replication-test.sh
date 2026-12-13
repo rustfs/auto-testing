@@ -709,11 +709,13 @@ rm_bucket_force() {
   return 0
 }
 
+# register_replication_target <src_bucket> <dst_bucket> [bandwidth_bytes_per_sec] [access_key] [secret_key]
 register_replication_target() {
-  local src="$1" dst="$2" ak="${3:-${ACCESS_KEY}}" sk="${4:-${SECRET_KEY}}" body arn
+  local src="$1" dst="$2" bandwidth="${3:-0}" ak="${4:-${ACCESS_KEY}}" sk="${5:-${SECRET_KEY}}" body arn
   body="$(jq -nc --arg ep "${SITE2_HOSTPORT}" \
-    --arg ak "${ak}" --arg sk "${sk}" --arg tb "${dst}" \
-    '{endpoint:$ep, credentials:{accessKey:$ak, secretKey:$sk}, targetbucket:$tb, secure:false, skipTlsVerify:false, type:"replication"}')"
+    --arg ak "${ak}" --arg sk "${sk}" --arg tb "${dst}" --argjson bw "${bandwidth}" \
+    '{endpoint:$ep, credentials:{accessKey:$ak, secretKey:$sk}, targetbucket:$tb, secure:false, skipTlsVerify:false, type:"replication"}
+     + (if $bw > 0 then {bandwidthlimit:$bw} else {} end)')"
   arn="$(node1_admin_api PUT "/rustfs/admin/v3/set-remote-target" "bucket=${src}" "${body}")"
   if [ "$(signed_code)" != "200" ]; then
     echo "set-remote-target HTTP $(signed_code): ${arn}" >&2
@@ -772,6 +774,7 @@ run_all_bucket_tests() {
   run_test REP-113 "ExistingObjectResyncReportsRefusedVersion" test_rep113
   run_test REP-115 "RejectedDeleteMarkerResync"         test_rep115
   run_test REP-116 "ExpiredRetentionStopsAutomaticRetry" test_rep116
+  run_test REP-117 "ResyncOutlivesWalkBudget"           test_rep117
   run_test REP-114 "ReplicaDeleteMarkerRedelivery"      test_rep114
 }
 
@@ -1089,7 +1092,7 @@ test_rep107() {
   aws_run s3api put-object --bucket "rep107-src" --key preexisting.bin --body "${TEST_TMP}/rep107-v"
   assert_aws_ok "put-object preexisting.bin" \
     || { rep107_cleanup "${user}" "${policy}"; return 1; }
-  arn="$(register_replication_target rep107-src rep107-dst "${user}" "${secret}")" \
+  arn="$(register_replication_target rep107-src rep107-dst 0 "${user}" "${secret}")" \
     || { rep107_cleanup "${user}" "${policy}"; return 1; }
   # Delete-marker replication must be enabled so the resync re-drives the
   # marker the restricted identity refuses.
@@ -1270,6 +1273,84 @@ test_rep111() {
   rm_bucket_force site2 rep111-dst
 }
 
+# resync_status <src_bucket> — the first target's resync status document.
+resync_status() {
+  node1_admin_api GET "/$1" "replication-reset-status" | jq -c '.target[0] // {}'
+}
+
+test_rep117() {
+  # rustfs#9670: the bucket walk behind a resync carried a 60 second total
+  # budget. The walk hands entries to the replication workers through bounded
+  # buffers, so once a bucket holds more entries than those buffers absorb the
+  # walk lasts as long as the resync, and every resync slower than a minute
+  # ended as Failed with only part of the bucket copied. REP-107/111 resync a
+  # couple of objects that fit in the buffers and finish in seconds, so they
+  # never reach the budget.
+  #
+  # The buffers between the walk and the workers absorbed about 1100 entries
+  # on a single-drive node, so 3000 objects keep the walk blocked on the
+  # workers for most of the run. The target bandwidth limit is cluster-wide
+  # and split evenly across nodes; scaling it by the node count gives the
+  # node running the resync 320 KiB/s, about 10 objects a second, on any
+  # cluster size, for a resync of roughly five minutes. min_seconds is set so
+  # that a pass means the walk itself stayed blocked well past the old budget
+  # even if the buffers held half the bucket.
+  local objects=3000 object_bytes=32768 min_seconds=240 wait_seconds=1800
+  local bandwidth=$((327680 * ${#NODES[@]}))
+  new_versioned_bucket main rep117-src || return 1
+  new_versioned_bucket site2 rep117-dst \
+    || { rm_bucket_force main rep117-src; return 1; }
+  local seed="${TEST_TMP}/rep117-seed" i
+  mkdir -p "${seed}"
+  make_test_file "${seed}/slow-1.bin" "${object_bytes}"
+  for i in $(seq 2 "${objects}"); do cp "${seed}/slow-1.bin" "${seed}/slow-${i}.bin"; done
+  aws_run s3 cp "${seed}" s3://rep117-src/ --recursive --only-show-errors
+  rm -rf "${seed}"
+  assert_aws_ok "upload ${objects} objects" \
+    || { rm_bucket_force main rep117-src; rm_bucket_force site2 rep117-dst; return 1; }
+  local arn body
+  arn="$(register_replication_target rep117-src rep117-dst "${bandwidth}")" \
+    || { rm_bucket_force main rep117-src; rm_bucket_force site2 rep117-dst; return 1; }
+  put_replication_rule rep117-src "${arn}" \
+    || { rm_bucket_force main rep117-src; rm_bucket_force site2 rep117-dst; return 1; }
+  body="$(node1_admin_api PUT "/rep117-src" "replication-reset")"
+  [ "$(signed_code)" = "200" ] \
+    || { echo "replication-reset HTTP $(signed_code): ${body}"; rm_bucket_force main rep117-src; rm_bucket_force site2 rep117-dst; return 1; }
+
+  local deadline=$((SECONDS + wait_seconds)) status="" state=""
+  while [ "${SECONDS}" -lt "${deadline}" ]; do
+    status="$(resync_status rep117-src)"
+    state="$(printf '%s' "${status}" | jq -r '.resyncStatus // empty')"
+    case "${state}" in Completed|Failed|Canceled) break ;; esac
+    sleep "${CONVERGE_INTERVAL}"
+  done
+  local rc=0 seconds copied
+  seconds="$(printf '%s' "${status}" | jq -r '
+    def epoch: sub("\\.[0-9]+Z$"; "Z") | fromdateiso8601;
+    if .startTime and .endTime then ((.endTime | epoch) - (.startTime | epoch)) else -1 end')"
+  if [ "${state}" != "Completed" ]; then
+    echo "resync did not complete (state=${state:-none}) after ${seconds}s: ${status}"
+    rc=1
+  elif [ "$(printf '%s' "${status}" | jq -r '.replicationCount // 0')" -lt "${objects}" ]; then
+    echo "resync completed with fewer than ${objects} objects: ${status}"
+    rc=1
+  elif [ "${seconds}" -lt "${min_seconds}" ]; then
+    # The limiter is what makes the resync slow. If it ran faster than the
+    # old budget, a pass would say nothing about the budget, so report none.
+    echo "resync finished in ${seconds}s, under the ${min_seconds}s it must outlive; the bandwidth limit did not hold: ${status}"
+    rc=2
+  else
+    aws_run_site2 s3 ls s3://rep117-dst/ --recursive
+    copied="$(printf '%s\n' "${AWS_OUT}" | grep -c 'slow-[0-9]*\.bin$')"
+    if [ "${AWS_CODE}" -ne 0 ] || [ "${copied}" != "${objects}" ]; then
+      echo "target holds ${copied} of ${objects} objects after a completed resync"
+      rc=1
+    fi
+  fi
+  rm_bucket_force main rep117-src
+  rm_bucket_force site2 rep117-dst
+  return "${rc}"
+}
 # REP-116 exercises an expired-retention error from a real RustFS target.
 test_rep116() (
   local src="rep116-src-$$" dst="rep116-dst-$$" key="expired.bin" arn until before after node
