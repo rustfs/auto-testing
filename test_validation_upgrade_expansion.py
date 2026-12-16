@@ -22,14 +22,14 @@ from scripts.validation_pool.upgrade_admin_admission import (
 )
 from scripts.validation_pool.upgrade_expansion import (
     CASES, DEFAULT_CASES, FROZEN_TIER_ADD_SOURCE, FULL_CASES, RC_CASES, UBUNTU_26_04_FIXTURE, Artifact, Plan,
-    attempt_rebalance_delete, candidate_qualification, exercise_multipart_fence, frozen_tier_add_failure,
+    attempt_rebalance_delete, candidate_qualification, exercise_multipart_fence, frozen_tier_add_failure, move,
     retry_rebalance_delete, rolling_delete, run_attempt, tier_candidate_compatibility, verify_aborted_upload,
 )
-from scripts.validation_pool.upgrade_features import Features, REPL_BUCKET, TIER_BUCKET, inject_before_expansion
+from scripts.validation_pool.upgrade_features import Features, REPL_BUCKET, TIER_BUCKET, expiry_catch_up_wait, inject_before_expansion
 from scripts.validation_pool.upgrade_integrity import (
     Ledger, METADATA, MPU_ABORT_KEY, MPU_KEY, NIL_UUID, Object, PendingUpload, TAGS, VERSIONED, Version,
     create_fixture_bucket, delete_noncurrent_version, delete_with_marker, local_object_reads, overwrite_version,
-    verify_object, verify_versions, wait_fixture_write_quorum,
+    verify_current, verify_object, verify_versions, wait_fixture_object_reads, wait_fixture_write_quorum,
 )
 from scripts.validation_pool.upgrade_tier_capture import client_state, issue_tier_add
 from scripts.validation_pool.upgrade_tier_transactions import (
@@ -306,6 +306,11 @@ class FrozenTierTests(unittest.TestCase):
                          "Remote tier mutation committed replay failed: tier mutation peer store error: Precondition failed")
         self.assertEqual(frozen_tier_add_failure(artifact, prepare), "prepare-lock-timeout")
         self.assertEqual(frozen_tier_add_failure(artifact, commit_replay), "commit-replay-precondition")
+        commit_lock = commit_replay.replace("Precondition failed", (
+            "Lock error: Lock acquisition timeout for resource '.rustfs.sys/tier/mutation-intents/records/fixture.json@latest'"
+        ))
+        self.assertEqual(frozen_tier_add_failure(artifact, commit_lock), "commit-replay-lock-timeout")
+        self.assertIsNone(frozen_tier_add_failure(artifact, commit_lock.replace("/tier/mutation-intents/records/", "/bucket/")))
         self.assertIsNone(frozen_tier_add_failure(artifact, "HTTP 500: <Code>TierAddFailed</Code> Access denied"))
         self.assertIsNone(frozen_tier_add_failure(Artifact("/fixture", "a" * 64, "zip", source_sha=commit), prepare))
 
@@ -430,6 +435,38 @@ class FrozenTierTests(unittest.TestCase):
 
 
 class IntegrityTests(unittest.TestCase):
+    def test_ilm_wait_follows_only_one_healthy_scanner_catch_up_slot(self):
+        backlog = {
+            "phase": "catching_up", "durable": True, "rate_limited": True, "retry_exhausted": False,
+            "last_attempt_at_unix_secs": 100, "next_attempt_at_unix_secs": 400, "attempts_in_current_window": 1,
+            "thresholds": {"catch_up_min_interval_seconds": 300, "catch_up_max_attempts_per_window": 4},
+        }
+        scanner = {"data_movement_pause": {"paused": False}, "pause_backlog": backlog}
+        self.assertEqual(expiry_catch_up_wait(scanner, 350, 240), 70)
+        self.assertIsNone(expiry_catch_up_wait(scanner, 350, 60))
+        self.assertIsNone(expiry_catch_up_wait(scanner, 400, 240))
+        self.assertIsNone(expiry_catch_up_wait({}, 350, 240))
+        self.assertIsNone(expiry_catch_up_wait({**scanner, "data_movement_pause": {"paused": True}}, 350, 240))
+        for change in (
+            {"durable": False}, {"rate_limited": False}, {"retry_exhausted": True}, {"attempts_in_current_window": 4},
+            {"phase": "idle"}, {"next_attempt_at_unix_secs": 401},
+        ):
+            with self.subTest(change=change):
+                self.assertIsNone(expiry_catch_up_wait({**scanner, "pause_backlog": {**backlog, **change}}, 350, 240))
+
+    def test_rebalance_start_refusal_is_recorded_and_never_replayed(self):
+        with TemporaryDirectory() as directory:
+            cluster = Mock(evidence=Path(directory), secret="fixture-secret")
+            cluster.admin.return_value = (500, "Timeout from fixture-secret " + "x" * 9000)
+            with self.assertRaisesRegex(AssertionError, "Rebalance start failed: HTTP 500"):
+                move(cluster, (1,), (), "restart", Ledger(), 60, {})
+            cluster.admin.assert_called_once_with(1, "POST", "/rebalance/start")
+            refusal = json.loads((cluster.evidence / "rebalance-start-refusal.json").read_text())
+            self.assertEqual(refusal["coordinator"], 1)
+            self.assertEqual(refusal["status"], 500)
+            self.assertEqual(len(refusal["response"]), 8192)
+            self.assertTrue(refusal["response"].startswith("Timeout from [REDACTED] "))
+
     def setUp(self):
         self.data = b"data-" * 20
         self.item = Object.from_bytes(self.data)
@@ -438,6 +475,22 @@ class IntegrityTests(unittest.TestCase):
             "ContentLength": len(self.data), "Metadata": METADATA, "ContentType": "application/octet-stream",
         }
         self.s3.get_object_tagging.return_value = {"TagSet": TAGS}
+
+    def test_listing_evidence_preserves_order_and_first_failure(self):
+        paginator = self.s3.get_paginator.return_value
+        paginator.paginate.return_value = iter([
+            {"Contents": [{"Key": "z", "Size": self.item.size}], "IsTruncated": True,
+             "NextContinuationToken": "opaque", "ResponseMetadata": {"RequestId": "page-1"}},
+            {"Contents": [{"Key": "a", "Size": self.item.size}], "IsTruncated": False},
+        ])
+        failures = []
+        verify_current(self.s3, "bucket", {"a": self.item, "z": self.item}, read=False, failures=failures)
+        self.assertEqual(failures[0]["check"], "current-inventory")
+        listing = failures[0]["listing"]
+        self.assertTrue(listing["outOfOrder"])
+        self.assertEqual(listing["observed"][0][0], "z")
+        self.assertEqual(listing["pages"][0]["requestId"], "page-1")
+        self.assertEqual(listing["pages"][0]["cursorDigests"], [hashlib.sha256(b"opaque").hexdigest()])
 
     def test_explicit_version_checked_by_full_and_range_get(self):
         self.s3.get_object.side_effect = [
@@ -449,6 +502,42 @@ class IntegrityTests(unittest.TestCase):
         self.assertEqual(self.s3.get_object.call_count, 2)
         for call in self.s3.get_object.call_args_list:
             self.assertEqual(call.kwargs["VersionId"], "version")
+
+    def test_restart_readiness_records_503_and_requires_verified_object(self):
+        pending = ClientError({
+            "ResponseMetadata": {"HTTPStatusCode": 503, "RequestId": "not-ready"},
+            "Error": {"Code": "503"},
+        }, "ListObjectsV2")
+        self.s3.list_objects_v2.side_effect = [pending, {"Contents": [{"Key": "key", "Size": self.item.size}]}]
+        self.s3.get_object.side_effect = [
+            {"Body": BytesIO(self.data)},
+            {"Body": BytesIO(self.data[1:64]), "ContentRange": "bytes 1-63/100",
+             "ResponseMetadata": {"HTTPStatusCode": 206}},
+        ]
+        cluster = Mock(evidence=Path("/evidence"))
+        cluster.s3.side_effect = lambda _node: nullcontext(self.s3)
+
+        def poll(_label, ready, **_kwargs):
+            self.assertFalse(ready())
+            self.assertTrue(ready())
+
+        with (
+            patch("scripts.validation_pool.upgrade_integrity.wait_for", side_effect=poll),
+            patch("scripts.validation_pool.upgrade_integrity.write_json") as report,
+        ):
+            wait_fixture_object_reads(cluster, (1,), "restart", "bucket", "key", self.item)
+        first, last = report.call_args.args[1]["nodes"][1]
+        self.assertEqual((first["status"], first["requestId"]), (503, "not-ready"))
+        self.assertEqual(last, {"status": 200, "sha256": self.item.sha256})
+
+    def test_restart_readiness_never_retries_non_503(self):
+        error = ClientError({"ResponseMetadata": {"HTTPStatusCode": 404}, "Error": {"Code": "NoSuchBucket"}}, "ListObjectsV2")
+        self.s3.list_objects_v2.side_effect = error
+        cluster = Mock(evidence=Path("/evidence"))
+        cluster.s3.side_effect = lambda _node: nullcontext(self.s3)
+        with patch("scripts.validation_pool.upgrade_integrity.write_json"), self.assertRaises(ClientError):
+            wait_fixture_object_reads(cluster, (1,), "restart", "bucket", "key", self.item)
+        self.s3.list_objects_v2.assert_called_once()
 
     def test_same_length_corruption_fails_full_get(self):
         self.s3.head_object.return_value["Metadata"] = {}

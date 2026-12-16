@@ -5,6 +5,7 @@ from dataclasses import dataclass, replace
 from datetime import datetime, timezone
 import os
 import subprocess
+import time
 
 from botocore.exceptions import ClientError
 
@@ -12,7 +13,7 @@ from . import expansion_gate as pool
 from .upgrade_integrity import (
     Version, create_fixture_bucket, delete_noncurrent_version, delete_with_marker, expect_absent, list_pages, local_object_reads,
     overwrite_version, payload, put, seed_versions, stream_digest, verify_object, verify_version_inventory, verify_versions,
-    wait_fixture_write_quorum,
+    wait_fixture_object_reads, wait_fixture_write_quorum,
 )
 
 EXPIRY_BUCKET = "upgrade-expiry"
@@ -22,6 +23,34 @@ REPL_BUCKET = "upgrade-replication"
 REPL_HISTORY_KEY = "history/2"
 REPL_OUTAGE_KEY = "queued/during-peer-outage"
 TIER_CLASS = "UPGRADEWARM"
+SCANNER_CATCH_UP_SETTLE_GRACE = 20
+
+
+def expiry_catch_up_wait(scanner, now, maximum):
+    """Allow one documented Scanner catch-up slot within the test's extra wait budget."""
+    if not isinstance(scanner, dict) or not isinstance(scanner.get("data_movement_pause"), dict):
+        return None
+    if scanner["data_movement_pause"].get("paused") is not False:
+        return None
+    backlog = scanner.get("pause_backlog")
+    if not isinstance(backlog, dict) or backlog.get("phase") != "catching_up":
+        return None
+    if backlog.get("durable") is not True or backlog.get("rate_limited") is not True or backlog.get("retry_exhausted"):
+        return None
+    thresholds = backlog.get("thresholds")
+    if not isinstance(thresholds, dict):
+        return None
+    interval = thresholds.get("catch_up_min_interval_seconds")
+    attempts = backlog.get("attempts_in_current_window")
+    attempt_limit = thresholds.get("catch_up_max_attempts_per_window")
+    last_attempt = backlog.get("last_attempt_at_unix_secs")
+    next_attempt = backlog.get("next_attempt_at_unix_secs")
+    if any(type(value) is not int or value <= 0 for value in (interval, attempts, attempt_limit, last_attempt, next_attempt)):
+        return None
+    if attempts >= attempt_limit or not last_attempt <= now < next_attempt <= last_attempt + interval:
+        return None
+    wait = next_attempt - now + SCANNER_CATCH_UP_SETTLE_GRACE
+    return wait if wait <= maximum else None
 
 
 def replication_read_receipt(s3, operation, key, version=None):
@@ -69,6 +98,7 @@ def missing_node_shards(cluster, node, ledger, active, label, phases):
     with cluster.s3(group[0]) as s3:
         _, ledger.plain[pool.BUCKET][key] = put(s3, pool.BUCKET, key, payload(key, 3 * 1024 * 1024))
     pool.require(not node_shards(cluster, node, key), f"{label}: target already contains shards")
+    wait_fixture_object_reads(cluster, group, label, pool.BUCKET, key, ledger.plain[pool.BUCKET][key])
     ledger.record_checkpoint(cluster, group, label, phases)
     return Fault("heal", node, key=key)
 
@@ -170,6 +200,7 @@ class Features:
         self.replica_pending_deletes = []
         self.replica_delete_receipts = []
         self.replica_purged_versions = []
+        self.source_replica_property_mismatches = {}
 
     def _cli(self, cluster, *args):
         config = cluster.sandbox / "rc-config"
@@ -369,7 +400,7 @@ class Features:
 
         def exact_replica():
             properties = []
-            with cluster.s3(self.replica) as remote, local_object_reads(remote):
+            with cluster.s3(self.replica) as remote, local_object_reads(remote, include_tagging=True):
                 try:
                     verify_versions(remote, REPL_BUCKET, versions, replica_properties=properties)
                 except (AssertionError, ClientError) as error:
@@ -392,7 +423,7 @@ class Features:
 
     def _record_unconverged_payloads(self, cluster, label, versions):
         checks = []
-        with cluster.s3(self.replica) as remote, local_object_reads(remote):
+        with cluster.s3(self.replica) as remote, local_object_reads(remote, include_tagging=True):
             for row in versions:
                 if row.data is None:
                     continue
@@ -463,12 +494,24 @@ class Features:
                                  self._check_source_marker_reads, cluster, nodes, ledger, label)
 
     def _record_replica(self, cluster, label, receipt):
-        if receipt["propertyMismatches"]:
+        mismatches = receipt["propertyMismatches"]
+        if label == "source":
+            self.source_replica_property_mismatches = {
+                (row["key"], row["versionId"], row["property"]): row.copy() for row in mismatches
+            }
+        if mismatches:
             failure = self.phases.setdefault("replication-object-properties", {
                 "pass": False, "error": "Replica metadata or tags differ after inventory and payload verification",
-                "mismatchCounts": {},
+                "mismatchCounts": {}, "observedAtSourceBeforeUpgradeOrExpansion": {},
             })
-            failure["mismatchCounts"][label] = len(receipt["propertyMismatches"])
+            failure["mismatchCounts"][label] = len(mismatches)
+            matching_source = 0
+            for row in mismatches:
+                identity = (row["key"], row["versionId"], row["property"])
+                observed = row == self.source_replica_property_mismatches.get(identity)
+                row["observedAtSourceBeforeUpgradeOrExpansion"] = observed
+                matching_source += observed
+            failure["observedAtSourceBeforeUpgradeOrExpansion"][label] = matching_source
         pool.write_json(cluster.evidence / f"{label}-replication.json", receipt)
 
     def checkpoint(self, cluster, nodes, ledger, label, timeout):
@@ -621,6 +664,18 @@ class Features:
             self._run_feature_phases("peer-recovered", {"replication-target-convergence": True},
                                      self._checkpoint, cluster, ledger, "replication-recovered", timeout)
         elif feature == "expiry":
+            def scanner_state():
+                try:
+                    status, data = cluster.admin(nodes[0], "GET", "/datausageinfo")
+                except (OSError, ValueError) as error:
+                    return {"errorType": type(error).__name__}
+                observation = {"http": status}
+                if status == 200 and isinstance(data, dict):
+                    observation.update(pool.extract_scanner_progress(data))
+                return observation
+
+            receipt = {"sourceNode": nodes[0], "before": scanner_state(), "presentPolls": 0}
+
             def expired():
                 with cluster.s3(nodes[0]) as s3:
                     try:
@@ -630,9 +685,39 @@ class Features:
                             return True
                         raise
                     verify_object(s3, EXPIRY_BUCKET, "expire", ledger.expiry_pending[EXPIRY_BUCKET]["expire"])
+                    receipt["presentPolls"] += 1
                 return False
 
-            pool.wait_for("ILM expiry while the control survives", expired, timeout, poll_interval=2)
+            deadline = time.monotonic() + timeout
+
+            def initial_observation():
+                if expired():
+                    return "expired"
+                if time.monotonic() >= deadline:
+                    return "initial_deadline"
+                return None
+
+            try:
+                receipt["initialResult"] = pool.wait_for(
+                    "ILM expiry while the control survives", initial_observation, timeout, poll_interval=2,
+                )
+                if receipt["initialResult"] == "initial_deadline":
+                    try:
+                        status, data = cluster.admin(nodes[0], "GET", "/scanner/status", timeout=5)
+                    except (OSError, ValueError) as error:
+                        receipt["scannerStatusError"] = type(error).__name__
+                        status, data = None, None
+                    receipt["scannerStatusHttp"] = status
+                    if isinstance(data, dict):
+                        receipt["scannerPauseBacklog"] = data.get("pause_backlog")
+                        receipt["scannerDataMovementPause"] = data.get("data_movement_pause")
+                    deferred = expiry_catch_up_wait(data, time.time(), timeout) if status == 200 else None
+                    pool.require(deferred is not None, "Timed out waiting for ILM expiry while the control survives")
+                    receipt["catchUpWaitSeconds"] = round(deferred, 3)
+                    pool.wait_for("ILM expiry after the scheduled Scanner catch-up", expired, deferred, poll_interval=2)
+            finally:
+                receipt["after"] = scanner_state()
+                pool.write_json(cluster.evidence / "expiry-settle-scanner.json", receipt)
             ledger.expiry_pending.pop(EXPIRY_BUCKET)
             for node in nodes:
                 with cluster.s3(node) as s3:

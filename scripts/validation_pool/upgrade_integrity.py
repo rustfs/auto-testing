@@ -132,11 +132,26 @@ def local_object_reads(s3, *, include_tagging=False):
             s3.meta.events.unregister(event, disable_proxy)
 
 
-def list_pages(s3, operation, bucket, expected_count, **params):
+def list_pages(s3, operation, bucket, expected_count, *, pages=None, **params):
     for ordinal, page in enumerate(
         s3.get_paginator(operation).paginate(Bucket=bucket, PaginationConfig={"PageSize": 2}, **params),
         start=1,
     ):
+        if pages is not None:
+            fields = ("Contents", "Versions", "DeleteMarkers")
+            items = [item["Key"] for field in fields for item in page.get(field, [])]
+            cursors = [
+                hashlib.sha256(str(page[field]).encode()).hexdigest()
+                for field in ("NextContinuationToken", "NextKeyMarker", "NextVersionIdMarker")
+                if page.get(field) is not None
+            ]
+            pages.append({
+                "page": ordinal, "requestId": page.get("ResponseMetadata", {}).get("RequestId"),
+                "truncated": page.get("IsTruncated"), "keyCount": page.get("KeyCount"),
+                "counts": {field: len(page.get(field, ())) for field in fields},
+                "first": items[0] if items else None, "last": items[-1] if items else None,
+                "cursorDigests": cursors,
+            })
         require(ordinal <= expected_count + 1, f"{bucket}: excessive pages for {operation}")
         yield page
 
@@ -284,14 +299,26 @@ class Ledger:
 def verify_current(s3, bucket, records, *, read=True, optional=None, failures=None):
     possible = records | (optional or {})
     selected = possible
-    with record_integrity_failure(failures, "current-inventory", bucket):
+    listing = {"pages": []}
+    with record_integrity_failure(failures, "current-inventory", bucket, listing=listing):
         observed = [
             (row["Key"], row["Size"])
-            for page in list_pages(s3, "list_objects_v2", bucket, len(possible))
+            for page in list_pages(s3, "list_objects_v2", bucket, len(possible), pages=listing["pages"])
             for row in page.get("Contents", [])
         ]
         selected = records | {key: optional[key] for key, _ in observed if optional and key in optional}
-        require(observed == sorted((key, data.size) for key, data in selected.items()), f"{bucket}: current listing differs")
+        expected = sorted((key, data.size) for key, data in selected.items())
+        if observed != expected:
+            have, want = Counter(observed), Counter(expected)
+            listing.update(
+                missing=list((want - have).elements()), unexpected=list((have - want).elements()),
+                outOfOrder=any(a[0] > b[0] for a, b in zip(observed, observed[1:])),
+                duplicates=sorted((key, count) for key, count in Counter(key for key, _ in observed).items() if count > 1),
+                sizeMismatches=[(key, selected[key].size, size) for key, size in observed
+                                if key in selected and selected[key].size != size],
+                observed=observed,
+            )
+            raise AssertionError(f"{bucket}: current listing differs")
     if not read:
         return len(selected)
     verified = 0
@@ -371,6 +398,45 @@ def expect_absent(s3, bucket, key):
             if "Body" in result:
                 result["Body"].close()
             raise AssertionError(f"{bucket}/{key}: a deleted object is visible")
+
+
+def wait_fixture_object_reads(cluster, nodes, label, bucket, key, expected):
+    """Establish that an existing fixture is readable after a known topology change."""
+    observations = {}
+
+    def readable():
+        for node in nodes:
+            with cluster.s3(node) as s3:
+                try:
+                    listing = s3.list_objects_v2(Bucket=bucket, Prefix=key, MaxKeys=2)
+                    require(
+                        any(item["Key"] == key and item["Size"] == expected.size for item in listing.get("Contents", [])),
+                        f"{label}: node {node} did not list {bucket}/{key} with its expected size",
+                    )
+                    verify_object(s3, bucket, key, expected)
+                except ClientError as error:
+                    metadata = error.response["ResponseMetadata"]
+                    headers = metadata.get("HTTPHeaders", {})
+                    status = metadata["HTTPStatusCode"]
+                    observations.setdefault(node, []).append({
+                        "status": status,
+                        "operation": error.operation_name,
+                        "code": error.response["Error"].get("Code"),
+                        "requestId": metadata.get("RequestId") or headers.get("x-amz-request-id"),
+                        "readinessPending": headers.get("x-rustfs-readiness-pending"),
+                    })
+                    if status != 503:
+                        raise
+                else:
+                    observations.setdefault(node, []).append({"status": 200, "sha256": expected.sha256})
+        return all(observations[node][-1]["status"] == 200 for node in nodes)
+
+    try:
+        wait_for(f"{label} object reads on nodes {nodes}", readable, timeout=45, poll_interval=1)
+    finally:
+        write_json(cluster.evidence / f"{label}-read-readiness.json", {
+            "bucket": bucket, "key": key, "nodes": observations,
+        })
 
 
 def wait_fixture_write_quorum(cluster, nodes, label):
