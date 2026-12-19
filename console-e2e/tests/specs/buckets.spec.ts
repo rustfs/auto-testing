@@ -65,6 +65,44 @@ test.describe("Bucket management", { tag: ["@console", "@environment:local"] }, 
     await expect(bucketSettingsPage.versioningSwitch).toHaveAttribute("aria-checked", "true");
   });
 
+  test("CONSOLE-BKT-004 renders all Bucket Settings edit controls for root without 400 permission failures (#10673)", async ({
+    consolePage,
+  }) => {
+    const { bucketName } = createTestData();
+    const bucketsPage = new BucketsPage(consolePage);
+    const bucketSettingsPage = new BucketSettingsPage(consolePage);
+    const permissionStatuses: number[] = [];
+    const failedPermissionRequests: string[] = [];
+
+    consolePage.on("response", (response) => {
+      if (response.url().includes("/v4/account/permissions")) {
+        permissionStatuses.push(response.status());
+      }
+    });
+    consolePage.on("requestfailed", (request) => {
+      if (request.url().includes("/v4/account/permissions")) {
+        failedPermissionRequests.push(
+          `${request.method()} ${request.url()} (${request.failure()?.errorText ?? "unknown"})`,
+        );
+      }
+    });
+
+    await bucketsPage.open();
+    await bucketsPage.createBucket(bucketName, true);
+    await bucketSettingsPage.open(bucketName);
+
+    await expect(bucketSettingsPage.editAccessPolicyButton).toBeVisible();
+    await expect(bucketSettingsPage.editCorsButton).toBeVisible();
+    await expect(bucketSettingsPage.editEncryptionButton).toBeVisible();
+    await expect(bucketSettingsPage.versioningSwitch).toBeVisible();
+    await expect(bucketSettingsPage.editRetentionButton).toBeVisible();
+    await expect(bucketSettingsPage.editQuotaButton).toBeVisible();
+    await expect(bucketSettingsPage.addTagButton).toBeVisible();
+    await expect.poll(() => permissionStatuses.filter((status) => status === 200).length).toBeGreaterThanOrEqual(1);
+    expect(permissionStatuses.filter((status) => status >= 400)).toEqual([]);
+    expect(failedPermissionRequests).toEqual([]);
+  });
+
   test("P0-BKT-001 preserves bucket policy input when saving fails", async ({ consolePage }) => {
     const { bucketName } = createTestData();
     const bucketsPage = new BucketsPage(consolePage);
