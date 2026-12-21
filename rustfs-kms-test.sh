@@ -949,6 +949,7 @@ run_all_tests() {
   run_test KMS-404 "AdminAudit"             test_kms404
   run_test KMS-501 "LocalBackendFault"      test_kms501
   run_test KMS-502 "ConcurrencyCross"       test_kms502
+  run_test KMS-503 "VaultTokenMaxTtl"       test_kms503
   if [ "${KMS_BACKEND}" = "vault-kv2" ]; then
     run_test KMS-307 "KmsUnavailable"       test_kms307
   else
@@ -1055,10 +1056,16 @@ kms_backend_configure_body() {
 
 kms_configure_backend() {
   # usage: kms_configure_backend LABEL
+  local cfg
+  cfg="$(kms_backend_configure_body)" || { echo "$1: could not build the request body"; return 1; }
+  kms_apply_configuration "$1" "${cfg}"
+}
+
+kms_apply_configuration() {
+  # usage: kms_apply_configuration LABEL REQUEST_BODY
   # A rejected configuration still answers HTTP 200, carrying success=false and
   # the reason, and persists nothing. Only success=true means it was applied.
-  local label="$1" cfg body code
-  cfg="$(kms_backend_configure_body)" || { echo "${label}: could not build the request body"; return 1; }
+  local label="$1" cfg="$2" body code
   body="$(admin_api POST /rustfs/admin/v3/kms/configure "" "${cfg}")"; code="$(admin_api_code)"
   [ "${code}" = "200" ] || { echo "${label} -> HTTP ${code}: ${body}"; return 1; }
   printf '%s' "${body}" | jq -e '.success == true' >/dev/null 2>&1 || { echo "${label} rejected: ${body}"; return 1; }
@@ -2488,11 +2495,125 @@ test_kms502() {
   rm_bucket kms502-b1
 }
 
+# KMS-503: a login token reaching its max TTL must not interrupt SSE-KMS
+# requests (rustfs/rustfs#10798). Vault keeps accepting renewals close to
+# token_max_ttl but grants only the time that is left, so a server that merely
+# renews ends up inside its fail-closed window and answers 503 until it logs in
+# again.
+#
+# The TTLs are short so one max TTL passes within the probe. Renewals run at
+# half the token TTL, which leaves 5 s before the safety window for a slow one.
+KMS503_MOUNT="approle-kms503"
+KMS503_NAME="rustfs-kms503"
+KMS503_TOKEN_TTL=20
+KMS503_TOKEN_MAX_TTL=40
+KMS503_SAFETY_WINDOW=5
+KMS503_LOGIN_BUDGET=100
+
+vault_cli() {
+  heal_run docker exec -e "VAULT_ADDR=http://127.0.0.1:8200" -e "VAULT_TOKEN=${VAULT_TOKEN}" "${VAULT_CONTAINER}" vault "$@"
+}
+
+kms503_logins() {
+  # Vault takes one use off the SecretID per login, so the uses left tell how
+  # often the server logged in.
+  local left
+  left="$(vault_cli write -field=secret_id_num_uses "auth/${KMS503_MOUNT}/role/${KMS503_NAME}/secret-id/lookup" \
+    "secret_id=${KMS503_SECRET_ID}")" || return 1
+  [[ "${left}" =~ ^[0-9]+$ ]] || return 1
+  echo $((KMS503_LOGIN_BUDGET - left))
+}
+
+kms_start_service() {
+  local label="$1" body code
+  body="$(admin_api POST /rustfs/admin/v3/kms/start "")"; code="$(admin_api_code)"
+  [ "${code}" = "200" ] || { echo "${label} -> HTTP ${code}: ${body}"; return 1; }
+}
+
+kms503_use_approle() {
+  local role_id cfg
+  vault_cli auth enable -path="${KMS503_MOUNT}" approle || return 1
+  vault_cli write "sys/policies/acl/${KMS503_NAME}" \
+    policy="path \"${VAULT_KV_MOUNT}/*\" { capabilities = [\"create\", \"read\", \"update\", \"delete\", \"list\"] }" || return 1
+  vault_cli write "auth/${KMS503_MOUNT}/role/${KMS503_NAME}" token_policies="${KMS503_NAME}" \
+    token_ttl="${KMS503_TOKEN_TTL}s" token_max_ttl="${KMS503_TOKEN_MAX_TTL}s" \
+    secret_id_num_uses="${KMS503_LOGIN_BUDGET}" || return 1
+  role_id="$(vault_cli read -field=role_id "auth/${KMS503_MOUNT}/role/${KMS503_NAME}/role-id")" || return 1
+  KMS503_SECRET_ID="$(vault_cli write -f -field=secret_id "auth/${KMS503_MOUNT}/role/${KMS503_NAME}/secret-id")" || return 1
+  cfg="$(kms_backend_configure_body | jq -c --arg role_id "${role_id}" --arg secret_id "${KMS503_SECRET_ID}" \
+    --arg mount "${KMS503_MOUNT}" --argjson window "${KMS503_SAFETY_WINDOW}" \
+    '.auth_method = {AppRole: {role_id: $role_id, secret_id: $secret_id, mount: $mount,
+      refresh_safety_window_secs: $window}}')" || return 1
+  admin_api POST /rustfs/admin/v3/kms/stop "" >/dev/null
+  kms_apply_configuration "configure AppRole" "${cfg}" || return 1
+  kms_start_service "start with AppRole"
+}
+
+kms503_probe() {
+  local bucket="$1" file="$2" run_for=$((KMS503_TOKEN_MAX_TTL + KMS503_TOKEN_TTL))
+  local started="${SECONDS}" last="${SECONDS}" requests=0 failed=0 slowest=0
+  # The CLI retries a 503 by default, which would hide the interruption.
+  local -x AWS_MAX_ATTEMPTS=1
+  while [ $((SECONDS - started)) -lt "${run_for}" ]; do
+    kms_sse_put "${bucket}" probe "${file}" "${KMS_DEFAULT_KEY_ID}"
+    requests=$((requests+1))
+    [ "${AWS_CODE}" -eq 0 ] || { failed=$((failed+1)); echo "+$((SECONDS - started))s PUT failed: ${AWS_OUT//$'\n'/ }"; }
+    rm -f "${file}.dl"
+    kms_sse_get "${bucket}" seed "${file}.dl"
+    requests=$((requests+1))
+    if [ "${AWS_CODE}" -ne 0 ]; then
+      failed=$((failed+1)); echo "+$((SECONDS - started))s GET failed: ${AWS_OUT//$'\n'/ }"
+    elif ! cmp "${file}" "${file}.dl"; then
+      failed=$((failed+1)); echo "+$((SECONDS - started))s GET returned other bytes"
+    fi
+    if [ $((SECONDS - last)) -gt "${slowest}" ]; then slowest=$((SECONDS - last)); fi
+    last="${SECONDS}"
+  done
+  echo "${failed} of ${requests} requests failed over ${run_for}s"
+  [ "${failed}" -eq 0 ] || return 1
+  # An interruption lasts at least one safety window. Slower probes could step
+  # over it, so they prove nothing.
+  [ "${slowest}" -lt "${KMS503_SAFETY_WINDOW}" ] || { echo "a probe took ${slowest}s, too slow to observe an interruption"; return 1; }
+}
+
+kms503_run() {
+  local bucket="$1" file="${TEST_TMP}/kms503-f1" before after
+  kms503_use_approle || return 1
+  make_test_file "${file}" 65536 || return 1
+  kms_sse_put "${bucket}" seed "${file}" "${KMS_DEFAULT_KEY_ID}"
+  assert_aws_ok || return 1
+  before="$(kms503_logins)" || { echo "could not read the SecretID use count"; return 1; }
+  [ "${before}" -ge 1 ] || { echo "the server did not log in through AppRole"; return 1; }
+  kms503_probe "${bucket}" "${file}" || return 1
+  after="$(kms503_logins)" || { echo "could not read the SecretID use count"; return 1; }
+  echo "logins: ${before} before the probe, ${after} after"
+  [ "${after}" -gt "${before}" ] || { echo "the token was never replaced, so the max TTL was not reached"; return 1; }
+}
+
+test_kms503() {
+  if [ "${KMS_BACKEND}" != "vault-kv2" ]; then
+    echo "note: login tokens exist on the Vault backend only"
+    return 2
+  fi
+  local bucket="kms503-${RANDOM}-$$" rc=0 key
+  new_bucket "${bucket}" || return 1
+  kms503_run "${bucket}" || rc=1
+  # Later cases rely on the configuration the environment setup deployed.
+  admin_api POST /rustfs/admin/v3/kms/stop "" >/dev/null
+  kms_configure_backend "restore configuration" || rc=1
+  kms_start_service "restore service" || rc=1
+  vault_cli auth disable "${KMS503_MOUNT}" || rc=1
+  vault_cli delete "sys/policies/acl/${KMS503_NAME}" || rc=1
+  for key in seed probe; do aws_run s3api delete-object --bucket "${bucket}" --key "${key}"; done
+  rm_bucket "${bucket}"
+  return "${rc}"
+}
+
 # ==================== main ====================
 
 usage() {
   cat <<'USAGE'
-rustfs-kms-test.sh — RustFS KMS test suite (backlog #2024 KMS-101..502)
+rustfs-kms-test.sh — RustFS KMS test suite (backlog #2024 KMS-101..503)
 
 Usage:
   --all-topologies          Run single-single, single-multi and multi-multi
@@ -2569,7 +2690,7 @@ main() {
     [ "${KEEP_ENV}" -eq 0 ] || die "--validation-case requires environment teardown"
     SELECTED_TOPOLOGIES=("${TOPO_SINGLE_SINGLE}")
     case "${VALIDATION_SOURCE_CASE_ID:-}" in
-      KMS-204|KMS-211|KMS-307) backends_arg=vault-kv2 ;;
+      KMS-204|KMS-211|KMS-307|KMS-503) backends_arg=vault-kv2 ;;
       *) backends_arg=local ;;
     esac
     if [ "${DRY_RUN}" -eq 0 ]; then
