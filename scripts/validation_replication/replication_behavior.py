@@ -8,6 +8,7 @@ import base64
 import hashlib
 import json
 import os
+import re
 import secrets
 import shutil
 import subprocess
@@ -19,6 +20,7 @@ import urllib.error
 import urllib.parse
 import urllib.request
 import xml.etree.ElementTree as ET
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import asdict, dataclass, field
 from datetime import datetime, timezone
 UTC = timezone.utc
@@ -27,6 +29,7 @@ from typing import Any, Callable
 
 from case_plan import (
     BUCKET_CASE_IDS,
+    LOCAL_BUCKET_CASE_IDS,
     SITE_CASE_IDS,
     SITE_GROUP_ACTIVE_CASE_IDS,
     SITE_GROUP_ACTIVE_FIXTURE,
@@ -56,8 +59,22 @@ except ImportError as exc:  # pragma: no cover - dependency guidance
 
 ADMIN_PREFIX = "/rustfs/admin/v3"
 EXTRA_BUCKET_CASE_IDS = ("bucket-replication.delete-cancel-retry-convergence",)
-ALL_BUCKET_CASE_IDS = BUCKET_CASE_IDS + EXTRA_BUCKET_CASE_IDS
+ALL_BUCKET_CASE_IDS = BUCKET_CASE_IDS + EXTRA_BUCKET_CASE_IDS + LOCAL_BUCKET_CASE_IDS
 INFRA_EXCEPTIONS = (ConnectTimeoutError, EndpointConnectionError, ReadTimeoutError)
+# bucket-replication.slow-link-backlog. 4 MiB uploads get 60 s + 3 s/MiB, so
+# each needs about 57 KiB/s; 150 of them over a 1.6 MB/s link fail when every
+# upload runs at once and succeed when the source limits its concurrency.
+SLOW_LINK_RATE = 1_600_000
+SLOW_LINK_OBJECTS = 150
+SLOW_LINK_OBJECT_SIZE = 4 * 1024 * 1024
+SLOW_LINK_DRAIN_TIMEOUT = 1200.0
+SLOW_LINK_SAMPLE_INTERVAL = 5.0
+SLOW_LINK_SIDE_OBJECTS = 50
+SLOW_LINK_SIDE_OBJECT_SIZE = 16 * 1024
+SLOW_LINK_SIDE_DEADLINE = 60.0
+SLOW_LINK_SIDE_MINIMUM = 40
+SLOW_LINK_JOURNAL_MARGIN = 300
+SHAPED_CLASS_SENT = re.compile(r"class htb 5150:10 .*?Sent (\d+) bytes", re.DOTALL)
 INFRA_ERROR_CODES = {
     "InvalidAccessKeyId",
     "InvalidToken",
@@ -574,25 +591,30 @@ class ReplicationHarness:
         prefix: str | None = None,
         synchronous: bool = False,
         preexisting: tuple[str, bytes] | None = None,
+        roles: tuple[str, str] = ("src", "dst"),
+        loopback: bool = False,
     ) -> tuple[str, str, dict[str, Any]]:
-        source = self.bucket_name(case_id, "src")
-        target = self.bucket_name(case_id, "dst")
+        source = self.bucket_name(case_id, roles[0])
+        target = self.bucket_name(case_id, roles[1])
+        target_client = self.client_a if loopback else self.client_b
         self.create_bucket(self.client_a, source)
-        self.create_bucket(self.client_b, target)
+        self.create_bucket(target_client, target)
         self.enable_versioning(self.client_a, source)
-        self.enable_versioning(self.client_b, target)
+        self.enable_versioning(target_client, target)
         if preexisting:
             key, body = preexisting
             self.client_a.put_object(Bucket=source, Key=key, Body=body)
+        default_roles = roles == ("src", "dst")
+        rule_seed = case_id if default_roles else f"{case_id}:{roles[0]}"
         arguments = [
             "bucket",
             "replication",
             "add",
             f"{self.alias_a}/{source}",
             "--remote-bucket",
-            f"{self.alias_b}/{target}",
+            f"{self.alias_a if loopback else self.alias_b}/{target}",
             "--id",
-            f"rule-{hashlib.sha256(case_id.encode()).hexdigest()[:8]}",
+            f"rule-{hashlib.sha256(rule_seed.encode()).hexdigest()[:8]}",
             "--healthcheck-seconds",
             "1",
             "--force",
@@ -603,9 +625,10 @@ class ReplicationHarness:
             arguments.extend(("--prefix", prefix))
         if synchronous:
             arguments.append("--sync")
-        self.run_rc(case_id, "replication-add", arguments)
+        suffix = "" if default_roles else f"-{roles[0]}"
+        self.run_rc(case_id, f"replication-add{suffix}", arguments)
         config = self.client_a.get_bucket_replication(Bucket=source).get("ReplicationConfiguration", {})
-        self.save_json(case_id, "replication-configuration.json", config)
+        self.save_json(case_id, f"replication-configuration{suffix}.json", config)
         if not config.get("Rules"):
             raise AssertionError("replication configuration has no rules")
         return source, target, config
@@ -1897,6 +1920,265 @@ class ReplicationHarness:
             timeout=max(self.args.timeout, 240),
         )
         evidence.append(self.save_json(case_id, "source-restart-final.json", final))
+        return evidence
+
+    def link_hook(self, case_id: str, name: str, *arguments: str) -> tuple[str, dict[str, str]]:
+        """Run the link shaper on every node; return evidence and output by node."""
+        if not self.args.link_hook:
+            raise RuntimeError(f"{name} requires the link hook")
+        command = json.loads(self.args.link_hook)
+        if not isinstance(command, list) or not command or not all(isinstance(x, str) and x for x in command):
+            raise RuntimeError("link hook must be a JSON command array")
+        result = subprocess.run(
+            [*command, *arguments],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT,
+            text=True,
+            check=False,
+        )
+        path = self.save_text(case_id, f"{name}.log", result.stdout)
+        if result.returncode != 0:
+            raise RuntimeError(f"{name} link hook exited {result.returncode}; see {path}")
+        return path, self.split_node_output(result.stdout)
+
+    @staticmethod
+    def split_node_output(text: str) -> dict[str, str]:
+        nodes: dict[str, list[str]] = {}
+        current: list[str] | None = None
+        for line in text.splitlines():
+            if line.startswith("@@node="):
+                current = nodes.setdefault(line.removeprefix("@@node="), [])
+            elif current is not None:
+                current.append(line)
+        return {node: "\n".join(lines) for node, lines in nodes.items()}
+
+    @staticmethod
+    def shaped_bytes(snapshot: dict[str, str]) -> int:
+        return sum(int(sent) for text in snapshot.values() for sent in SHAPED_CLASS_SENT.findall(text))
+
+    @staticmethod
+    def replication_failed_count(document: Any) -> int | None:
+        """Sum every target's failed total; None when the document has none."""
+        stats = document.get("Stats") if isinstance(document, dict) else None
+        if not isinstance(stats, dict):
+            return None
+        counts = [
+            entry["failed"]["totals"]["count"]
+            for entry in stats.values()
+            if isinstance(entry, dict)
+            and isinstance(entry.get("failed"), dict)
+            and isinstance(entry["failed"].get("totals"), dict)
+            and isinstance(entry["failed"]["totals"].get("count"), (int, float))
+        ]
+        return int(sum(counts)) if counts else None
+
+    def count_keys(self, client: Any, bucket: str, prefix: str) -> int:
+        count = 0
+        for page in client.get_paginator("list_objects_v2").paginate(Bucket=bucket, Prefix=prefix):
+            count += page.get("KeyCount", 0)
+        return count
+
+    def put_versions(
+        self, bucket: str, keys: list[str], body_for: Callable[[str], bytes]
+    ) -> dict[str, dict[str, str]]:
+        """Write one version per key; bodies are built per upload to bound memory."""
+
+        def put(key: str) -> tuple[str, dict[str, str]]:
+            response = self.client_a.put_object(Bucket=bucket, Key=key, Body=body_for(key))
+            return key, {"versionId": response.get("VersionId"), "etag": response.get("ETag")}
+
+        with ThreadPoolExecutor(max_workers=16) as pool:
+            written = dict(pool.map(put, keys))
+        missing = [key for key, value in written.items() if not value["versionId"]]
+        if missing:
+            raise AssertionError(f"versioned source returned no version ID for {missing[:3]}")
+        return written
+
+    def link_sample(self, source: str, target: str, started: float) -> dict[str, Any]:
+        sample: dict[str, Any] = {"seconds": round(time.monotonic() - started, 1)}
+        status, _, body = self.admin_request(
+            self.site_a, "GET", "replicationmetrics", query=urllib.parse.urlencode({"bucket": source})
+        )
+        if status == 200:
+            sample["failed"] = self.replication_failed_count(self.json_body(body))
+        else:
+            sample["metricsStatus"] = status
+        status, _, body = self.admin_request(
+            self.site_a,
+            "GET",
+            "list-remote-targets",
+            query=urllib.parse.urlencode({"bucket": source, "type": "replication"}),
+        )
+        if status == 200:
+            targets = self.json_body(body)
+            sample["online"] = [item.get("isOnline") for item in targets if isinstance(item, dict)] if isinstance(targets, list) else None
+        else:
+            sample["targetsStatus"] = status
+        sample["replicated"] = self.count_keys(self.client_b, target, "backlog/")
+        return sample
+
+    def case_bucket_slow_link_backlog(self, case_id: str) -> list[str]:
+        """A slow link to site B must drain a backlog without failures or offline marks.
+
+        Every node's traffic to site B is shaped to SLOW_LINK_RATE. Starting
+        every queued upload at once splits the link so finely that each misses
+        its deadline and the target is judged offline; that is the regression
+        this case catches. A second target on site A is not shaped and must
+        keep replicating while the slow backlog is pending.
+        """
+        try:
+            evidence = [self.link_hook(case_id, "link-probe", "probe")[0]]
+        except RuntimeError as exc:
+            raise PreconditionError(f"traffic shaping unavailable on the replication nodes: {exc}") from exc
+        source, target, _ = self.setup_bucket_replication(case_id)
+        side_source, side_target, _ = self.setup_bucket_replication(
+            case_id, roles=("side-src", "side-dst"), loopback=True
+        )
+        block = secrets.token_bytes(SLOW_LINK_OBJECT_SIZE)
+
+        def backlog_body(key: str) -> bytes:
+            # Distinct leading bytes give every version its own ETag.
+            return hashlib.sha256(key.encode()).digest() + block[32:]
+
+        backlog = [f"backlog/{index:04d}.bin" for index in range(SLOW_LINK_OBJECTS)]
+        journal_since = int(time.time()) - SLOW_LINK_JOURNAL_MARGIN
+        primary: BaseException | None = None
+        samples: list[dict[str, Any]] = []
+        summary: dict[str, Any] = {
+            "rateBytesPerSecond": SLOW_LINK_RATE,
+            "objects": SLOW_LINK_OBJECTS,
+            "objectBytes": SLOW_LINK_OBJECT_SIZE,
+        }
+        evidence.append(self.link_hook(case_id, "link-shape", "shape", str(SLOW_LINK_RATE))[0])
+        try:
+            before_path, before = self.link_hook(case_id, "link-before", "snapshot")
+            evidence.append(before_path)
+            started = time.monotonic()
+            written = self.put_versions(source, backlog, backlog_body)
+            summary["backlogWrittenSeconds"] = round(time.monotonic() - started, 1)
+
+            side_started = time.monotonic()
+            side_written = self.put_versions(
+                side_source,
+                [f"side/{index:03d}.bin" for index in range(SLOW_LINK_SIDE_OBJECTS)],
+                lambda _key: secrets.token_bytes(SLOW_LINK_SIDE_OBJECT_SIZE),
+            )
+
+            # An upload that already has a slot keeps its worker, so a small
+            # version that shares that worker waits for it. A limited source
+            # occupies few workers this way; an unlimited one nearly all.
+            arrivals: list[dict[str, Any]] = []
+            summary["sideArrivals"] = arrivals
+            while True:
+                count = self.count_keys(self.client_a, side_target, "side/")
+                waited = time.monotonic() - side_started
+                arrivals.append({"seconds": round(waited, 1), "replicated": count})
+                if count >= SLOW_LINK_SIDE_OBJECTS or waited >= SLOW_LINK_SIDE_DEADLINE:
+                    break
+                time.sleep(self.args.poll_interval)
+            summary["slowReplicatedAfterSideCheck"] = self.count_keys(self.client_b, target, "backlog/")
+            if summary["slowReplicatedAfterSideCheck"] >= SLOW_LINK_OBJECTS:
+                raise PreconditionError(
+                    "the slow backlog drained before the side check; the shaped link was not slow"
+                )
+            if count < SLOW_LINK_SIDE_MINIMUM:
+                raise AssertionError(
+                    f"an unshaped target received {count} of {SLOW_LINK_SIDE_OBJECTS} small versions within "
+                    f"{SLOW_LINK_SIDE_DEADLINE:.0f}s while the slow target had a backlog; "
+                    f"expected at least {SLOW_LINK_SIDE_MINIMUM}"
+                )
+
+            deadline = time.monotonic() + SLOW_LINK_DRAIN_TIMEOUT
+            while True:
+                sample = self.link_sample(source, target, started)
+                samples.append(sample)
+                if sample.get("failed"):
+                    raise AssertionError(f"replication counted {sample['failed']} failures: {sample}")
+                if sample.get("online") and not all(sample["online"]):
+                    raise AssertionError(f"site B was reported offline: {sample}")
+                if sample["replicated"] >= SLOW_LINK_OBJECTS:
+                    break
+                if time.monotonic() > deadline:
+                    raise AssertionError(
+                        f"backlog did not drain within {SLOW_LINK_DRAIN_TIMEOUT:.0f}s: {sample}"
+                    )
+                time.sleep(SLOW_LINK_SAMPLE_INTERVAL)
+            drain_seconds = max(time.monotonic() - started, 0.001)
+            summary["drainSeconds"] = round(drain_seconds, 1)
+            count = self.count_keys(self.client_a, side_target, "side/")
+            if count != SLOW_LINK_SIDE_OBJECTS:
+                raise AssertionError(
+                    f"the unshaped target still has {count} of {SLOW_LINK_SIDE_OBJECTS} small versions "
+                    "after the slow backlog drained"
+                )
+            for key, value in side_written.items():
+                head = self.client_a.head_object(Bucket=side_target, Key=key, VersionId=value["versionId"])
+                if head.get("ETag") != value["etag"]:
+                    raise AssertionError(f"side replica {key} differs: {head.get('ETag')} != {value['etag']}")
+            if not any(sample.get("failed") is not None for sample in samples):
+                raise AssertionError("replication metrics never reported a failure total")
+
+            pending = dict(written)
+            status_deadline = time.monotonic() + max(self.args.timeout, 120)
+            while pending:
+                for key, value in list(pending.items()):
+                    state = self.client_a.head_object(
+                        Bucket=source, Key=key, VersionId=value["versionId"]
+                    ).get("ReplicationStatus")
+                    if state == "FAILED":
+                        raise AssertionError(f"source reports FAILED for {key}")
+                    if state == "COMPLETED":
+                        replica = self.client_b.head_object(Bucket=target, Key=key, VersionId=value["versionId"])
+                        if replica.get("ETag") != value["etag"]:
+                            raise AssertionError(f"replica {key} differs: {replica.get('ETag')} != {value['etag']}")
+                        del pending[key]
+                if pending and time.monotonic() > status_deadline:
+                    raise AssertionError(f"{len(pending)} source versions never reported COMPLETED")
+                if pending:
+                    time.sleep(self.args.poll_interval)
+
+            after_path, after = self.link_hook(case_id, "link-after", "snapshot")
+            evidence.append(after_path)
+            shaped = self.shaped_bytes(after) - self.shaped_bytes(before)
+            summary["shapedBytes"] = shaped
+            summary["effectiveRate"] = round(SLOW_LINK_OBJECTS * SLOW_LINK_OBJECT_SIZE / drain_seconds)
+            if shaped < 0.9 * SLOW_LINK_OBJECTS * SLOW_LINK_OBJECT_SIZE:
+                raise PreconditionError(
+                    f"only {shaped} bytes crossed the shaped class; replication did not use the shaped path"
+                )
+        except BaseException as exc:
+            primary = exc
+            try:
+                self.link_hook(case_id, "link-after", "snapshot")
+            except RuntimeError as snapshot_exc:
+                self.events.record("link.snapshot.error", case=case_id, message=str(snapshot_exc))
+            raise
+        finally:
+            evidence.append(self.save_json(case_id, "slow-link-samples.json", samples))
+            self.save_json(case_id, "slow-link-summary.json", summary)
+            try:
+                evidence.append(self.link_hook(case_id, "link-unshape", "unshape")[0])
+            except RuntimeError as exc:
+                if primary is None:
+                    raise
+                self.events.record("link.unshape.error", case=case_id, message=str(exc))
+
+        events_path, events = self.link_hook(case_id, "link-events", "events", str(journal_since), source)
+        evidence.append(events_path)
+        totals = {"offline": 0, "failed": 0}
+        for node, text in events.items():
+            try:
+                counts = json.loads(text.strip().splitlines()[-1])
+            except (IndexError, json.JSONDecodeError) as exc:
+                raise RuntimeError(f"no journal counts from {node}") from exc
+            for name in totals:
+                totals[name] += int(counts[name])
+        summary["journal"] = totals
+        evidence.append(self.save_json(case_id, "slow-link-summary.json", summary))
+        if totals["offline"]:
+            raise AssertionError(f"source nodes logged {totals['offline']} target_offline skips for {source}")
+        if totals["failed"]:
+            raise AssertionError(f"source nodes logged {totals['failed']} failed replications for {source}")
         return evidence
 
     # ------------------------------------------------------------------
@@ -3594,6 +3876,7 @@ class ReplicationHarness:
             "bucket-replication.status-observability": self.case_bucket_status_observability,
             "bucket-replication.outage-recovery": self.case_bucket_outage_recovery,
             "bucket-replication.source-restart-recovery": self.case_bucket_source_restart_recovery,
+            "bucket-replication.slow-link-backlog": self.case_bucket_slow_link_backlog,
             "site-replication.unconfigured-info": self.case_site_unconfigured_info,
             "site-replication.invalid-credentials": self.case_site_invalid_credentials,
             "site-replication.add-and-info": self.case_site_add_and_info,
@@ -3799,6 +4082,7 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--site-b-stop-hook")
     parser.add_argument("--site-b-start-hook")
     parser.add_argument("--site-b-restart-hook")
+    parser.add_argument("--link-hook", help="JSON command that runs link_shaper.sh actions on every node")
     parser.add_argument(
         "--case",
         action="append",

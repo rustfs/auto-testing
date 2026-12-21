@@ -5,6 +5,7 @@ ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
 source "${ROOT}/rustfs-replication-test.sh"
 endpoint_host_prefix() { printf 'rustfs-node'; }
 SITE2_ENDPOINT="http://rustfs-node1:19000"
+SLOW_LINK_CASE="bucket-replication.slow-link-backlog"
 
 module_for_case() {
   case "$1" in
@@ -38,6 +39,36 @@ site_action() {
   esac
 }
 
+# Run link_shaper.sh on every node. Every node shapes only what it sends to
+# site B, so a node that cannot comply leaves the others running and the
+# action still fails.
+link_action() {
+  local action="$1" rate="" since="" match="" node rc=0 host
+  shift
+  case "${action}" in
+    probe|unshape|snapshot) ;;
+    shape) [ "$#" -eq 1 ] || die "link shape needs a rate"; rate="$1" ;;
+    events) [ "$#" -eq 2 ] || die "link events need a start time and a match"; since="$1"; match="$2" ;;
+    *) die "unknown link action: ${action}" ;;
+  esac
+  host="${SITE2_ENDPOINT#*://}"
+  host="${host%%[:/]*}"
+  for node in "${NODES[@]}"; do
+    printf '@@node=%s\n' "${node}"
+    {
+      printf 'LINK_ACTION=%q LINK_HOST=%q LINK_PORT=%q LINK_RATE=%q LINK_SINCE=%q LINK_MATCH=%q LINK_SERVICE=%q\n' \
+        "${action}" "${host}" "${SITE2_ADDRESS#:}" "${rate}" "${since}" "${match}" "${RUSTFS_SERVICE}"
+      cat "${ROOT}/scripts/validation_replication/link_shaper.sh"
+    } | run_remote "${node}" || rc=1
+  done
+  return "${rc}"
+}
+
+link_hook_json() {
+  python3 -c 'import json,sys; print(json.dumps(sys.argv[1:]))' \
+    bash "${ROOT}/scripts/validation_replication/run_case.sh" link
+}
+
 hook_json() {
   python3 -c 'import json,sys; print(json.dumps(sys.argv[1:]))' \
     bash "${ROOT}/scripts/validation_replication/run_case.sh" hook "$1" "$2"
@@ -63,7 +94,7 @@ run_validation() {
   done
   local module
   module="$(module_for_case "${case_id}")" || die "replication case required"
-  python3 -B -c 'import sys; sys.path.insert(0,sys.argv[1]); from scripts.validation_replication.case_plan import BUCKET_CASE_IDS,SITE_CASE_IDS; valid=BUCKET_CASE_IDS if sys.argv[2]=="bucket" else SITE_CASE_IDS; sys.exit(0 if sys.argv[3] in valid else 2)' \
+  python3 -B -c 'import sys; sys.path.insert(0,sys.argv[1]); from scripts.validation_replication.case_plan import BUCKET_CASE_IDS,LOCAL_BUCKET_CASE_IDS,SITE_CASE_IDS; valid=BUCKET_CASE_IDS+LOCAL_BUCKET_CASE_IDS if sys.argv[2]=="bucket" else SITE_CASE_IDS; sys.exit(0 if sys.argv[3] in valid else 2)' \
     "${ROOT}" "${module}" "${case_id}" || die "unknown canonical replication case: ${case_id}"
   if [ "${DRY_RUN}" -eq 1 ]; then
     setup_environment
@@ -111,16 +142,26 @@ run_validation() {
     --site-b-stop-hook "$(hook_json b stop)" \
     --site-b-start-hook "$(hook_json b start)" \
     --site-b-restart-hook "$(hook_json b restart)" \
+    --link-hook "$(link_hook_json)" \
     > "${evidence}/test.log" 2>&1 || harness_rc=$?
   cat "${evidence}/test.log"
+  local link_rc=0
+  if [ "${case_id}" = "${SLOW_LINK_CASE}" ]; then
+    # The harness removes the shaper itself; this also covers a harness that
+    # died before its own cleanup ran.
+    link_action unshape > "${evidence}/link-unshape.log" 2>&1 || link_rc=$?
+    cat "${evidence}/link-unshape.log"
+  fi
   (env_teardown) > "${evidence}/teardown.log" 2>&1 || teardown_rc=$?
   local verdict=FAIL reason="replication behavior assertions failed; inspect evidence" cleanup_status=FAIL
-  if [ "${teardown_rc}" -eq 0 ]; then cleanup_status=PASS; fi
-  if [ "${harness_rc}" -eq 0 ] && [ "${teardown_rc}" -eq 0 ] && \
+  if [ "${teardown_rc}" -eq 0 ] && [ "${link_rc}" -eq 0 ]; then cleanup_status=PASS; fi
+  if [ "${harness_rc}" -eq 0 ] && [ "${teardown_rc}" -eq 0 ] && [ "${link_rc}" -eq 0 ] && \
      python3 -B "${ROOT}/scripts/validation_replication/verify_result.py" "${case_id}" "${harness}"; then
     verdict=PASS; reason=""
   elif jq -e '.status.state == "infra_error"' "${harness}/result.json" >/dev/null 2>&1; then
     verdict=INFRA_ERROR; reason="replication environment or execution infrastructure failed; inspect evidence"
+  elif [ "${harness_rc}" -eq 0 ] && [ "${link_rc}" -ne 0 ]; then
+    verdict=INFRA_ERROR; reason="the link shaper could not be removed from every node; inspect link-unshape.log"
   fi
   local args=("${ROOT}/scripts/validation_result.py" --case-id "${case_id}"
     --profile replication-2site --result-file "${artifacts}/cases/${case_id}.json"
@@ -129,6 +170,7 @@ run_validation() {
     --testing-commit "${testing_commit}" --binary-sha256 "${binary_sha}"
     --evidence "evidence/${case_id}/setup.log" --evidence "evidence/${case_id}/test.log"
     --evidence "evidence/${case_id}/teardown.log")
+  if [ -f "${evidence}/link-unshape.log" ]; then args+=(--evidence "evidence/${case_id}/link-unshape.log"); fi
   if [ -n "${reason}" ]; then args+=(--reason "${reason}"); fi
   if [ "${verdict}" = PASS ]; then
     local file
@@ -142,5 +184,6 @@ run_validation() {
 
 case "${1:-}" in
   hook) shift; site_action "$@" ;;
+  link) shift; link_action "$@" ;;
   *) run_validation "$@" ;;
 esac
