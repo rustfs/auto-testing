@@ -148,7 +148,7 @@ done
   echo "VMSS returned duplicate private IPs" >&2
   exit 1
 }
-inventory_json="$(sudo -n ansible-inventory -i /etc/ansible/hosts --list --json)"
+inventory_json="$(sudo -n ansible-inventory -i /etc/ansible/hosts --list)"
 inventory_count="$(python3 -c 'import json,sys; print(len(json.load(sys.stdin).get("testing", {}).get("hosts", [])))' <<< "$inventory_json")"
 [[ "$inventory_count" == "$capacity" ]] || {
   echo "Ansible inventory does not contain exactly ${capacity} PF nodes" >&2
@@ -163,9 +163,37 @@ for node in "${expected_nodes[@]}"; do
     "${ssh_user}@${node}" true
 done
 
+# ip_list.sh updates /etc/hosts only on the jumpbox; sync rustfs-node* entries
+# to all fleet nodes so multi-node suites can resolve rustfs-node1..N locally.
+hosts_entries="$(grep -E '^[0-9.]+[[:space:]]+rustfs-node[0-9]+([[:space:]]|$)' /etc/hosts || true)"
+[[ -n "$hosts_entries" ]] || {
+  echo "Expected rustfs-node entries in /etc/hosts after ip_list.sh" >&2
+  exit 1
+}
+for node in "${expected_nodes[@]}"; do
+  printf '%s\n' "$hosts_entries" | ssh -o BatchMode=yes -o ConnectTimeout=10 -o StrictHostKeyChecking=accept-new \
+    "${ssh_user}@${node}" '
+      set -euo pipefail
+      SUDO=""; [ "$(id -u)" -ne 0 ] && SUDO="sudo -n"
+      ${SUDO} sed -i -E "/[[:space:]]rustfs-node[0-9]+([[:space:]]|\$)/d" /etc/hosts
+      ${SUDO} tee -a /etc/hosts >/dev/null
+    '
+done
+
 python3 scripts/functional_environment.py enter --suite "$suite"
 
 if [[ "$cleanup_before" == true ]]; then
+  for node in "${expected_nodes[@]}"; do
+    ssh -o BatchMode=yes -o ConnectTimeout=10 -o StrictHostKeyChecking=accept-new \
+      "${ssh_user}@${node}" '
+        set -euo pipefail
+        SUDO=""; [ "$(id -u)" -ne 0 ] && SUDO="sudo -n"
+        ${SUDO} systemctl stop rustfs 2>/dev/null || true
+        while IFS= read -r mp; do
+          [ -n "$mp" ] && ${SUDO} umount "$mp"
+        done < <(findmnt -rn -o TARGET | grep -E "^/data/rustfs[0-9]*$" | sort -r || true)
+      '
+  done
   sudo -n env ANSIBLE_HOST_KEY_CHECKING=False \
     ansible-playbook -i /etc/ansible/hosts "$disk_playbook"
 else

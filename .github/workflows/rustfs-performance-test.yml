@@ -173,11 +173,11 @@ jobs:
         timeout-minutes: 45
         env:
           FUNCTIONAL_ENVIRONMENT_RECEIPT: ${{ runner.temp }}/environment-performance.json
-          CLEANUP_BEFORE: ${{ inputs.cleanup_before != false }}
+          CLEANUP_BEFORE: ${{ format('{0}', inputs.cleanup_before) != 'false' }}
         run: bash scripts/prepare_smoke_fleet.sh performance
 
       - name: Reset test environment (before)
-        if: ${{ inputs.cleanup_before != false }}
+        if: ${{ format('{0}', inputs.cleanup_before) != 'false' }}
         run: |
           chmod +x rustfs_performance_test.sh
           ./rustfs_performance_test.sh --step 1 -y --log-file "${LOG_FILE:-/dev/null}"
@@ -291,7 +291,10 @@ jobs:
           } > "${REPORT_FILE}"
 
       - name: Upload benchmark report (reports/YYYY-MM-DD.md)
-        if: ${{ always() && steps.benchmark.outcome == 'success' }}
+        # Land the report even when the benchmark failed after retries: the
+        # report generator embeds the partial summary (parsed rounds) so the
+        # measured sizes are never lost with the run.
+        if: ${{ always() && steps.chain_report.outcome == 'success' }}
         timeout-minutes: 2
         continue-on-error: true
         env:
@@ -409,7 +412,7 @@ jobs:
 
       - name: Reset test environment (after)
         id: environment_cleanup
-        if: ${{ always() && inputs.cleanup_after != false && steps.environment.outcome == 'success' }}
+        if: ${{ always() && format('{0}', inputs.cleanup_after) != 'false' && steps.environment.outcome == 'success' }}
         run: |
           ./rustfs_performance_test.sh --step 7 -y --log-file "${LOG_FILE:-/dev/null}"
 

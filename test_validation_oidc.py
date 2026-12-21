@@ -13,6 +13,111 @@ from scripts.validation_oidc import aws, sts
 
 
 class OidcBoundaryTest(unittest.TestCase):
+    def test_only_validation_client_can_redirect_to_the_registered_callback(self):
+        from scripts.validation_oidc import realm_fixture
+
+        state = {"subject": "user", "password": "fixture", "client_secret": "test", "wrong_client_secret": "wrong",
+                 "callback": "http://rustfs-node1:9000/rustfs/admin/v3/oidc/callback/default"}
+        clients = {client["clientId"]: client for client in realm_fixture(state)["clients"]}
+        self.assertTrue(clients["rustfs-validation"]["standardFlowEnabled"])
+        self.assertEqual(clients["rustfs-validation"]["redirectUris"], [state["callback"]])
+        self.assertFalse(clients["wrong-audience"]["standardFlowEnabled"])
+
+    def test_browser_redirects_require_both_state_cookie_headers(self):
+        from http.server import BaseHTTPRequestHandler, HTTPServer
+        from threading import Thread
+        from urllib.parse import urlencode
+        from scripts.validation_oidc import browser_login, CALLBACK
+
+        class Handler(BaseHTTPRequestHandler):
+            def log_message(self, *args):
+                pass
+
+            def redirect(self, location, cookie=None):
+                self.send_response(302)
+                self.send_header("Location", location)
+                if cookie:
+                    self.send_header("Set-Cookie", cookie + "; Path=" + CALLBACK + "; HttpOnly; SameSite=Lax")
+                self.end_headers()
+
+            def do_GET(self):
+                if self.path == "/rustfs/admin/v3/oidc/authorize/default":
+                    query = urlencode({"state": "abc", "redirect_uri": origin + CALLBACK})
+                    self.redirect(issuer + "/protocol/openid-connect/auth?" + query, set_cookie)
+                elif self.path.startswith("/realm/protocol/openid-connect/auth?"):
+                    self.send_response(200)
+                    self.end_headers()
+                    self.wfile.write(f'<form id="kc-form-login" action="{issuer}/login-actions/authenticate?a=1&amp;b=2">'.encode())
+                elif self.path == CALLBACK + "?state=abc&code=fixture" and self.headers.get("Cookie") == "rustfs_oidc_state=abc":
+                    self.redirect("/console/auth/oidc-callback/#fixture", clear_cookie)
+                else:
+                    self.send_error(400)
+
+            def do_POST(self):
+                if self.path != "/realm/login-actions/authenticate?a=1&b=2":
+                    self.send_error(400)
+                    return
+                self.rfile.read(int(self.headers["Content-Length"]))
+                self.redirect(origin + CALLBACK + "?state=abc&code=fixture")
+
+        with HTTPServer(("127.0.0.1", 0), Handler) as server:
+            origin = f"http://127.0.0.1:{server.server_port}"
+            issuer = origin + "/realm"
+            state = {"issuer": issuer, "password": "fixture"}
+            thread = Thread(target=server.serve_forever, daemon=True)
+            thread.start()
+            try:
+                valid = "rustfs_oidc_state=abc; Max-Age=300"
+                clear = "rustfs_oidc_state=; Max-Age=0"
+                set_cookie, clear_cookie = valid, clear
+                browser_login(state, origin)
+                for set_cookie, clear_cookie in [(None, clear), (valid, None), (valid.replace("abc", "other"), clear),
+                                                 (valid, valid)]:
+                    with self.subTest(set_cookie=set_cookie, clear_cookie=clear_cookie):
+                        with self.assertRaisesRegex(RuntimeError, "OIDC state cookie"):
+                            browser_login(state, origin)
+            finally:
+                server.shutdown()
+                thread.join()
+
+    def test_allowlist_fixture_users_and_claim_mapper(self):
+        import base64
+        from scripts.validation_oidc import (
+            VALIDATION_ALLOWED_GROUP,
+            VALIDATION_ALLOWED_GROUPS_CLAIM,
+            fixture_subject,
+            realm_fixture,
+            token,
+        )
+
+        state = {"subject": "main-subject", "issuer": "http://issuer.test", "password": "password",
+                 "client_secret": "secret", "wrong_client_secret": "wrong"}
+        realm = realm_fixture(state)
+        users = {user["username"]: user for user in realm["users"]}
+        self.assertEqual(users["validation-user"]["attributes"][VALIDATION_ALLOWED_GROUPS_CLAIM],
+                         [VALIDATION_ALLOWED_GROUP])
+        self.assertEqual(users["validation-child-user"]["attributes"][VALIDATION_ALLOWED_GROUPS_CLAIM],
+                         [VALIDATION_ALLOWED_GROUP + "/child"])
+        self.assertEqual(users["validation-sibling-user"]["attributes"][VALIDATION_ALLOWED_GROUPS_CLAIM],
+                         ["/company/devops-tools"])
+        self.assertNotIn("attributes", users["validation-nogroup-user"])
+        client = next(item for item in realm["clients"] if item["clientId"] == "rustfs-validation")
+        mapper = client["protocolMappers"][0]
+        self.assertEqual(mapper["protocolMapper"], "oidc-usermodel-attribute-mapper")
+        self.assertEqual(mapper["config"]["user.attribute"], VALIDATION_ALLOWED_GROUPS_CLAIM)
+        self.assertEqual(mapper["config"]["claim.name"], VALIDATION_ALLOWED_GROUPS_CLAIM)
+
+        username = "validation-child-user"
+        payload = base64.urlsafe_b64encode(json.dumps({
+            "iss": state["issuer"], "sub": fixture_subject(state, username),
+            "aud": "rustfs-validation", "exp": 0, "preferred_username": username,
+            VALIDATION_ALLOWED_GROUPS_CLAIM: [VALIDATION_ALLOWED_GROUP + "/child"],
+        }).encode()).rstrip(b"=").decode()
+        with patch("scripts.validation_oidc.http",
+                   return_value=(200, json.dumps({"id_token": f"header.{payload}.signature"}).encode())):
+            _, identity = token(state, "rustfs-validation", "client_secret", username)
+        self.assertEqual(identity[VALIDATION_ALLOWED_GROUPS_CLAIM], [VALIDATION_ALLOWED_GROUP + "/child"])
+
     def test_failed_container_start_removes_owned_network_and_finalizes_receipt(self):
         root = Path(__file__).resolve().parent
         with tempfile.TemporaryDirectory() as tmp:

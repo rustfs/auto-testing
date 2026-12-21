@@ -1074,7 +1074,7 @@ test_s3c1309() { bulk_delete_regression S3C-1309; }
 test_s3c1310() { bulk_delete_regression S3C-1310; }
 test_s3c1311() { bulk_delete_regression S3C-1311; }
 
-# Standalone wire-level S3 compatibility regressions (S3C-1408..S3C-1424).
+# Standalone wire-level S3 compatibility regressions (S3C-1408..S3C-1428).
 # Invoked via --suite regressions or --cases S3C-1408,... without altering the
 # default catalogued case list checked by test_validation_s3_compatibility.py.
 S3_COMPAT_REGRESSION_ENTRIES=(
@@ -1096,6 +1096,8 @@ S3_COMPAT_REGRESSION_ENTRIES=(
   "S3C-1424:ListObjectsV2FoldedPrefixStartAfter:test_s3c1424"
   "S3C-1425:EmptyAndInvalidRangeReturns416:test_s3c1425"
   "S3C-1426:ListObjectsV1DelimiterDeleteMarkers:test_s3c1426_regression"
+  "S3C-1427:GetPartActiveAndCompleted:test_s3c1427"
+  "S3C-1428:TableListCommonPrefixPagination:test_s3c1428"
 )
 
 s3_compat_regression_case() {
@@ -1121,6 +1123,8 @@ test_s3c1423() { s3_compat_regression_case S3C-1423; }
 test_s3c1424() { s3_compat_regression_case S3C-1424; }
 test_s3c1425() { s3_compat_regression_case S3C-1425; }
 test_s3c1426_regression() { s3_compat_regression_case S3C-1426; }
+test_s3c1427() { s3_compat_regression_case S3C-1427; }
+test_s3c1428() { s3_compat_regression_case S3C-1428; }
 
 run_s3_regression_cases() {
   local entry cid cname fn
@@ -2027,6 +2031,19 @@ test_s3c303() {
   assert_aws_ok || return 1
   printf '%s' "${AWS_OUT}" | jq -e --arg u "${upload_id}" '.Uploads[]? | select(.UploadId == $u)' >/dev/null \
     || { echo "incomplete upload not listed: ${AWS_OUT}"; return 1; }
+  aws_run s3api list-multipart-uploads --bucket "s3c303-b1" --max-uploads 0
+  assert_aws_ok || return 1
+  printf '%s' "${AWS_OUT}" | jq -e '.MaxUploads == 0 and .IsTruncated == false and ((.Uploads // []) | length) == 0' >/dev/null \
+    || { echo "zero max-uploads wrong: ${AWS_OUT}"; return 1; }
+  aws_run s3api list-multipart-uploads --bucket "s3c303-b1" --max-uploads 1001
+  assert_aws_ok || return 1
+  printf '%s' "${AWS_OUT}" | jq -e --arg u "${upload_id}" \
+    '.MaxUploads == 1000 and .IsTruncated == false and ([.Uploads[]? | select(.UploadId == $u)] | length) == 1' >/dev/null \
+    || { echo "clamped max-uploads wrong: ${AWS_OUT}"; return 1; }
+  aws_run s3api list-multipart-uploads --bucket "s3c303-b1" --max-uploads=-1
+  assert_aws_fails_with 'InvalidArgument' "negative max-uploads must be refused" || return 1
+  printf '%s' "${AWS_OUT}" | grep -qF 'Argument max-uploads must be an integer between 0 and 2147483647' \
+    || { echo "negative max-uploads wording wrong: ${AWS_OUT}"; return 1; }
   aws_run s3api abort-multipart-upload --bucket "s3c303-b1" --key mp --upload-id "${upload_id}"
   rm_bucket "s3c303-b1"
 }
@@ -2709,6 +2726,50 @@ test_s3c704() {
   aws_run s3api get-bucket-lifecycle-configuration --bucket "s3c704-b1"
   printf '%s' "${AWS_OUT}" | jq -e '.Rules[0].ID == "expire1" and .Rules[0].Expiration.Days == 30' >/dev/null \
     || { echo "lifecycle rule mismatch: ${AWS_OUT}"; return 1; }
+
+  local previous="${AWS_OUT}" code
+  _s3c704_put_rule() {
+    local id="$1" filter="$2" expiration="$3" md5
+    printf '<LifecycleConfiguration><Rule><ID>%s</ID><Status>Enabled</Status>%s<Expiration>%s</Expiration></Rule></LifecycleConfiguration>' \
+      "${id}" "${filter}" "${expiration}" > "${TEST_TMP}/s3c704.xml" || return 1
+    md5="$(openssl dgst -md5 -binary "${TEST_TMP}/s3c704.xml" | openssl base64 -A)" || return 1
+    s3_signed_curl PUT "/s3c704-b1?lifecycle" -H 'Content-Type: application/xml' -H "Content-MD5: ${md5}" --data "${TEST_TMP}/s3c704.xml"
+  }
+  _s3c704_reject_rule() {
+    local id="$1" expected="$2" code
+    code="$(_s3c704_put_rule "${id}" "$3" "$4")" || return 1
+    [ "${code}" = 400 ] && grep -Fq "<Code>${expected}</Code>" "${TEST_TMP}/curl.out" \
+      || { echo "${id} did not return ${expected} (HTTP ${code})"; return 1; }
+    aws_run s3api get-bucket-lifecycle-configuration --bucket "s3c704-b1"
+    assert_aws_ok || return 1
+    jq -e --argjson previous "${previous}" '.Rules == $previous.Rules' <<<"${AWS_OUT}" >/dev/null \
+      || { echo "${id}: rejected PUT changed lifecycle rules"; return 1; }
+  }
+  _s3c704_reject_rule missing MalformedXML '' '<Days>7</Days>' || return 1
+  _s3c704_reject_rule fractional-days InvalidArgument '<Filter/>' '<Days>30.5</Days>' || return 1
+  _s3c704_reject_rule split-days InvalidArgument '<Filter/>' '<Days>30<![CDATA[.5]]></Days>' || return 1
+  _s3c704_reject_rule size-unit InvalidArgument '<Filter><ObjectSizeGreaterThan>1KiB</ObjectSizeGreaterThan></Filter>' '<Days>30</Days>' || return 1
+  _s3c704_reject_rule word-date InvalidArgument '<Filter/>' '<Date>tomorrow</Date>' || return 1
+  _s3c704_reject_rule split-date InvalidArgument '<Filter/>' '<Date>2031-01-01T00:00:00Z<![CDATA[.5]]></Date>' || return 1
+  _s3c704_reject_rule bad-separator InvalidArgument '<Filter/>' '<Date>2031-01-01X00:00:00Z</Date>' || return 1
+  _s3c704_reject_rule sub-nanosecond InvalidArgument '<Filter/>' '<Date>2031-01-01T00:00:00.0000000001Z</Date>' || return 1
+  _s3c704_reject_rule split-flag MalformedXML '<Filter/>' '<ExpiredObjectDeleteMarker>true<![CDATA[x]]></ExpiredObjectDeleteMarker>' || return 1
+
+  code="$(_s3c704_put_rule scoped '<Filter><Prefix><![CDATA[logs/archive/]]></Prefix></Filter>' '<Days>30</Days>')" || return 1
+  [ "${code}" = 200 ] || { echo "CDATA prefix PUT returned HTTP ${code}"; return 1; }
+  aws_run s3api get-bucket-lifecycle-configuration --bucket "s3c704-b1"
+  assert_aws_ok || return 1
+  jq -e '(.Rules | length) == 1 and .Rules[0].ID == "scoped" and .Rules[0].Filter.Prefix == "logs/archive/"' <<<"${AWS_OUT}" >/dev/null \
+    || { echo "lifecycle prefix lost CDATA"; return 1; }
+
+  aws_run s3api put-bucket-lifecycle-configuration --bucket "s3c704-b1" \
+    --lifecycle-configuration '{"Rules":[{"ID":"all","Status":"Enabled","Filter":{},"Expiration":{"Days":7}}]}'
+  assert_aws_ok || return 1
+  aws_run s3api get-bucket-lifecycle-configuration --bucket "s3c704-b1"
+  assert_aws_ok || return 1
+  jq -e '(.Rules | length) == 1 and .Rules[0].ID == "all" and .Rules[0].Filter == {} and .Rules[0].Expiration.Days == 7' <<<"${AWS_OUT}" >/dev/null \
+    || { echo "explicit empty filter did not round-trip"; return 1; }
+
   aws_run s3api delete-bucket-lifecycle --bucket "s3c704-b1"
   assert_aws_ok || return 1
   aws_run s3api get-bucket-lifecycle-configuration --bucket "s3c704-b1"
@@ -2832,20 +2893,40 @@ test_s3c802() {
   rm_bucket "s3c802-b1"
 }
 
-test_s3c803() {
-  new_bucket "s3c803-b1" || return 1
+test_s3c803() (
+  new_bucket "s3c803-b1" || exit 1
+  trap 'rm_bucket "s3c803-b1"' EXIT
+
+  expect_no_policy_status() {
+    local status
+    status="$(s3_signed_curl GET "/s3c803-b1?policyStatus")" || return 1
+    if [ "${status}" != 404 ] || ! grep -Fq '<Code>NoSuchBucketPolicy</Code>' "${TEST_TMP}/curl.out"; then
+      echo "expected 404 NoSuchBucketPolicy for policy status, got HTTP ${status}"
+      return 1
+    fi
+  }
+
+  expect_no_policy_status || exit 1
+  aws_run s3api put-bucket-policy --bucket "s3c803-b1" \
+    --policy '{"Version":"2012-10-17","Statement":[{"Effect":"Deny","Principal":"*","Action":"s3:GetObject","Resource":"arn:aws:s3:::s3c803-b1/*"}]}'
+  assert_aws_ok || exit 1
   aws_run s3api get-bucket-policy-status --bucket "s3c803-b1"
-  assert_aws_ok || { rm_bucket "s3c803-b1"; return 1; }
-  printf '%s' "${AWS_OUT}" | jq -e '.PolicyStatus.IsPublic == false' >/dev/null || { echo "no-policy bucket should be not public: ${AWS_OUT}"; rm_bucket "s3c803-b1"; return 1; }
+  assert_aws_ok || exit 1
+  printf '%s' "${AWS_OUT}" | jq -e '.PolicyStatus.IsPublic == false' >/dev/null \
+    || { echo "private bucket policy should report IsPublic=false: ${AWS_OUT}"; exit 1; }
+
   aws_run s3api put-bucket-policy --bucket "s3c803-b1" \
     --policy '{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Principal":"*","Action":"s3:GetObject","Resource":"arn:aws:s3:::s3c803-b1/*"}]}'
-  assert_aws_ok || { rm_bucket "s3c803-b1"; return 1; }
+  assert_aws_ok || exit 1
   aws_run s3api get-bucket-policy-status --bucket "s3c803-b1"
-  assert_aws_ok || { rm_bucket "s3c803-b1"; return 1; }
+  assert_aws_ok || exit 1
   printf '%s' "${AWS_OUT}" | jq -e '.PolicyStatus.IsPublic == true' >/dev/null \
-    || { echo "public bucket policy should report IsPublic=true: ${AWS_OUT}"; rm_bucket "s3c803-b1"; return 1; }
-  rm_bucket "s3c803-b1"
-}
+    || { echo "public bucket policy should report IsPublic=true: ${AWS_OUT}"; exit 1; }
+
+  aws_run s3api delete-bucket-policy --bucket "s3c803-b1"
+  assert_aws_ok || exit 1
+  expect_no_policy_status || exit 1
+)
 
 test_s3c804() {
   new_bucket "s3c804-b1" || return 1
@@ -4147,7 +4228,7 @@ main() {
         suite_set=1
         case "$1" in
           worm|object-lock) append_selected_cases "S3C-602,S3C-603,S3C-604,S3C-605" ;;
-          regressions) append_selected_cases "S3C-1408,S3C-1409,S3C-1410,S3C-1411,S3C-1412,S3C-1413,S3C-1414,S3C-1415,S3C-1416,S3C-1417,S3C-1418,S3C-1419,S3C-1421,S3C-1422,S3C-1423,S3C-1424,S3C-1425,S3C-1426" ;;
+          regressions) append_selected_cases "S3C-1408,S3C-1409,S3C-1410,S3C-1411,S3C-1412,S3C-1413,S3C-1414,S3C-1415,S3C-1416,S3C-1417,S3C-1418,S3C-1419,S3C-1421,S3C-1422,S3C-1423,S3C-1424,S3C-1425,S3C-1426,S3C-1427,S3C-1428" ;;
           *) die "unknown suite: $1 (supported: worm, regressions)" ;;
         esac
         shift

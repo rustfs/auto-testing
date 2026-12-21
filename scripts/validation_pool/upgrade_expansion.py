@@ -18,6 +18,8 @@ import zipfile
 from botocore.exceptions import ClientError
 
 from . import expansion_gate as pool
+from . import upgrade_origin as origin
+from . import upgrade_rebalance_deletes as rebalance_deletes
 from . import upgrade_tier_transactions as intents
 from .expansion_disk import capture_object, capture_pools
 from .pool_status import rebalance_active, rebalance_complete
@@ -53,6 +55,7 @@ CASES = {
     "scanner-cold": ("cold", "cold", "none"),
     "rebalance-restart": ("cold", "hot", "restart"),
     "rebalance-concurrent-versions": ("cold", "hot", "versions"),
+    rebalance_deletes.CASE: ("cold", "hot", "deletes"),
     "rebalance-multipart-fence": ("cold", "hot", "multiparts"),
     "ilm-hot-rebalance": ("cold", "hot", "complete"),
     "ilm-hot-no-rebalance": ("cold", "hot", "none"),
@@ -63,9 +66,10 @@ CASES = {
     "all-features-hot-rebalance": ("cold", "hot", "complete"),
     ADMIN_ADMISSION_CASE: ("cold", "none", "none"),
     LEGACY_DECOMMISSION_CASE: ("cold", "cold", "none"),
+    origin.ORIGIN_CASE: ("cold", "cold", "complete"),
 }
 DEFAULT_CASES = tuple(CASES)[:6]
-FULL_CASES = tuple(name for name in CASES if name not in LEGACY_MANAGEMENT_CASES)
+FULL_CASES = tuple(name for name in CASES if name not in (*LEGACY_MANAGEMENT_CASES, origin.ORIGIN_CASE))
 RC_CASES = {name for name in CASES if name.startswith(("tier-", "replication-", "all-features-"))}
 SCANNER_CASES = {"scanner-cold", "scanner-hot-rebalance"}
 TIER_CASES = {"tier-hot-rebalance", "tier-hot-no-rebalance", "all-features-hot-rebalance"}
@@ -81,7 +85,7 @@ UBUNTU_26_04_FIXTURE = "ubuntu@sha256:59ece4bf6b7ecc5850550e13c2703fd252715fa4b0
 
 
 def follow_up_contexts(name):
-    if CASES[name][0] == "fresh":
+    if name == origin.ORIGIN_CASE or CASES[name][0] == "fresh":
         return
     if name in SCANNER_CASES:
         yield "scanner-after-upgrade"
@@ -262,6 +266,10 @@ class Plan:
         pool.require(existing < len(profiles), "At least one extra pool is required")
         if LEGACY_DECOMMISSION_CASE in cases:
             pool.require(existing == 1, "The decommission fixture starts with every seeded object on one source pool")
+        if origin.ORIGIN_CASE in cases:
+            pool.require(existing == 1 and len(profiles) == 2 and all(
+                profile.set_count == 1 and 2 <= profile.stripe_width <= 16 for profile in scenario.pools
+            ), "Legacy return requires exactly two single-set erasure pools")
         if "rolling-upgrade" in cases:
             pool.require(
                 all(profile.tolerates_single_node_write_loss() for profile in scenario.pools[:existing]),
@@ -535,7 +543,7 @@ def verify_aborted_upload(cluster, nodes, ledger, upload_id):
             ledger.verify_pending_upload(s3)
 
 
-def move(cluster, nodes, joining, mode, ledger, timeout, phases):
+def move(cluster, nodes, joining, mode, ledger, timeout, phases, allocations):
     coordinator = nodes[0]
     anchor = "before/000"
     operation = None
@@ -605,6 +613,10 @@ def move(cluster, nodes, joining, mode, ledger, timeout, phases):
             phases["rebalance-multipart-abort"] = {"pass": False, "error": str(error)}
         else:
             phases["rebalance-multipart-abort"] = {"pass": True}
+    elif mode == "deletes":
+        operation = start()
+        before = pool.wait_for("active movement before unversioned deletes", moving, timeout, poll_interval=0.10)
+        rebalance_deletes.exercise(cluster, nodes, allocations, ledger, before, status, operation, timeout)
     elif mode == "versions":
         operation = start()
         before = pool.wait_for("active movement before version operations", moving, timeout, poll_interval=0.10)
@@ -679,7 +691,7 @@ def refresh_bucket_metadata(cluster, nodes, ledger):
     ledger.checkpoint(cluster, nodes, "bucket-metadata-after-upgrade")
 
 
-def run_case(plan, name, source, target, rc, image, work, evidence, binary_digests, *, context, phases):
+def run_case(plan, name, source, target, rc, image, work, evidence, binary_digests, *, context, phases, origin_reader=None):
     upgrade, expansion, rebalance = CASES[name]
     if context == "fresh-target":
         upgrade = "fresh"
@@ -707,12 +719,18 @@ def run_case(plan, name, source, target, rc, image, work, evidence, binary_diges
         {"RUSTFS_SCANNER_CYCLE": "10", "RUSTFS_SCANNER_START_DELAY_SECS": "2"}
         if name.startswith("scanner") or features.expiry or features.tier else {}
     )
+    if rebalance == "deletes":
+        # Keep a real movement window open on fast disks with a small fixture.
+        server_env["RUSTFS_REBALANCE_ENTRY_CONCURRENCY"] = "1"
     if expansion == "cold":
         # Joining containers can start before the stopped peers regain their DNS aliases.
         server_env["RUSTFS_STARTUP_TOPOLOGY_WAIT_MODE"] = "orchestrated"
     if features.peers:
         server_env["RUSTFS_OUTBOUND_ALLOW_ORIGINS"] = ",".join(f"http://node{node}:9000" for node in features.peers)
-    if defer_scanner or restart_replication_source or marker_only or name in LEGACY_MANAGEMENT_CASES:
+    if name == origin.ORIGIN_CASE:
+        proof = origin.check_reader(origin_reader, plan.target.source_sha)
+        phases["origin-reader"] = {"pass": True, **proof}
+    if defer_scanner or restart_replication_source or marker_only or name in (*LEGACY_MANAGEMENT_CASES, origin.ORIGIN_CASE):
         server_env["RUSTFS_SCANNER_ENABLED"] = "false"
     with pool.fixture(
         target, image, evidence, name, nodes, node_drives=nodes_drives, scratch=work, server_env=server_env,
@@ -728,8 +746,15 @@ def run_case(plan, name, source, target, rc, image, work, evidence, binary_diges
         source_uses_nil_tags = plan.source.sha256 == RC5_LINUX_AMD64_RELEASE_SHA256
         null_tag_alias_nodes = set(existing) if upgrade != "fresh" and source_uses_nil_tags else set()
         with cluster.s3(existing[0]) as s3:
-            count = max(plan.objects, plan.movement_objects) if rebalance in ("restart", "versions", "multiparts") else plan.objects
-            ledger = seed(s3, count, plan.object_bytes, phases, node=existing[0], cover_abort=rebalance == "multiparts")
+            needs_movement = rebalance in ("restart", "versions", "multiparts", "deletes")
+            count = max(plan.objects, plan.movement_objects) if needs_movement else plan.objects
+            if name == origin.ORIGIN_CASE:
+                ledger = origin.seed_origins(s3, count, plan.object_bytes, phases, node=existing[0])
+            else:
+                ledger = seed(s3, count, plan.object_bytes, phases, node=existing[0], cover_abort=rebalance == "multiparts")
+        if rebalance == "deletes":
+            with cluster.s3(existing[0]) as s3:
+                rebalance_deletes.seed_source(s3, ledger)
         if name in LEGACY_MANAGEMENT_CASES:
             # Pending-upload readback on the regular bucket can initialize
             # metadata on older binaries. Use an independent Integrity bucket.
@@ -761,7 +786,7 @@ def run_case(plan, name, source, target, rc, image, work, evidence, binary_diges
             cluster.server_env["RUSTFS_SCANNER_ENABLED"] = "true"
         if name == ADMIN_ADMISSION_CASE:
             cluster.server_env.update(RUSTFS_SHARD_INTEGRITY_WRITE="true", RUSTFS_SHARD_INTEGRITY_FLEET_CONFIRMED="true")
-        if name == LEGACY_DECOMMISSION_CASE:
+        if name in (LEGACY_DECOMMISSION_CASE, origin.ORIGIN_CASE):
             # This cold upgrade stops the entire source fleet before any V2 writer starts.
             cluster.server_env.update(RUSTFS_POOL_META_V2_WRITE="true", RUSTFS_POOL_META_V2_FLEET_CONFIRMED="true")
         if upgrade != "fresh":
@@ -847,6 +872,13 @@ def run_case(plan, name, source, target, rc, image, work, evidence, binary_diges
             verify_rebalance_idle(cluster, active, "before-decommission")
             return admission.run_decommission(active, allocations, volumes, phases)
 
+        if name == origin.ORIGIN_CASE:
+            verify_rebalance_idle(cluster, active, "before-return")
+            return origin.run_return(
+                cluster, active, existing, allocations, volumes, ledger, plan.timeout, phases, origin_reader,
+                lambda: move(cluster, active, groups[1], rebalance, ledger, plan.timeout, phases, allocations),
+            )
+
         phases["current"] = "post-expansion-heal"
         if fault and fault.kind == "heal":
             verify_recovery(cluster, active, ledger, fault, plan.timeout)
@@ -896,7 +928,7 @@ def run_case(plan, name, source, target, rc, image, work, evidence, binary_diges
         try:
             if rebalance != "none":
                 joining = tuple(node for node in active if node not in existing)
-                operation = move(cluster, active, joining, rebalance, ledger, plan.timeout, phases)
+                operation = move(cluster, active, joining, rebalance, ledger, plan.timeout, phases, allocations)
         except Exception as error:
             phases["rebalance"] = {"pass": False, "error": str(error)}
             if rebalance == "complete":
@@ -955,7 +987,7 @@ def run_case(plan, name, source, target, rc, image, work, evidence, binary_diges
         return {"rebalanceId": operation, "nodeCount": len(active), "poolCount": len(allocations)}
 
 
-def run_attempt(plan, name, source, target, rc, image, work, evidence, binary_digests, context):
+def run_attempt(plan, name, source, target, rc, image, work, evidence, binary_digests, context, *, origin_reader=None):
     phases = {"current": "fixture"}
     result = {
         "context": context,
@@ -964,7 +996,7 @@ def run_attempt(plan, name, source, target, rc, image, work, evidence, binary_di
     }
     try:
         result.update(run_case(plan, name, source, target, rc, image, work, evidence, binary_digests,
-                               context=context, phases=phases))
+                               context=context, phases=phases, origin_reader=origin_reader))
     except Exception as error:
         phases[phases["current"]] = {"pass": False, "error": str(error), "errorType": type(error).__name__}
     finally:
@@ -1240,6 +1272,7 @@ def main(argv=None):
     parser.add_argument("--artifact-cache", type=Path, help="Read previously verified artifacts and the cached Docker image")
     parser.add_argument("--prefetch", action="store_true", help="Download pinned packages and Docker image, then exit")
     parser.add_argument("--plan", action="store_true", help="Validate and print configuration without running the fixture")
+    parser.add_argument("--origin-reader", type=Path, help="Target-bound legacy-origin-proof executable for return drains")
     parser.add_argument("--tier-transaction-bundle", type=Path, help="Stopped lab captures for both source TierAdd interruption states")
     parser.add_argument("--tier-transaction-inspector", type=Path, help="Path to the RustFS dump_fileinfo offline metadata inspector")
     args = parser.parse_args(argv)
@@ -1258,6 +1291,10 @@ def main(argv=None):
                 if artifact and not (cache / artifact.sha256).exists():
                     artifact.download(cache / artifact.sha256)
             return 0
+        origin_reader = args.origin_reader.resolve(strict=True) if args.origin_reader else None
+        if origin.ORIGIN_CASE in plan.cases:
+            pool.require(origin_reader and origin_reader.is_file() and os.access(origin_reader, os.X_OK),
+                         "Legacy return requires an executable --origin-reader")
         pool.require(args.evidence_dir is not None, "--evidence-dir is required")
         evidence = args.evidence_dir.resolve()
         evidence.mkdir(parents=True, exist_ok=False)
@@ -1318,7 +1355,8 @@ def main(argv=None):
                     print(f"{name} [{context}]: START", flush=True)
                     output = evidence if context == "original" else evidence / "continuations" / context
                     output.mkdir(parents=True, exist_ok=True)
-                    attempt = run_attempt(plan, name, source, target, rc, image, work, output, digests, context)
+                    attempt = run_attempt(plan, name, source, target, rc, image, work, output, digests, context,
+                                          origin_reader=origin_reader)
                     if context == "original":
                         row.update(attempt)
                     else:

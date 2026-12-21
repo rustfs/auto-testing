@@ -14,6 +14,7 @@ import signal
 import subprocess
 import tarfile
 import time
+import uuid
 from urllib.error import HTTPError, URLError
 from urllib.request import ProxyHandler, Request, build_opener
 
@@ -34,6 +35,7 @@ except ImportError:
 LABEL = 'org.rustfs.auto-testing.node-replacement'
 SIZES = (1024 * 1024 + 47, 3 * 1024 * 1024 + 19, 8 * 1024 * 1024 + 7)
 SYSTEM_KEYS = ('pool.bin', 'pool.bin.identity')
+CONFIG_PREFIX = '.rustfs.sys/config/'
 ARCHIVE_LIMIT = 128 * 1024 * 1024
 NODE_TOOL = '/opt/node_replacement_node.py'
 
@@ -96,6 +98,23 @@ def system_metadata_manifest(files):
             missing.append(key + '/xl.meta')
     require(not missing, 'replacement system metadata is missing or invalid: ' + ', '.join(missing))
     return result
+
+
+def configuration_paths(files):
+    """System configuration objects (IAM, server config) a disk holds."""
+    return sorted(path for path in files if path.startswith(CONFIG_PREFIX) and path.endswith('/xl.meta'))
+
+
+def system_configuration_manifest(files, expected):
+    """Require every configuration object the replaced slot held before the outage.
+
+    IAM writes need config/iam/format.json at read quorum, so a replacement
+    that leaves it out only fails after a later replacement.
+    """
+    missing = [path for path in expected
+               if not (files.get(path, b'').startswith(b'XL2 ') and len(files[path]) > 32)]
+    require(not missing, 'replacement system configuration is missing or invalid: ' + ', '.join(missing))
+    return list(expected)
 
 
 def shard_manifest(files, bucket, objects):
@@ -170,12 +189,41 @@ def verify_concurrent_delete_recovery(records_by_node, deleted_responses, surviv
     }
 
 
+def replacement_document(disks, token, kind):
+    path = f'.rustfs.sys/buckets/ahm-replacement/{token}_ahm_replacement_{kind}.json'
+    copies = [disk[path] for disk in disks if path in disk]
+    require(len(copies) == 1, f'expected one durable replacement {kind} on the survivors')
+    document = json.loads(copies[0])
+    require(document['task_id'] == document['replacement_generation'] == token
+            and document['set_disk_id'] == 'pool_0_set_0', 'replacement document has the wrong generation or set')
+    return document
+
+
+def verify_remounted_proof(disks, original, completed, mount):
+    old, new = original['taskId'], completed['taskId']
+    proof = replacement_document(disks, new, 'completion_proof')
+    targets = proof['replacement_target_identities']
+    link, = proof['replacement_lineage']
+    require(old != new and link['predecessor'] == old and link['successor'] == new
+            and link['set_disk_id'] == 'pool_0_set_0'
+            and proof['verified_at'] == completed['verifiedAt']
+            and link['expected_markers'] == [f'pool_0_set_0:{old}']
+            and link['targets'] == targets and len(targets) == 1
+            and targets[0]['filesystem_identity'] == mount['after']
+            and [targets[0]['endpoint']] == original['targetSlots'] == proof['replacement_targets'],
+            'completion proof does not transfer the original marker to the remounted generation')
+    require(not any(path.endswith(f'/{old}_ahm_replacement_completion_proof.json') for disk in disks for path in disk),
+            'the exhausted predecessor received a completion proof')
+
+
 class Case:
-    def __init__(self, image, artifacts, timeout, drives=4, target=2, layout='subdirectory', *, zero_heal_task_timeout=False):
+    def __init__(self, image, artifacts, timeout, drives=4, target=2, layout='subdirectory', *,
+                 zero_heal_task_timeout=False, legacy_dir=None):
         self.image_ref, self.artifacts, self.timeout = image, artifacts, timeout
         self.drives, self.target, self.layout = drives, target - 1, layout
         self.parity = 2 if drives == 1 else 4
         self.zero_heal_task_timeout = zero_heal_task_timeout
+        self.legacy_dir = legacy_dir
         self.run_id = 'nr-' + secrets.token_hex(6)
         self.network = self.run_id
         self.containers, self.volumes = [], []
@@ -238,6 +286,9 @@ class Case:
                     '--env', f'NR_SLOT={slot}', '--env', f'NR_RUN_ID={self.run_id}', '--env', f'NR_LAYOUT={self.layout}',
                     '--entrypoint', 'python3', self.image, NODE_TOOL, 'serve', timeout=180)
         require(self.inspect('container', name)['Image'] == self.image, 'candidate image changed')
+        if self.legacy_dir:
+            self.docker('cp', str(self.legacy_dir / 'rustfs'), name + ':/opt/legacy-rustfs')
+            self.docker('cp', str(self.legacy_dir / 'candidate.json'), name + ':/opt/legacy.json')
         self.docker('start', name)
         return name
 
@@ -403,9 +454,9 @@ class Case:
             state = self.node(name, 'stop')
             require(state['running'] is False, 'RustFS process did not exit')
 
-    def start(self, names, *, repair=False):
+    def start(self, names, *, repair=False, legacy=False):
         for name in names:
-            state = self.node(name, 'start', repair=repair)
+            state = self.node(name, 'start', repair=repair, legacy=legacy)
             require(state['unsafeBypassDiskCheck'] is False and state['minioCI'] is False,
                     'disk-check bypass was enabled')
             observed = state['observedEnvironment']
@@ -447,15 +498,19 @@ class Case:
             (self.artifacts / f'{self.sequence:04d}-{label}-disk{disk}.tar').write_bytes(value)
         return scenes
 
-    def wait_repair(self, name, large, reference=None):
+    def wait_repair(self, name, large, reference=None, configuration=None):
         deadline, previous, last = time.monotonic() + self.timeout, None, None
         while True:
             scenes = self.scenes(name)
             observed, missing = [], []
             for disk, files in enumerate(scenes, 1):
                 checks = {}
-                for label, check in (('systemMetadata', lambda: system_metadata_manifest(files)),
-                                     ('objectShards', lambda: shard_manifest(files, self.bucket, large))):
+                checks_to_run = [('systemMetadata', lambda: system_metadata_manifest(files)),
+                                 ('objectShards', lambda: shard_manifest(files, self.bucket, large))]
+                if configuration is not None:
+                    checks_to_run.append(('systemConfiguration',
+                                          lambda: system_configuration_manifest(files, configuration[disk-1])))
+                for label, check in checks_to_run:
                     try:
                         checks[label] = check()
                         if label == 'objectShards' and reference is not None:
@@ -468,6 +523,8 @@ class Case:
                 observed.append(checks)
             if not missing and observed == previous:
                 self.assertions.update(systemMetadataRecovered=True, replacementShardsPhysicallyPresent=True)
+                if configuration is not None:
+                    self.assertions['systemConfigurationRecovered'] = True
                 self.record('automatic-repair', {'disks': observed})
                 return
             previous = observed if not missing else None
@@ -477,6 +534,8 @@ class Case:
             if time.monotonic() >= deadline:
                 self.assertions.update(systemMetadataRecovered=all('systemMetadata' in row for row in observed),
                                        replacementShardsPhysicallyPresent=all('objectShards' in row for row in observed))
+                if configuration is not None:
+                    self.assertions['systemConfigurationRecovered'] = all('systemConfiguration' in row for row in observed)
                 self.record('repair-deadline', {'missing': missing, 'disks': observed})
                 raise ValueError('automatic replacement repair deadline exceeded; see repair-deadline evidence')
             time.sleep(2)
@@ -491,10 +550,10 @@ class Case:
         self.record('admin-heal-deadline', {'taskId': token, 'execution': receipt['outcome']['execution']})
         self.assertions['adminHealDeadlineObserved'] = True
 
-    def wait_verified_generation(self, observer, target, earliest):
+    def generation_observations(self, observer):
         port = int(self.endpoint(observer).rsplit(':', 1)[1])
         deadline = time.monotonic() + self.timeout
-        original, previous = None, None
+        previous = None
         while True:
             status, response = signed_request(port, self.access, self.secret, 'GET', STATUS_PATH)
             body = json.loads(response)
@@ -508,19 +567,80 @@ class Case:
                 previous = cluster
             records = cluster['records']
             if cluster['definitive'] and records:
-                pending = records
-                if len(records) == 1 and isinstance(records[0], dict) and records[0].get('state') == 'incomplete':
-                    reason = records[0].get('reason')
-                    require(isinstance(reason, str) and reason.strip(), 'incomplete replacement has no failure reason')
-                    # Bind the incomplete observation using the unfinished-state validation.
-                    # Only the original, unmodified response can certify completion below.
-                    pending = [{**records[0], 'state': 'running', 'reason': None}]
-                original = generation(pending, target, earliest, original=original)
-                if records[0]['state'] == 'completed':
-                    self.assertions['replacementGenerationVerifiedWithZeroAdminTimeout'] = True
-                    return
-            require(time.monotonic() < deadline, 'automatic replacement has no verified completion')
+                yield records
+            require(time.monotonic() < deadline, 'automatic replacement has no verified completion or expected timeout')
             time.sleep(1)
+
+    def wait_verified_generation(self, observer, target, earliest, *, predecessor=None):
+        original = None
+        for records in self.generation_observations(observer):
+            if predecessor:
+                old = predecessor['taskId']
+                require(all(isinstance(row, dict) and row.get('taskId') for row in records), 'invalid replacement record')
+                previous = [row for row in records if row.get('taskId') == old]
+                require(len(previous) == 1, 'expected exactly one replacement predecessor')
+                retired, = previous
+                require('verifiedAt' in retired and retired['verifiedAt'] is None and retired.get('state') != 'completed'
+                        and all(retired.get(key) == predecessor[key] for key in ('generation', 'setDiskId', 'targetSlots')),
+                        'predecessor was verified or changed identity')
+                records = [row for row in records if row['taskId'] != old]
+                if retired.get('state') != 'transferred':
+                    require(not any(row.get('state') == 'completed' for row in records),
+                            'successor completed without a transferred predecessor')
+                    continue
+                successor = retired.get('successorTaskId')
+                require(successor and successor != old, 'invalid replacement successor')
+                if not records:
+                    continue
+                require(successor == records[0]['taskId'], 'wrong replacement successor')
+            pending = records
+            if len(records) == 1 and isinstance(records[0], dict) and records[0].get('state') == 'incomplete':
+                reason = records[0].get('reason')
+                require(isinstance(reason, str) and reason.strip(), 'incomplete replacement has no failure reason')
+                # Preserve the original record for completion. Only bind an incomplete observation.
+                pending = [{**records[0], 'state': 'running', 'reason': None}]
+            original = generation(pending, target, earliest, original=original)
+            if records[0]['state'] == 'completed':
+                if not predecessor:
+                    self.assertions['replacementGenerationVerifiedWithZeroAdminTimeout'] = True
+                return records[0]
+
+    def upgrade_after_timeout(self, names, survivors, replacement, target):
+        for records in self.generation_observations(survivors[0]):
+            old, = records
+            require(old['state'] != 'completed', 'legacy replacement finished before the timeout')
+            if old['state'] == 'unrecoverable':
+                break
+        token = old['taskId']
+        require(old['reason'] == 'Heal task timeout' and old['verifiedAt'] is None
+                and str(uuid.UUID(token)) == token == old['generation']
+                and old['setDiskId'] == 'pool_0_set_0' and old['targetSlots'] == [target],
+                'expected an exhausted legacy timeout for this exact target')
+        self.stop([replacement, *survivors])
+        intent = replacement_document([self.scenes(name)[0] for name in survivors], token, 'intent')
+        disk, = self.snapshot(replacement, 'legacy-target')
+        require(intent['task_type'] == 'erasure_set' and intent['replacement_phase'] == 'rebuilding' and intent['completed'] is False
+                and intent['error_message'] == 'Heal task timeout' and intent['retry_count'] >= intent['max_retries'] > 0
+                and intent['replacement_targets'] == [target]
+                and disk.get('.rustfs.sys/healing.bin') == f'pool_0_set_0:{token}'.encode(),
+                'legacy timeout lacks an exhausted rebuilding intent or owned marker')
+        require(any(f'{self.bucket}/{key}/xl.meta' not in disk for key in self.objects),
+                'legacy target is already complete, missing repair witness')
+        mount = self.record('target-remount', self.node(replacement, 'remount'))
+        identity, = intent['replacement_target_identities']
+        require(identity['endpoint'] == target and identity['filesystem_identity'] == mount['before'],
+                'legacy intent did not own the original mount')
+        self.record('exhausted-intent', intent)
+        earliest = int(time.time())
+        self.start(names, repair=True)
+        self.wait_ready(names)
+        for name in names:
+            current = self.record('upgraded-process', self.node(name, 'state'))
+            require(current['binarySha256'] == self.node(name, 'identity')['binarySha256']
+                    and current['observedEnvironment']['RUSTFS_HEAL_TASK_TIMEOUT_SECS'] is None,
+                    'upgrade did not run the candidate with its default deadline')
+        completed = self.wait_verified_generation(survivors[0], target, earliest, predecessor=old)
+        return old, completed, mount
 
     def health_snapshot(self, names, label):
         opener = build_opener(ProxyHandler({}))
@@ -621,9 +741,9 @@ class Case:
         mounts = {name: self.record('xfs-mounts', {'node': name, 'mounts': self.node(name, 'mounts')})['mounts'] for name in names}
         require(len({row['uuid'] for rows in mounts.values() for row in rows}) == self.drives * 4,
                 'XFS filesystem identities are shared or missing')
-        if self.zero_heal_task_timeout:
+        if self.zero_heal_task_timeout or self.legacy_dir:
             require(all(row.get('endpointIsMountpoint') is True for rows in mounts.values() for row in rows),
-                    'the zero-timeout case requires exact endpoint mountpoints for generation admission')
+                    'the timeout cases require exact endpoint mountpoints for generation admission')
         self.record('candidate-binary', self.node(names[0], 'identity'))
         for name in names:
             state = self.record('runtime', {'node': name, **self.node(name, 'state')})
@@ -635,7 +755,7 @@ class Case:
                         'the actual service process did not inherit the zero heal task timeout')
         self.phase = 'baseline'
         self.s3(names[0]).create_bucket(Bucket=self.bucket)
-        self.write(names[0], 'before-outage', small=100)
+        self.write(names[0], 'before-outage', small=512 if self.legacy_dir else 100)
         replacement = names[self.target]
         survivors = [name for name in names if name != replacement]
         original_process = self.node(replacement, 'state')
@@ -645,6 +765,9 @@ class Case:
         layout = self.record('initial-layout', topology([disk for node in before for disk in node]))
         for disk in before[self.target]:
             system_metadata_manifest(disk)
+        configuration = self.record('initial-system-configuration',
+                                    [configuration_paths(disk) for disk in before[self.target]])
+        require(any(configuration), 'the replaced node held no system configuration before the outage')
         self.wait_ready(survivors, writable=True)
         self.write(survivors[0], 'during-outage')
         self.read(survivors, 'degraded-read')
@@ -657,7 +780,7 @@ class Case:
         require(empty['empty'] is True and empty['mounts'] == mounts[replacement], 'replacement changed XFS mounts or retained data')
         require(all(not files for files in self.scenes(replacement)), 'replacement endpoints are not empty')
         earliest = int(time.time())
-        self.start([replacement], repair=True)
+        self.start([replacement], repair=True, legacy=bool(self.legacy_dir))
         self.phase = 'rejoin'
         new_process = self.record('replacement-process', self.node(replacement, 'state'))
         require((new_process['pid'], new_process['startTicks']) != (original_process['pid'], original_process['startTicks']),
@@ -668,11 +791,20 @@ class Case:
         self.health_snapshot(names, 'rejoined-health')
         self.phase = 'repair'
         try:
+            target_endpoint = f'http://node{self.target + 1}:9000/data/rustfs1/mnmd'
+            if self.legacy_dir:
+                self.phase = 'remounted-timeout'
+                require(new_process['observedEnvironment']['RUSTFS_HEAL_TASK_TIMEOUT_SECS'] == '1',
+                        'legacy replacement did not inherit its one-second deadline')
+                handoff = self.upgrade_after_timeout(names, survivors, replacement, target_endpoint)
             if self.zero_heal_task_timeout:
-                target_endpoint = f'http://node{self.target + 1}:9000/data/rustfs1/mnmd'
                 self.wait_verified_generation(survivors[0], target_endpoint, earliest)
                 self.observe_admin_deadline(survivors[0])
-            self.wait_repair(replacement, large, reference)
+            self.wait_repair(replacement, large, reference, configuration)
+            if self.legacy_dir:
+                rebuilt, = self.scenes(replacement)
+                require(all(rebuilt.get(f'{self.bucket}/{key}/xl.meta') for key in self.objects),
+                        'remounted target is missing acknowledged objects before the first recovered GET')
         except ValueError:
             # Preserve the failed physical verdict even if survivor-backed
             # reads subsequently succeed, as observed in backlog #3283.
@@ -686,6 +818,10 @@ class Case:
         self.assertions['allNodeContentVerified'] = True
         self.stop(names)
         repaired = [self.snapshot(name, 'repaired-physical') for name in names]
+        if self.legacy_dir:
+            verify_remounted_proof([repaired[names.index(name)][0] for name in survivors], *handoff)
+            require('.rustfs.sys/healing.bin' not in repaired[self.target][0], 'verified target retained a marker')
+            self.assertions['remountedTimeoutHandoffVerified'] = True
         current = self.record('replacement-layout', topology([disk for node in repaired for disk in node], original=layout,
             replaced_disks=range(self.target*self.drives, (self.target+1)*self.drives)))
         for node, (old, new) in enumerate(zip(before, repaired, strict=True)):
@@ -801,9 +937,12 @@ def main():
     parser.add_argument('--drives-per-node', type=int, choices=(1, 4), default=4)
     parser.add_argument('--target-node', type=int, choices=(1, 2, 3, 4), default=2)
     parser.add_argument('--endpoint-layout', choices=('subdirectory', 'mountpoint'),
-                        help='defaults to mountpoint for --zero-heal-task-timeout, subdirectory otherwise')
-    parser.add_argument('--zero-heal-task-timeout', action='store_true',
+                        help='defaults to mountpoint for timeout cases, subdirectory otherwise')
+    modes = parser.add_mutually_exclusive_group()
+    modes.add_argument('--zero-heal-task-timeout', action='store_true',
                         help='prove a verified 4x1 replacement despite the expired generic heal task timeout')
+    modes.add_argument('--legacy-timeout-dir', type=Path,
+                       help='upgrade an exhausted 4x1 replacement after remount, using the prepared 1.0.7 directory')
     parser.add_argument('--cleanup', action='store_true')
     args = parser.parse_args()
     if args.cleanup:
@@ -811,13 +950,16 @@ def main():
         print(json.dumps({'cleanup': 'FAIL' if failures else 'PASS', 'failures': failures}))
         return bool(failures)
     require(args.image and 10 <= args.timeout <= 1800, 'image and a 10..1800 second timeout are required')
-    layout = args.endpoint_layout or ('mountpoint' if args.zero_heal_task_timeout else 'subdirectory')
-    if args.zero_heal_task_timeout and (args.drives_per_node != 1 or layout != 'mountpoint'):
-        parser.error('--zero-heal-task-timeout requires one drive per node and the mountpoint layout')
+    timeout_case = args.zero_heal_task_timeout or args.legacy_timeout_dir
+    layout = args.endpoint_layout or ('mountpoint' if timeout_case else 'subdirectory')
+    if timeout_case and (args.drives_per_node != 1 or layout != 'mountpoint'):
+        parser.error('timeout cases require one drive per node and the mountpoint layout')
     args.artifacts_dir.mkdir(parents=True, exist_ok=False)
     case = Case(args.image, args.artifacts_dir.resolve(), args.timeout, args.drives_per_node, args.target_node,
-                layout, zero_heal_task_timeout=args.zero_heal_task_timeout)
+                layout, zero_heal_task_timeout=args.zero_heal_task_timeout, legacy_dir=args.legacy_timeout_dir)
     case_id = 'node-replacement-xfs-admin-deadline' if args.zero_heal_task_timeout else 'node-replacement-xfs'
+    if args.legacy_timeout_dir:
+        case_id = 'node-replacement-xfs-remounted-timeout'
     result = {'caseId': case_id, 'verdict': 'RUNNING', 'cleanup': 'PENDING',
               'topology': f'4x{args.drives_per_node}', 'targetNode': args.target_node,
               'storage': 'independent loop-backed XFS filesystems',

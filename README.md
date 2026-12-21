@@ -247,6 +247,10 @@ Run `python3 scripts/mrf_long_root_refresh.py --rustfs-bin /absolute/path/to/rus
 
 Run `python3 scripts/heal_timeout_followup.py --rustfs-bin /absolute/path/to/rustfs` with Python 3.10+ (stdlib only). The `admin.heal-timeout-followup` case starts a four-disk instance with `RUSTFS_HEAL_TASK_TIMEOUT_SECS=0`, confirms a non-`forceStart` cluster heal terminates as `stopped` (`aborted`/`deadline`) and retires its pending `root-heal-<token>.json` into a durable `Timeout` terminal receipt, checks that a follow-up non-`forceStart` admin heal returns HTTP 200 instead of HTTP 409 `already_running`, and then restarts the same volume with `RUSTFS_HEAL_TASK_TIMEOUT_SECS=60` to verify the timed-out receipt survives restart while a fresh non-`forceStart` heal finishes cleanly. Run `python3 -B -m unittest test_heal_timeout_followup.py` to check the SigV4 query signing, response verifiers, and journal checks without a RustFS binary.
 
+## Delete-residue checks after upgrading beta.7 buckets
+
+Run `python3 -B scripts/heal_delete_residue_upgrade.py --beta7-bin /path/to/rustfs-beta7 --rustfs-bin /path/to/candidate` with Python 3.10+ and the standard library. The candidate runs with `RUSTFS_SCANNER_ENABLED=false` so the startup scanner cannot initialize the bucket before its first admin request. Case `admin.delete-residue-legacy-upgrade` covers [rustfs/rustfs#10307](https://github.com/rustfs/rustfs/issues/10307). It creates four buckets on a temporary single drive with RustFS 1.0.0-beta.7. Both plain and versioned buckets receive independent list-first and inspect-first requests after upgrade. The first request must persist a non-nil incarnation, both operations must return the same UUID across restart, and discard without a matching fingerprint must return HTTP 412. The case checks the original bytes, version IDs and versioning configuration after the refused discard and after restart. Run `python3 -B -m unittest test_heal_delete_residue_upgrade.py` to test these checks without binaries.
+
 ## Scanner prefix usage cache invalidation
 
 Run `python3 scripts/scanner_prefix_usage_invalidation.py --rustfs-bin /absolute/path/to/rustfs` with Python 3.10+ (stdlib only). The `scanner.prefix-usage-invalidation` case starts a four-disk scanner-enabled instance, warms the 30-second prefix usage cache on `GET /rustfs/admin/v3/usage/{bucket}?prefix=alpha/`, mutates `alpha/` with PUT and DELETE, waits on `/rustfs/admin/v3/datausageinfo` for each certified scanner cycle without touching the prefix cache, checks that concurrent readers converge well within the 30-second cache TTL without regressing to stale cached values, and verifies unrelated sibling prefixes stay exact. Run `python3 -B -m unittest test_scanner_prefix_usage_invalidation.py` to check the response and monotonicity verifiers without a RustFS binary.
@@ -529,6 +533,15 @@ a control run has its own result and evidence directory.
 
 Use `--drives-per-node 1 --zero-heal-task-timeout` or the corresponding workflow inputs to run `node-replacement-xfs-admin-deadline` on a candidate that includes the fix for rustfs/rustfs#10282. This case uses exact XFS endpoint mountpoints so RustFS can admit the automatic replacement. A manually requested heal must hit its generic deadline, and the automatic replacement must reach a verified completion for that exact slot. The existing physical and S3 checks then prove that the replacement rebuilt the acknowledged content.
 
+For the remount case in rustfs/rustfs#10282, prepare the candidate image as above using a release containing the handoff fix in place of 1.0.5. Prepare a separate 1.0.7 build for the same platform. Run `node-replacement-xfs-remounted-timeout` on a disposable Linux Docker host with XFS support.
+
+```bash
+python3 -B scripts/prepare_node_replacement.py --release 1.0.7 --out /tmp/nr-legacy --tag rustfs-node-replacement-xfs:legacy
+python3 -B scripts/node_replacement.py --image rustfs-node-replacement-xfs:local --drives-per-node 1 --legacy-timeout-dir /tmp/nr-legacy --artifacts-dir /tmp/nr-remount
+```
+
+The 4×1 fixture runs 1.0.7 with a one-second task deadline and single-object concurrency. It requires an exhausted `rebuilding` intent with the exact timeout reason, a matching marker and missing data. If the timeout misses that phase, the case fails before the upgrade. With all processes stopped, it replaces the target bind mount while keeping its device and inode. The candidate must transfer ownership to a distinct generation and verify that generation on the new mount. The case checks the durable lineage, absence of a predecessor proof, physical reconstruction before recovered reads, and the existing forced-read and cold-start controls. This models mount ID churn without running Kubernetes.
+
 Artifacts include PUT acknowledgments, health responses, independent system
 metadata and object-shard results, stopped physical archives, service logs,
 filesystem identities and `result.json`. An unrepaired replacement retains a
@@ -648,16 +661,36 @@ python3 -m unittest -v test_rustfs_tier_report.py
 
 The case then deletes both remaining versions and the marker in one batch, checks per-object results, waits for natural remote cleanup, and removes the tier. Remote cleanup and tier removal each have a 180-second deadline.
 
+### TIER-116..118 · Tier removal during a long reference scan
+
+[Issue #10514](https://github.com/rustfs/rustfs/issues/10514) covers an empty remote tier whose reference scan outlives the original 900-second Prepared deadline. Each standalone case runs two disposable RustFS processes on an isolated Linux host. Use Python 3.11+, a local filesystem with file leases (such as tmpfs), and a private IPv4 address assigned to the host. Replace the example address below. The release binary rejects loopback tier destinations. The source listens on loopback and the target binds to the selected address on an ephemeral port.
+
+```bash
+python3 -B scripts/tier_remove_long_proof.py --case TIER-116 --rustfs-binary /path/to/rustfs --target-host 10.105.14.2
+python3 -B scripts/tier_remove_long_proof.py --case TIER-117 --rustfs-binary /path/to/test-rustfs --target-host 10.105.14.2
+python3 -B scripts/tier_remove_long_proof.py --case TIER-118 --rustfs-binary /path/to/rustfs --target-host 10.105.14.2
+```
+
+- **TIER-116 · TierRemoveLongProof** is the default. Allow 25 minutes and at least 512 open files. Linux file leases briefly delay individual metadata reads. The case observes a blocked concurrent update and a fresh read and conflict after 900 seconds. The source fixture uses a one-second lock-acquisition budget so each concurrent request can return the expected conflict within its two-second client deadline. A single ordinary DELETE must succeed without retries.
+- **TIER-117 · TierRemoveIdleTimeout** needs a debug build with the proposed `e2e-test-hooks` proof barrier. Allow 20 minutes. Hold the first completed bucket for 15 seconds, then require new progress on the second and a reset idle clock. The same removal must remain active past the original deadline, then return 504 `TierProofStalled` after 900 seconds without progress. A late cancel must return 409 `TierMutationNotCancelable`.
+- **TIER-118 · TierRemoveCancel** briefly holds a read using a Linux file lease. An unknown ID must leave the active removal unchanged. Cancelling its actual ID must return 202 and the original DELETE must return 409 `TierMutationCancelled`. Replaying that cancellation during a new removal must return the old terminal state and leave the new ID active. Cancelling after commit must fail with 409 `TierMutationNotCancelable`.
+
+TIER-117 and TIER-118 require the proposed tier mutation status and cancellation API. Both verify that the aborted attempt leaves no active mutation, preserves the complete redacted tier configuration and all hot controls, and keeps the remote bucket empty. A fresh ordinary removal must succeed before restart. All three cases verify tier absence immediately and after restart, unchanged control bytes and an empty remote bucket.
+
+For TIER-117 the runner sets `RUSTFS_E2E_TIER_PROOF_BARRIER_DIR` only on the initial source. The test build consumes `arm.json` containing a random nonce, tier and two bucket names. After each specified bucket advances the proof, the scanner publishes `reached.<nonce>.<index>.json` with `nonce`, `bucket`, `mutationId` and `progressSeq` and waits for `release.<nonce>.<index>` or cancellation. Indices start at 1. The supervisor and clock keep running. The runner releases the second barrier only during cleanup.
+
+Missing endpoints or hooks, incomplete evidence, client timeouts and incorrect business error codes fail the run. On failure the runner prints the location of a private directory containing any saved server logs. The fixture data is cleaned up. Server logs may contain sensitive diagnostics. These standalone cases are outside the two-topology report. Run the fast contract tests with `python3 -B -m unittest -v test_validation_tier_remove_long_proof.py`.
+
 ## Standalone regression and probe runners
 
 In addition to the shell cluster harnesses, zero-dependency Python 3.12 standalone runners live under `scripts/` (backed by `scripts/lib/s3_sigv4.py`) with matching local stub/mutation `unittest` suites:
 
 | Runner | Scope | Unit tests |
 |---|---|---|
-| `scripts/s3_compat_regressions.py` | S3 compatibility & wire regressions (`S3C-1408..S3C-1426`); also runnable via `./rustfs-s3-compat-test.sh --suite regressions` | `test_s3_compat_regressions.py` |
+| `scripts/s3_compat_regressions.py` | S3 compatibility & wire regressions (`S3C-1408..S3C-1428`); also runnable via `./rustfs-s3-compat-test.sh --suite regressions` | `test_s3_compat_regressions.py` |
 | `scripts/s3_http2_expect_continue.py` | HTTP/2 (`h2` ALPN / `h2c`) `Expect: 100-continue` latency (`< 200ms`) & final PUT contract | `test_s3_http2_expect_continue.py` |
 | `scripts/rolling_upgrade_rollback.py` | Mixed-version rolling upgrade/rollback availability, package `/etc/default/rustfs` preservation, and MinIO adoption (`UPG-501..UPG-504`); also accessible via `./rustfs-upgrade-test.sh --rolling-probe` | `test_rolling_upgrade_rollback.py` |
-| `scripts/ft_degraded_probes.py` | Quorum health, ENOSPC readiness, degraded drive-loss startup, EC:1 rejoin, parity upgrade, and degraded CopyObject (`FT-HEALTH-01..FT-COPY-DEGRADED-01`) | `test_ft_degraded_probes.py` |
+| `scripts/ft_degraded_probes.py` | Quorum health, ENOSPC readiness, degraded drive-loss startup, EC:1 rejoin, parity upgrade, degraded CopyObject, and degraded empty ListParts (`FT-HEALTH-01..FT-LISTPARTS-DEGRADED-01`) | `test_ft_degraded_probes.py` |
 | `scripts/security_hardening_regressions.py` | WORM/Object Lock (`WORM-201..206`), IAM/STS/OIDC/presign/ReDoS (`SEC-201..218`), and KMS (`KMS-610..612`) contracts | `test_security_hardening_regressions.py` |
 | `scripts/storage_enterprise_regressions.py` | Quota v2 & raw movement (`STOR-138..140`), S3 Tables/Vectors (`TBL-108..113`), Notifications/Audit (`EVT-109..112`, `AUD-108`), and Replication (`SITE-107..109`, `REP-112..113`) | `test_storage_enterprise_regressions.py` |
 | `scripts/replica_delete_marker_redelivery.py` | Re-delivered replica delete-marker creation keeps the marker, and a marker purge still removes it (`REP-114`); also run by `./rustfs-replication-test.sh --suite bucket` against the target site | `test_replica_delete_marker_redelivery.py` |
@@ -665,6 +698,16 @@ In addition to the shell cluster harnesses, zero-dependency Python 3.12 standalo
 | `scripts/s3_select_regressions.py` | S3 Select JSON LINES compatibility and bounded SQL/CSV/Parquet resource guards (`SEL-101..104`) | `test_s3_select_regressions.py` |
 | `scripts/metrics_contract_probe.py` | Prometheus millisecond duration histogram buckets and offline server gauge recovery (`MET-101..102`) | `test_metrics_contract_probe.py` |
 | `scripts/alt_protocols_smoke.py` | WebDAV CORS/SA, FTPS `RMD`/active-mode/mTLS CA, SFTP bucket scope, and sustained accept-liveness (`ALT-*`) | `test_alt_protocols_smoke.py` |
+
+STOR-138 runs its ordinary checks without restarting anything. To exercise interrupted writes, run `scripts/storage_enterprise_regressions.py` on a disposable cluster with `--case STOR-138 --peer-endpoint <second-node> --timeout 150 --stor138-interruption reserved`. Repeat with `started` and `published`. This mode requires a test controller. A stock RustFS server alone cannot inject the interruption.
+
+The controller receives `bucket`, `key`, `size` and `phase` through the enterprise action hook. For `pause_quota_put`, PUT 24 KiB of `I` bytes and pause after reservation, after commit starts, or after publication before settlement. Hold the write past the orphan grace period and return `{"paused": "<phase>"}` with the writer still active. The case then tries to write one more byte from the peer. That denial starts a 30-second reconciliation cooldown which survives restarts.
+
+For `interrupt_quota_put`, keep the writer paused until that cooldown has elapsed, then stop it without settling the reservation. Restart the cluster on the same disks and endpoints and return `{"restarted": true}` when both endpoints are ready. The case checks the retained 8 KiB, the first write on another shard without retries or the contents of the published object, and rejection of one extra byte on both nodes.
+
+To check quota after two successive outages, use `--case STOR-138 --stor138-rejoin --peer-endpoint <returning-node> --timeout 150` on a disposable four-node cluster. The primary endpoint must stay up. The test fills a 128 KiB bucket while the peer is offline, then checks that growing the final object from one byte to two returns a quota error on both endpoints and leaves all three objects unchanged.
+
+This option requires an isolated controller. Each action receives the test bucket through the same hook. For `stop_quota_peer`, stop the peer and return its node ID in `offline`. For `rejoin_quota_peer`, restart it on the same disk, wait for readiness and return the same ID in `ready`. For `stop_other_quota_node`, stop a third node and return its ID in `offline`. Use nonempty string IDs. The test calls `restore_quota_nodes` even on failure. Bring every node back and return `{"restored": true}` once all four are ready.
 
 Run all standalone regression contract tests offline:
 

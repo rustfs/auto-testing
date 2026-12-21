@@ -108,6 +108,9 @@ WARP_MAX_CONSECUTIVE_FAILURES="${RUSTFS_WARP_MAX_CONSECUTIVE_FAILURES:-0}"
 # Manual method/size selection (passed through to the benchmark runner; empty = full run)
 WARP_METHODS="${RUSTFS_WARP_METHODS:-}"
 WARP_SIZES="${RUSTFS_WARP_SIZES:-}"
+# Failed-round retry (passed through to the benchmark runner; empty = driver defaults)
+WARP_RETRY_ATTEMPTS="${RUSTFS_WARP_RETRY_ATTEMPTS:-}"
+WARP_RETRY_MAX_ROUNDS="${RUSTFS_WARP_RETRY_MAX_ROUNDS:-}"
 
 # Timeouts (seconds)
 SERVICE_TIMEOUT="${RUSTFS_SERVICE_TIMEOUT:-300}"
@@ -363,7 +366,9 @@ fi
 for i in \$(seq 1 ${DRIVES_PER_NODE}); do
   \${SUDO} rm -rf /data/rustfs\${i}/mnmd
   \${SUDO} mkdir -p /data/rustfs\${i}/mnmd
-  \${SUDO} chown -R rustfs:rustfs /data/rustfs\${i}/mnmd
+  if id -u rustfs >/dev/null 2>&1; then
+    \${SUDO} chown -R rustfs:rustfs /data/rustfs\${i}/mnmd
+  fi
 done
 echo "cleanup done on \$(hostname)"
 EOF
@@ -405,6 +410,7 @@ step3_install() {
   local script
   script="$(
     printf 'PACKAGE_SHA256=%q\n' "${PACKAGE_SHA256}"
+    printf 'DRIVES_PER_NODE=%q\n' "${DRIVES_PER_NODE}"
     cat <<'EOF'
 set -euo pipefail
 SUDO=""; [ "$(id -u)" -ne 0 ] && SUDO="sudo -n"
@@ -416,6 +422,10 @@ fi
 # prompts interactively and dies with "end of file on stdin at conffile
 # prompt". Keep the on-disk config -- step 4 rewrites it from scratch anyway.
 ${SUDO} dpkg -i --force-confold /home/rustfs/packages/rustfs.deb
+for i in $(seq 1 ${DRIVES_PER_NODE}); do
+  ${SUDO} mkdir -p /data/rustfs${i}/mnmd
+  ${SUDO} chown -R rustfs:rustfs /data/rustfs${i}/mnmd
+done
 # A stale /etc/systemd/system/rustfs.service and/or rustfs.service.d drop-ins
 # (e.g. left by ad-hoc node cleanup or other test suites that share these VMs)
 # shadow the unit shipped in /lib/systemd/system. They can repoint ExecStart
@@ -535,6 +545,8 @@ step5_benchmark() {
   WARP_METHODS="${WARP_METHODS}" \
   WARP_SIZES="${WARP_SIZES}" \
   WARP_RESULT_DIR="${RESULT_DIR}" \
+  WARP_RETRY_ATTEMPTS="${WARP_RETRY_ATTEMPTS}" \
+  WARP_RETRY_MAX_ROUNDS="${WARP_RETRY_MAX_ROUNDS}" \
   bash "${BENCH_SCRIPT}" || benchmark_rc=$?
   if [ -n "${WARP_BUDGET_FILE}" ]; then
     record_performance_candidate "${RESULT_DIR}/candidate-after.tsv"

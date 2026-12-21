@@ -7,6 +7,9 @@ import argparse
 import base64
 from datetime import datetime, timezone
 import hashlib
+from html.parser import HTMLParser
+from http.cookiejar import CookieJar
+from http.cookies import SimpleCookie
 import json
 import os
 from pathlib import Path
@@ -48,21 +51,145 @@ def http(url: str, data: dict | None = None) -> tuple[int, bytes]:
         return response.code, response.read(2 * 1024 * 1024)
 
 
+VALIDATION_ALLOWED_GROUP = "/company/devops"
+VALIDATION_ALLOWED_GROUPS_CLAIM = "groups_direct"
+VALIDATION_USERS = (
+    ("validation-user", [VALIDATION_ALLOWED_GROUP]),
+    ("validation-child-user", ["/company/devops/child"]),
+    ("validation-sibling-user", ["/company/devops-tools"]),
+    ("validation-nogroup-user", []),
+)
+
+
+def fixture_subject(state: dict, username: str) -> str:
+    if username == "validation-user":
+        return state["subject"]
+    return str(uuid.uuid5(uuid.NAMESPACE_URL, "rustfs-validation:" + username))
+
+
 def realm_fixture(state: dict) -> dict:
+    users = []
+    for username, groups in VALIDATION_USERS:
+        user = {"id": fixture_subject(state, username), "username": username, "enabled": True,
+                "firstName": "Validation", "lastName": "User", "emailVerified": True,
+                "email": "validation@example.test" if username == "validation-user" else f"{username}@example.test",
+                "credentials": [{"type": "password", "value": state["password"], "temporary": False}]}
+        if groups:
+            user["attributes"] = {VALIDATION_ALLOWED_GROUPS_CLAIM: groups}
+        users.append(user)
+    mapper = {
+        "name": "groups-direct",
+        "protocol": "openid-connect",
+        "protocolMapper": "oidc-usermodel-attribute-mapper",
+        "consentRequired": False,
+        "config": {
+            "user.attribute": VALIDATION_ALLOWED_GROUPS_CLAIM,
+            "claim.name": VALIDATION_ALLOWED_GROUPS_CLAIM,
+            "jsonType.label": "String",
+            "multivalued": "true",
+            "id.token.claim": "true",
+            "access.token.claim": "true",
+            "userinfo.token.claim": "true",
+            "aggregate.attrs": "false",
+        },
+    }
     fixture = {"realm": "rustfs-validation", "enabled": True, "sslRequired": "none",
-               "accessTokenLifespan": 300, "clients": [],
-               "users": [{"id": state["subject"], "username": "validation-user", "enabled": True,
-                          "firstName": "Validation", "lastName": "User", "emailVerified": True,
-                          "email": "validation@example.test", "credentials": [
-                              {"type": "password", "value": state["password"], "temporary": False}]}]}
+               "accessTokenLifespan": 300, "clients": [], "users": users}
     for client_id, secret_name in (("rustfs-validation", "client_secret"), ("wrong-audience", "wrong_client_secret")):
-        fixture["clients"].append({"clientId": client_id, "secret": state[secret_name], "enabled": True,
-                                   "protocol": "openid-connect", "publicClient": False,
-                                   "standardFlowEnabled": False, "directAccessGrantsEnabled": True})
+        client = {"clientId": client_id, "secret": state[secret_name], "enabled": True,
+                  "protocol": "openid-connect", "publicClient": False,
+                  "standardFlowEnabled": False, "directAccessGrantsEnabled": True}
+        if client_id == "rustfs-validation":
+            client["protocolMappers"] = [mapper]
+            if "callback" in state:
+                client.update(standardFlowEnabled=True, redirectUris=[state["callback"]])
+        fixture["clients"].append(client)
     return fixture
 
 
-def setup(directory: Path) -> None:
+CALLBACK = "/rustfs/admin/v3/oidc/callback/default"
+STATE_COOKIE = "rustfs_oidc_state"
+
+
+class RedirectResponse(request.HTTPErrorProcessor):
+    """Observe each redirect after HTTPCookieProcessor has handled its cookies."""
+
+    def http_response(self, req, response):
+        return response
+
+    https_response = http_response
+
+
+class LoginForm(HTMLParser):
+    action = ""
+
+    def handle_starttag(self, tag, attrs):
+        fields = dict(attrs)
+        if tag == "form" and fields.get("id") == "kc-form-login":
+            self.action = fields.get("action") or ""
+
+
+def check_cookie(headers, expected: str, max_age: int, secure: bool) -> None:
+    values = []
+    for header in headers.get_all("Set-Cookie", []):
+        cookie = SimpleCookie()
+        cookie.load(header)
+        if STATE_COOKIE in cookie:
+            values.append(cookie[STATE_COOKIE])
+    if len(values) != 1:
+        raise RuntimeError("expected exactly one OIDC state cookie")
+    value = values[0]
+    if (value.value != expected or value["path"] != CALLBACK or value["domain"]
+            or value["max-age"] != str(max_age) or not value["httponly"]
+            or value["samesite"].lower() != "lax" or bool(value["secure"]) != secure):
+        raise RuntimeError("invalid OIDC state cookie value or attributes")
+
+
+def browser_login(state: dict, endpoint: str) -> None:
+    origin = endpoint.rstrip("/")
+    callback = origin + CALLBACK
+    secure = parse.urlsplit(origin).scheme == "https"
+    issuer = state["issuer"]
+    jar = CookieJar()
+    browser = request.build_opener(request.ProxyHandler({}), request.HTTPCookieProcessor(jar), RedirectResponse())
+
+    def visit(url, status, fields=None):
+        data = parse.urlencode(fields).encode() if fields else None
+        with browser.open(url, data=data, timeout=15) as response:
+            if response.status != status:
+                raise RuntimeError(f"expected HTTP {status}, received {response.status}")
+            return response.headers, response.read(2 * 1024 * 1024)
+
+    headers, _ = visit(origin + "/rustfs/admin/v3/oidc/authorize/default", 302)
+    authorize = headers.get("Location", "")
+    query = parse.parse_qs(parse.urlsplit(authorize).query)
+    states = query.get("state", [])
+    if (authorize.partition("?")[0] != issuer + "/protocol/openid-connect/auth"
+            or query.get("redirect_uri") != [callback] or len(states) != 1):
+        raise RuntimeError("unexpected OIDC authorization redirect")
+    check_cookie(headers, states[0], 300, secure)
+
+    _, page = visit(authorize, 200)
+    form = LoginForm()
+    form.feed(page.decode())
+    if form.action.partition("?")[0] != issuer + "/login-actions/authenticate":
+        raise RuntimeError("unexpected Keycloak login form action")
+    headers, _ = visit(form.action, 302, {"username": "validation-user", "password": state["password"]})
+    target = headers.get("Location", "")
+    result = parse.parse_qs(parse.urlsplit(target).query)
+    if target.partition("?")[0] != callback or result.get("state") != states or not result.get("code"):
+        raise RuntimeError("unexpected Keycloak callback redirect")
+
+    headers, _ = visit(target, 302)
+    check_cookie(headers, "", 0, secure)
+    if any(cookie.name == STATE_COOKIE for cookie in jar):
+        raise RuntimeError("OIDC state cookie survived the callback")
+    location = parse.urlsplit(headers.get("Location", ""))
+    if not location.path.endswith("/auth/oidc-callback/") or not location.fragment:
+        raise RuntimeError("missing Console login redirect")
+
+
+def setup(directory: Path, endpoint: str) -> None:
     with socket.socket() as sock:
         sock.bind(("0.0.0.0", 0))
         port = sock.getsockname()[1]
@@ -72,6 +199,7 @@ def setup(directory: Path) -> None:
              "issuer": issuer, "config_url": issuer + "/.well-known/openid-configuration",
              "client_secret": secrets.token_hex(24), "wrong_client_secret": secrets.token_hex(24),
              "password": secrets.token_hex(24), "subject": str(uuid.uuid4())}
+    state["callback"] = endpoint.rstrip("/") + CALLBACK
     state["network"] = state["container"] + "-net"
     state_path = directory / "oidc-state.json"
     save(state_path, state)
@@ -108,10 +236,10 @@ def xml_values(body: bytes) -> dict[str, str]:
     return {element.tag.rsplit("}", 1)[-1]: element.text or "" for element in ET.fromstring(body).iter()}
 
 
-def token(state: dict, client_id: str, secret_name: str) -> tuple[str, dict]:
+def token(state: dict, client_id: str, secret_name: str, username: str = "validation-user") -> tuple[str, dict]:
     status, body = http(state["issuer"] + "/protocol/openid-connect/token",
                         {"grant_type": "password", "client_id": client_id,
-                         "client_secret": state[secret_name], "username": "validation-user",
+                         "client_secret": state[secret_name], "username": username,
                          "password": state["password"], "scope": "openid"})
     if status != 200:
         raise RuntimeError(f"Keycloak password login failed (HTTP {status})")
@@ -119,10 +247,13 @@ def token(state: dict, client_id: str, secret_name: str) -> tuple[str, dict]:
     payload = encoded.split(".")[1]
     claims = json.loads(base64.urlsafe_b64decode(payload + "=" * (-len(payload) % 4)))
     audience = claims["aud"] if isinstance(claims["aud"], list) else [claims["aud"]]
-    if (claims["iss"] != state["issuer"] or client_id not in audience or claims["sub"] != state["subject"]
-            or claims.get("preferred_username") != "validation-user"):
+    if (claims["iss"] != state["issuer"] or client_id not in audience or claims["sub"] != fixture_subject(state, username)
+            or claims.get("preferred_username") != username):
         raise RuntimeError("Keycloak identity claims differ from the configured fixture")
-    return encoded, {name: claims[name] for name in ("iss", "sub", "aud", "exp", "preferred_username")}
+    identity = {name: claims[name] for name in ("iss", "sub", "aud", "exp", "preferred_username")}
+    if VALIDATION_ALLOWED_GROUPS_CLAIM in claims:
+        identity[VALIDATION_ALLOWED_GROUPS_CLAIM] = claims[VALIDATION_ALLOWED_GROUPS_CLAIM]
+    return encoded, identity
 
 
 def sts(endpoint: str, identity_token: str, subject: str, policy: dict | None = None) -> tuple[dict, dict]:
@@ -191,8 +322,13 @@ def test(directory: Path, endpoint: str) -> None:
             aws(endpoint, root, "create-bucket", "--bucket", bucket)
             created.append(bucket)
             aws(endpoint, root, "put-object", "--bucket", bucket, "--key", "object.bin", "--body", str(source))
+        browser_login(state, endpoint)
+        observations["checks"]["browser_state_cookie_set_and_cleared"] = True
         encoded, claims = token(state, "rustfs-validation", "client_secret")
         observations["identity"] = claims
+        claimed_groups = claims.get(VALIDATION_ALLOWED_GROUPS_CLAIM)
+        if claimed_groups != [VALIDATION_ALLOWED_GROUP] and claimed_groups != VALIDATION_ALLOWED_GROUP:
+            raise RuntimeError("validation identity lacks the configured allowlist group claim")
         # RustFS exposes the configured username claim as the STS session identity.
         # The JWT's issuer-scoped subject was independently checked above.
         identity_credentials, identity_session = sts(endpoint, encoded, claims["preferred_username"])
@@ -206,6 +342,17 @@ def test(directory: Path, endpoint: str) -> None:
         if identity_denial != "AccessDenied":
             raise RuntimeError("readonly identity boundary did not return AccessDenied")
         observations["checks"]["identity_write_denied"] = identity_denial
+        for label, username in (("nested_child", "validation-child-user"),
+                                ("sibling_prefix", "validation-sibling-user"),
+                                ("missing_claim", "validation-nogroup-user")):
+            denied_token, denied_claims = token(state, "rustfs-validation", "client_secret", username)
+            observations["checks"]["allowlist_" + label + "_claim"] = denied_claims.get(VALIDATION_ALLOWED_GROUPS_CLAIM)
+            status, response = http(endpoint.rstrip("/") + "/", {"Action": "AssumeRoleWithWebIdentity", "Version": "2011-06-15",
+                                        "DurationSeconds": "900", "WebIdentityToken": denied_token})
+            code = xml_values(response).get("Code")
+            if status != 403 or code != "AccessDenied" or b"<AccessKeyId>" in response:
+                raise RuntimeError(f"group allowlist did not reject {label} identity (HTTP {status}, code {code})")
+            observations["checks"]["allowlist_" + label + "_denied"] = {"http_status": status, "code": code}
         policy = {"Version": "2012-10-17", "Statement": [{"Effect": "Allow", "Action": "s3:GetObject",
                    "Resource": f"arn:aws:s3:::{buckets[0]}/*"}]}
         session, session_observation = sts(endpoint, encoded, claims["preferred_username"], policy)
@@ -285,7 +432,9 @@ def main() -> None:
     parser.add_argument("--directory", type=Path, required=True)
     parser.add_argument("--endpoint")
     args = parser.parse_args()
-    {"setup": lambda: setup(args.directory), "test": lambda: test(args.directory, args.endpoint),
+    if args.mode in ("setup", "test") and not args.endpoint:
+        parser.error("--endpoint is required for setup and test")
+    {"setup": lambda: setup(args.directory, args.endpoint), "test": lambda: test(args.directory, args.endpoint),
      "teardown": lambda: teardown(args.directory)}[args.mode]()
 
 
