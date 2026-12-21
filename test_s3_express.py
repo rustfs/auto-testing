@@ -1363,13 +1363,23 @@ class TestE2E08DirectoryListingAndConditionalDeletes(ExpressTestCase):
         self.assertEqual(ee_err[0]["Key"], "batch/empty-etag.bin")
         self.assertEqual(self.client.get_object(bucket, "batch/empty-etag.bin", session=sess).body, b"survive")
 
-        # Whitespace key " " is a valid S3 key and MUST be accepted and deletable via DeleteObjects
+        # Directory buckets reject the whole DeleteObjects request for a whitespace-only key.
+        # https://docs.aws.amazon.com/AmazonS3/latest/API/API_DeleteObjects.html#API_DeleteObjects_RequestBody
         self.assertEqual(self.client.put_object(bucket, " ", b"space-key", session=sess).status, 200)
+        self.assertEqual(self.client.head_object(bucket, " ", session=sess).status, 200)
         space_del = self.client.delete_objects(bucket, [{"Key": " "}], session=sess)
-        self.assertEqual(space_del.status, 200, space_del.text())
-        sp_deleted, sp_errors = s3x.parse_delete_objects_xml(space_del.body)
-        self.assertEqual(sp_errors, [], f"Whitespace key ' ' deletion failed: {sp_errors}")
-        self.assertEqual([d["Key"] for d in sp_deleted], [" "])
+        self.assert_rejected(space_del, allowed_statuses=(400,), msg="Whitespace-only key in DeleteObjects")
+        self.assertEqual(self.client.get_object(bucket, " ", session=sess).body, b"space-key")
+
+        # Put the valid key first to catch partial deletion before the invalid key is checked.
+        mixed_del = self.client.delete_objects(bucket, [{"Key": "batch/empty-etag.bin"}, {"Key": " "}], session=sess)
+        self.assert_rejected(mixed_del, allowed_statuses=(400,), msg="Whitespace-only key in a mixed DeleteObjects batch")
+        for key, expected in (("batch/empty-etag.bin", b"survive"), (" ", b"space-key")):
+            kept = self.client.get_object(bucket, key, session=sess)
+            self.assertEqual(kept.status, 200, key)
+            self.assertEqual(kept.body, expected, key)
+
+        self.assertEqual(self.client.delete_object(bucket, " ", session=sess).status, 204)
         self.assertEqual(self.client.head_object(bucket, " ", session=sess).status, 404)
 
         # Empty key "" and malformed XML rejected at request level

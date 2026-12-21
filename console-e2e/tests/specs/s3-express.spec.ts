@@ -1,16 +1,19 @@
 import fs from "node:fs";
-import os from "node:os";
 import path from "node:path";
-import type { ConsoleMessage, Page, Request, Route } from "@playwright/test";
+import type { ConsoleMessage, Page, Request, Response, Route } from "@playwright/test";
 import { expect, test } from "../fixtures";
 import { consolePath } from "../console-path";
 import { BucketsPage } from "../pages/buckets-page";
 import { BucketSettingsPage } from "../pages/bucket-settings-page";
+import { S3ExpressPage } from "../pages/s3-express-page";
+import { UsersPage } from "../pages/users-page";
 import { createTestData } from "../test-data";
 
 const AZ_ID = process.env.RUSTFS_AZ_ID || "use1-az1";
 const REGION = process.env.RUSTFS_REGION || "us-east-1";
 const ACCOUNT_ID = process.env.RUSTFS_ACCOUNT_ID || "123456789012";
+const SCREENSHOT_DIR = process.env.E2E_SCREENSHOT_DIR || "";
+const CROSS_ORIGIN_S3 = (process.env.RUSTFS_S3_ORIGIN || "").replace(/\/+$/, "");
 
 /**
  * Live RustFS + Console mode is activated whenever RUSTFS_CONSOLE_URL, CONSOLE_URL,
@@ -55,11 +58,19 @@ interface ExpressAuditState {
   appendCalls: number;
   accessPointCreateCalls: number;
   tagCalls: number;
+  listDirectoryBucketCallsOnBrowser: number;
   consoleMessages: string[];
   pageErrors: string[];
+  exposedCorsHeaders: string[];
   sessionTokenFixture: string;
   secretKeyFixture: string;
   accessKeyFixture: string;
+}
+
+async function maybeSaveScreenshot(page: Page, fileName: string): Promise<void> {
+  if (!SCREENSHOT_DIR) return;
+  fs.mkdirSync(SCREENSHOT_DIR, { recursive: true });
+  await page.screenshot({ path: path.join(SCREENSHOT_DIR, fileName), fullPage: true });
 }
 
 function escapeXml(value: string): string {
@@ -84,19 +95,26 @@ function listGeneralBucketsXml(names: string[]): string {
 }
 
 function listObjectsV2Xml(bucket: string, objects: Record<string, { size: number; etag: string }>): string {
-  const contents = Object.entries(objects)
+  const entries = Object.entries(objects);
+  const prefixes = entries.filter(([key]) => key.endsWith("/"));
+  const files = entries.filter(([key]) => !key.endsWith("/"));
+  const commonPrefixes = prefixes
+    .map(([key]) => `<CommonPrefixes><Prefix>${escapeXml(key)}</Prefix></CommonPrefixes>`)
+    .join("");
+  const contents = files
     .map(
       ([key, meta]) =>
         `<Contents><Key>${escapeXml(key)}</Key><LastModified>2026-12-13T00:00:00Z</LastModified><Size>${meta.size}</Size><ETag>${escapeXml(meta.etag)}</ETag><StorageClass>EXPRESS_ONEZONE</StorageClass></Contents>`,
     )
     .join("");
-  return `<?xml version="1.0" encoding="UTF-8"?><ListBucketResult xmlns="http://s3.amazonaws.com/doc/2006-03-01/"><Name>${escapeXml(bucket)}</Name><KeyCount>${Object.keys(objects).length}</KeyCount><MaxKeys>1000</MaxKeys><IsTruncated>false</IsTruncated>${contents}</ListBucketResult>`;
+  return `<?xml version="1.0" encoding="UTF-8"?><ListBucketResult xmlns="http://s3.amazonaws.com/doc/2006-03-01/"><Name>${escapeXml(bucket)}</Name><KeyCount>${entries.length}</KeyCount><MaxKeys>1000</MaxKeys><Delimiter>/</Delimiter><IsTruncated>false</IsTruncated>${contents}${commonPrefixes}</ListBucketResult>`;
 }
 
 function buildRuntimeCapabilitiesPayload(expressEnabled: boolean) {
   return {
     s3_express: {
       contract_version: 1,
+      account_id: ACCOUNT_ID,
       status: {
         state: expressEnabled ? "supported" : "unsupported",
         reason: expressEnabled
@@ -143,8 +161,10 @@ function attachExpressAuditListeners(page: Page): ExpressAuditState {
     appendCalls: 0,
     accessPointCreateCalls: 0,
     tagCalls: 0,
+    listDirectoryBucketCallsOnBrowser: 0,
     consoleMessages: [],
     pageErrors: [],
+    exposedCorsHeaders: [],
     accessKeyFixture: "ASIAX0123456789ABCDEF0123",
     sessionTokenFixture: "v1.e2eSecretSessionTokenPayloadValue9999ABCDEF",
     secretKeyFixture: "EXPSK-e2eSecretAccessKeyValue9999",
@@ -156,6 +176,18 @@ function attachExpressAuditListeners(page: Page): ExpressAuditState {
   page.on("pageerror", (err: Error) => {
     state.pageErrors.push(err.message);
   });
+  page.on("request", (req: Request) => {
+    const reqUrl = req.url();
+    if (reqUrl.includes("x-id=ListDirectoryBuckets") && page.url().includes("/browser")) {
+      state.listDirectoryBucketCallsOnBrowser += 1;
+    }
+  });
+  page.on("response", (res: Response) => {
+    const expose = res.headers()["access-control-expose-headers"];
+    if (expose) {
+      state.exposedCorsHeaders.push(expose.toLowerCase());
+    }
+  });
   return state;
 }
 
@@ -165,7 +197,11 @@ async function setupExpressTestHarness(
 ): Promise<ExpressAuditState> {
   const state = attachExpressAuditListeners(page);
   if (LIVE_MODE) {
-    // Live RustFS + Console mode: do NOT install global page.route mocks.
+    if (CROSS_ORIGIN_S3) {
+      await page.evaluate((origin) => {
+        window.localStorage.setItem("rustfs-server-host", origin);
+      }, CROSS_ORIGIN_S3);
+    }
     return state;
   }
 
@@ -179,7 +215,6 @@ async function setupExpressTestHarness(
   const accessPoints = [...(options.accessPoints ?? [])];
   const tags: Record<string, Array<{ key: string; value: string }>> = { ...(options.tags ?? {}) };
 
-  // Mock the REAL RustFS runtime capabilities endpoint (no non-existent /v3/s3express/**)
   await page.route("**/rustfs/admin/v4/runtime/capabilities**", async (route: Route) => {
     await route.fulfill({
       status: 200,
@@ -234,30 +269,46 @@ async function setupExpressTestHarness(
     }
 
     if (url.searchParams.has("session")) {
+      const mode = headers["x-amz-create-session-mode"] || "ReadWrite";
       await route.fulfill({
         status: 200,
         contentType: "application/xml",
+        headers: { "x-amz-create-session-mode": mode },
         body: `<?xml version="1.0" encoding="UTF-8"?><CreateSessionResult xmlns="http://s3.amazonaws.com/doc/2006-03-01/"><Credentials><AccessKeyId>${state.accessKeyFixture}</AccessKeyId><SecretAccessKey>${state.secretKeyFixture}</SecretAccessKey><SessionToken>${state.sessionTokenFixture}</SessionToken><Expiration>2099-01-01T00:05:00Z</Expiration></Credentials></CreateSessionResult>`,
       });
       return;
     }
 
-    if (method === "HEAD" && pathParts.length === 1 && dirBuckets.includes(pathParts[0])) {
+    if (method === "HEAD" && pathParts.length === 1) {
       const bkt = pathParts[0];
-      await route.fulfill({
-        status: 200,
-        headers: {
-          "x-amz-bucket-region": REGION,
-          "x-amz-bucket-location-name": AZ_ID,
-          "x-amz-bucket-location-type": "AvailabilityZone",
-          "x-amz-bucket-arn": `arn:aws:s3express:${REGION}:${ACCOUNT_ID}:bucket/${bkt}`,
-        },
-        body: "",
-      });
-      return;
+      if (dirBuckets.includes(bkt)) {
+        await route.fulfill({
+          status: 200,
+          headers: {
+            "x-amz-bucket-region": REGION,
+            "x-amz-bucket-location-name": AZ_ID,
+            "x-amz-bucket-location-type": "AvailabilityZone",
+            "x-amz-bucket-arn": `arn:aws:s3express:${REGION}:${ACCOUNT_ID}:bucket/${bkt}`,
+          },
+          body: "",
+        });
+        return;
+      }
+      if (genBuckets.includes(bkt)) {
+        await route.fulfill({
+          status: 200,
+          headers: { "x-amz-bucket-region": REGION },
+          body: "",
+        });
+        return;
+      }
     }
 
-    if (method === "HEAD" && pathParts.length >= 2 && dirBuckets.includes(pathParts[0])) {
+    const targetIsExpress =
+      pathParts.length >= 1 &&
+      (dirBuckets.includes(pathParts[0]) || accessPoints.some((ap) => ap.name === pathParts[0]));
+
+    if (method === "HEAD" && pathParts.length >= 2 && targetIsExpress) {
       const key = pathParts.slice(1).join("/");
       const meta = objects[key];
       if (meta) {
@@ -306,21 +357,47 @@ async function setupExpressTestHarness(
       return;
     }
 
+    if (
+      method === "PUT" &&
+      pathParts.length >= 2 &&
+      targetIsExpress &&
+      (!url.search || url.searchParams.get("x-id") === "PutObject")
+    ) {
+      const key = pathParts.slice(1).join("/");
+      const bodyBuf = req.postDataBuffer();
+      objects[key] = { size: bodyBuf ? bodyBuf.length : 0, etag: '"put-etag-1"' };
+      await route.fulfill({
+        status: 200,
+        headers: { ETag: '"put-etag-1"' },
+        body: "",
+      });
+      return;
+    }
+
     if (url.pathname.startsWith("/v20180820/accesspoint")) {
-      if (method === "PUT") {
+      if (method === "PUT" && !url.pathname.endsWith("/policy") && !url.pathname.endsWith("/scope")) {
         state.accessPointCreateCalls += 1;
+        const apAlias = decodeURIComponent(pathParts[pathParts.length - 1] ?? `e2eap--${AZ_ID}--xa-s3`);
+        const bodyText = req.postData() || "";
+        const bucketMatch = bodyText.match(/<Bucket>([^<]+)<\/Bucket>/);
+        const targetBucket = bucketMatch?.[1] || dirBuckets[0] || "";
+        if (!accessPoints.some((ap) => ap.name === apAlias)) {
+          accessPoints.push({ name: apAlias, bucket: targetBucket, prefixes: [], permissions: ["GetObject", "ListBucket"] });
+        }
         await route.fulfill({
           status: 200,
           contentType: "application/xml",
-          body: `<CreateAccessPointResult><Alias>e2eap--${AZ_ID}--xa-s3</Alias></CreateAccessPointResult>`,
+          body: `<CreateAccessPointResult><Alias>${escapeXml(apAlias)}</Alias><AccessPointArn>arn:aws:s3express:${REGION}:${ACCOUNT_ID}:accesspoint/${escapeXml(apAlias)}</AccessPointArn></CreateAccessPointResult>`,
         });
         return;
       }
       if (method === "GET") {
-        const items = accessPoints
+        const filterBucket = url.searchParams.get("directoryBucket");
+        const filtered = filterBucket ? accessPoints.filter((ap) => ap.bucket === filterBucket) : accessPoints;
+        const items = filtered
           .map(
             (ap) =>
-              `<AccessPoint><Name>${escapeXml(ap.name)}</Name><Bucket>${escapeXml(ap.bucket)}</Bucket><Alias>${escapeXml(ap.name)}</Alias></AccessPoint>`,
+              `<AccessPoint><Name>${escapeXml(ap.name)}</Name><Bucket>${escapeXml(ap.bucket)}</Bucket><Alias>${escapeXml(ap.name)}</Alias><AccessPointArn>arn:aws:s3express:${REGION}:${ACCOUNT_ID}:accesspoint/${escapeXml(ap.name)}</AccessPointArn></AccessPoint>`,
           )
           .join("");
         await route.fulfill({
@@ -333,12 +410,20 @@ async function setupExpressTestHarness(
     }
 
     if (url.pathname.startsWith("/v20180820/tags/")) {
+      const arn = decodeURIComponent(url.pathname.slice("/v20180820/tags/".length));
       if (method === "POST") {
         state.tagCalls += 1;
+        const bodyText = req.postData() || "";
+        const keyMatch = bodyText.match(/<Key>([^<]+)<\/Key>/);
+        const valMatch = bodyText.match(/<Value>([^<]*)<\/Value>/);
+        if (keyMatch) {
+          const list = tags[arn] ?? [];
+          list.push({ key: keyMatch[1], value: valMatch?.[1] ?? "" });
+          tags[arn] = list;
+        }
         await route.fulfill({ status: 204, body: "" });
         return;
       }
-      const arn = decodeURIComponent(url.pathname.slice("/v20180820/tags/".length));
       const tagList = (tags[arn] ?? [])
         .map((t) => `<Tag><Key>${escapeXml(t.key)}</Key><Value>${escapeXml(t.value)}</Value></Tag>`)
         .join("");
@@ -351,9 +436,9 @@ async function setupExpressTestHarness(
     }
 
     if (url.searchParams.get("list-type") === "2") {
-      const bucket = pathParts[0] ?? "";
-      if (dirBuckets.includes(bucket)) {
-        await route.fulfill({ status: 200, contentType: "application/xml", body: listObjectsV2Xml(bucket, objects) });
+      const bucketOrAlias = pathParts[0] ?? "";
+      if (targetIsExpress) {
+        await route.fulfill({ status: 200, contentType: "application/xml", body: listObjectsV2Xml(bucketOrAlias, objects) });
         return;
       }
     }
@@ -364,75 +449,41 @@ async function setupExpressTestHarness(
   return state;
 }
 
-async function createDirectoryBucketViaUi(
-  page: Page,
-  bucketsPage: BucketsPage,
-  baseName: string,
-): Promise<string> {
-  const fullName = `${baseName}--${AZ_ID}--x-s3`;
-  const dialog = await bucketsPage.openCreateDialog();
-  const dirRadio = dialog.locator("#bucket-type-directory");
-  await expect(dirRadio).toBeVisible();
-  await expect(dirRadio).toBeEnabled();
-  await dirRadio.click();
-
-  const nameInput = dialog.locator("#bucket-name");
-  await expect(nameInput).toBeVisible();
-  await nameInput.fill(baseName);
-  await expect(dialog.getByText(fullName, { exact: false })).toBeVisible();
-
-  const submitBtn = dialog.getByRole("button", { name: /create|confirm|submit|save/i }).last();
-  await expect(submitBtn).toBeEnabled();
-  await submitBtn.click();
-  await expect(dialog).toBeHidden({ timeout: 20_000 });
-  await expect(page.getByText(fullName, { exact: false }).first()).toBeVisible({ timeout: 20_000 });
-  return fullName;
-}
-
-async function uploadFixtureFile(page: Page, fileName: string, content: string): Promise<void> {
-  const tmpFile = path.join(os.tmpdir(), fileName);
-  fs.writeFileSync(tmpFile, content, "utf8");
-  try {
-    const uploadButton = page.getByRole("button", { name: /upload/i }).first();
-    await expect(uploadButton).toBeVisible();
-    await uploadButton.click();
-    await page.locator('input[type="file"]').first().setInputFiles(tmpFile);
-    const uploadDialog = page.getByRole("dialog");
-    await expect(uploadDialog).toBeVisible();
-    const startButton = uploadDialog.getByRole("button", { name: /upload|start|confirm|submit/i }).last();
-    await expect(startButton).toBeVisible();
-    await startButton.click();
-    await expect(page.getByText(fileName, { exact: false }).first()).toBeVisible({ timeout: 30_000 });
-  } finally {
-    fs.rmSync(tmpFile, { force: true });
-  }
-}
-
-test.describe("S3 Express One Zone console flows (UI-01..UI-04)", { tag: ["@console", "@s3-express", "@environment:local"] }, () => {
-  test("UI-01 loads console bundle cleanly, checks runtime capability gating, and survives reload", async ({
+test.describe("S3 Express One Zone dedicated Console workspace (UI-01..UI-05)", { tag: ["@console", "@s3-express", "@environment:local"] }, () => {
+  test("UI-01 verifies Data Management sidebar navigation, /s3-express capability gating, and reload durability", async ({
     consolePage,
   }) => {
     const state = await setupExpressTestHarness(consolePage, { expressEnabled: false });
     const bucketsPage = new BucketsPage(consolePage);
     await bucketsPage.open();
 
-    // Reload preserves embedded static assets without uncaught runtime errors
-    await consolePage.reload({ waitUntil: "domcontentloaded" });
-    await expect(consolePage.getByRole("button", { name: /create bucket|new bucket/i }).first()).toBeVisible();
+    // Verify dedicated Data Management navigation order: Buckets, S3 Express, S3 Tables, S3 Vectors
+    await expect(consolePage.getByRole("link", { name: /^Buckets$/i }).first()).toBeVisible();
+    await expect(consolePage.getByRole("link", { name: /^S3 Express$/i }).first()).toBeVisible();
+    await expect(consolePage.getByRole("link", { name: /^S3 Tables$/i }).first()).toBeVisible();
+    await expect(consolePage.getByRole("link", { name: /^S3 Vectors$/i }).first()).toBeVisible();
 
-    const dialog = await bucketsPage.openCreateDialog();
-    const dirRadio = dialog.locator("#bucket-type-directory");
-    await expect(dirRadio).toBeVisible();
+    const expressPage = new S3ExpressPage(consolePage);
+    await expressPage.open();
+    await consolePage.reload({ waitUntil: "domcontentloaded" });
+    await expect(consolePage.getByRole("heading", { name: "S3 Express", exact: true })).toBeVisible();
+    await expect(expressPage.directoryBucketsViewTab).toBeVisible();
+    await expect(expressPage.globalAccessPointsViewTab).toBeVisible();
+
     if (!LIVE_MODE || process.env.CONSOLE_EXPRESS_EXPECT_DISABLED === "1") {
-      await expect(dirRadio).toBeDisabled();
-      await expect(dialog.getByText(/S3 Express One Zone is disabled or unavailable/i)).toBeVisible();
+      await expect(
+        consolePage.getByText(/S3 Express One Zone Availability Zone Configuration Required/i),
+      ).toBeVisible();
+      await expect(expressPage.createDirectoryBucketButton).toHaveCount(0);
     } else {
-      await expect(dirRadio).toBeEnabled();
+      await expect(expressPage.createDirectoryBucketButton).toBeVisible();
     }
+
+    await maybeSaveScreenshot(consolePage, "01-s3-express-workspace-overview.png");
     expect(state.pageErrors).toEqual([]);
   });
 
-  test("UI-02 validates directory bucket base-name wizard, merged list, and general bucket settings", async ({
+  test("UI-02 verifies 100% AWS separation between General Purpose Buckets and /s3-express, custom account_id ARN, and auto-redirect", async ({
     consolePage,
   }) => {
     const { suffix } = createTestData();
@@ -443,115 +494,145 @@ test.describe("S3 Express One Zone console flows (UI-01..UI-04)", { tag: ["@cons
 
     const state = await setupExpressTestHarness(consolePage, {
       expressEnabled: true,
-      directoryBuckets: [dirBucket],
-      generalBuckets: [genBucket],
-      legacyDashXS3GeneralBucket: legacyGeneralBucket,
+      directoryBuckets: LIVE_MODE ? [] : [dirBucket],
+      generalBuckets: LIVE_MODE ? [] : [genBucket],
+      legacyDashXS3GeneralBucket: LIVE_MODE ? undefined : legacyGeneralBucket,
     });
 
-    const bucketsPage = new BucketsPage(consolePage);
-    await bucketsPage.open();
+    const expressPage = new S3ExpressPage(consolePage);
+    await expressPage.open();
 
-    // Directory bucket wizard fills BASE NAME ONLY (not full --<az>--x-s3 suffix)
-    const dialog = await bucketsPage.openCreateDialog();
-    const dirRadio = dialog.locator("#bucket-type-directory");
-    await expect(dirRadio).toBeVisible();
-    await expect(dirRadio).toBeEnabled();
-    await dirRadio.click();
-
-    // Directory mode hides general-purpose Versioning toggle
+    // Validate base-name wizard in dedicated /s3-express workspace
+    const dialog = await expressPage.openCreateDialog();
     await expect(dialog.locator("#bucket-new-version")).toHaveCount(0);
-
     const nameInput = dialog.locator("#bucket-name");
-    await expect(nameInput).toBeVisible();
     const submitBtn = dialog.getByRole("button", { name: /create|confirm|submit|save/i }).last();
 
-    // Rejects invalid short base name (< 3 chars)
-    await nameInput.fill("ab");
+    // Rejects invalid base name containing forbidden '--'
+    await nameInput.fill("bad--name");
     await expect(submitBtn).toBeDisabled();
 
-    // Accepts valid base name and renders full --<az>--x-s3 preview
-    const validBase = `valid-${suffix}`;
-    await nameInput.fill(validBase);
-    await expect(dialog.getByText(`${validBase}--${AZ_ID}--x-s3`, { exact: false })).toBeVisible();
+    await nameInput.fill(dirBase);
+    await expect(dialog.getByText(dirBucket, { exact: false })).toBeVisible();
     await expect(submitBtn).toBeEnabled();
+    await submitBtn.click();
+    await expect(dialog).toBeHidden({ timeout: 20_000 });
+    await expect(consolePage.getByText(dirBucket, { exact: false }).first()).toBeVisible({ timeout: 20_000 });
 
+    // Verify Properties tab displays exact runtime capability account_id in Bucket ARN
+    await expressPage.sectionTab("Properties").click();
+    const expectedArn = `arn:aws:s3express:${REGION}:${ACCOUNT_ID}:bucket/${dirBucket}`;
+    await expect(consolePage.getByText(expectedArn, { exact: false }).first()).toBeVisible({ timeout: 20_000 });
+    await maybeSaveScreenshot(consolePage, "02-s3-express-bucket-properties-arn.png");
+
+    // Verify General Purpose Buckets (/browser) strictly excludes Directory Buckets and never calls ListDirectoryBuckets
+    const bucketsPage = new BucketsPage(consolePage);
+    state.listDirectoryBucketCallsOnBrowser = 0;
+    await bucketsPage.open();
     if (LIVE_MODE) {
-      await submitBtn.click();
-      await expect(dialog).toBeHidden({ timeout: 20_000 });
-      await expect(consolePage.getByText(`${validBase}--${AZ_ID}--x-s3`, { exact: false }).first()).toBeVisible({
-        timeout: 20_000,
-      });
       await bucketsPage.createBucket(genBucket);
-      const settingsPage = new BucketSettingsPage(consolePage);
-      await settingsPage.open(genBucket);
-      await expect(settingsPage.versioningSwitch).toBeVisible();
-    } else {
-      await consolePage.keyboard.press("Escape");
-      await expect(consolePage.getByText(dirBucket, { exact: false }).first()).toBeVisible({ timeout: 20_000 });
-      await expect(consolePage.getByText(genBucket, { exact: false }).first()).toBeVisible({ timeout: 20_000 });
-      await expect(consolePage.getByText(legacyGeneralBucket, { exact: false }).first()).toBeVisible({ timeout: 20_000 });
+    }
+    await expect(consolePage.getByText(genBucket, { exact: false }).first()).toBeVisible({ timeout: 20_000 });
+    await expect(consolePage.getByText(dirBucket, { exact: true })).toHaveCount(0);
+    expect(state.listDirectoryBucketCallsOnBrowser).toBe(0);
 
-      // Pre-existing legacy --x-s3 general bucket retains general bucket settings (versioning switch)
+    if (!LIVE_MODE) {
+      // Legacy general bucket whose name ends in --x-s3 remains a General Purpose bucket with Versioning
+      await expect(consolePage.getByText(legacyGeneralBucket, { exact: false }).first()).toBeVisible({ timeout: 20_000 });
       const settingsPage = new BucketSettingsPage(consolePage);
       await settingsPage.open(legacyGeneralBucket);
       await expect(settingsPage.versioningSwitch).toBeVisible();
     }
+
+    // Visiting /browser?bucket=<dirBucket> or /buckets?bucket=<dirBucket> automatically redirects to /s3-express
+    await consolePage.goto(consolePath(`browser/?bucket=${encodeURIComponent(dirBucket)}`), {
+      waitUntil: "domcontentloaded",
+    });
+    await expect(consolePage).toHaveURL(new RegExp(`/s3-express/?\\?bucket=${dirBucket}`));
+
+    await consolePage.goto(consolePath(`buckets/?bucket=${encodeURIComponent(dirBucket)}`), {
+      waitUntil: "domcontentloaded",
+    });
+    await expect(consolePage).toHaveURL(new RegExp(`/s3-express/?\\?bucket=${dirBucket}`));
     expect(state.pageErrors).toEqual([]);
   });
 
-  test("UI-03 verifies RenameObject and Append Data dialogs, failure input preservation, and unsupported settings hidden", async ({
+  test("UI-03 exercises Zonal Session switcher, Create Folder, Put with Checksum, AppendObject, and RenameObject in /s3-express", async ({
     consolePage,
   }) => {
     const { suffix } = createTestData();
     const dirBase = `e2e-ops-${suffix}`;
     let dirBucket = `${dirBase}--${AZ_ID}--x-s3`;
-    const primaryObject = `stream-${suffix}.bin`;
-    const conflictObject = `conflict-${suffix}.bin`;
+    const primaryObject = `epoch-${suffix}.txt`;
+    const conflictObject = `conflict-${suffix}.txt`;
+    const renamedObject = `epoch-${suffix}-final.txt`;
 
     const state = await setupExpressTestHarness(consolePage, {
       expressEnabled: true,
-      directoryBuckets: [dirBucket],
-      objects: { [primaryObject]: { size: 1024, etag: '"etag-stream-1"' } },
+      directoryBuckets: LIVE_MODE ? [] : [dirBucket],
+      objects: LIVE_MODE
+        ? {}
+        : {
+            [primaryObject]: { size: 7, etag: '"etag-stream-1"' },
+          },
       failRenameStatus: 412,
       failAppendStatus: 400,
     });
 
-    const bucketsPage = new BucketsPage(consolePage);
+    const expressPage = new S3ExpressPage(consolePage);
+    await expressPage.open();
     if (LIVE_MODE) {
-      await bucketsPage.open();
-      dirBucket = await createDirectoryBucketViaUi(consolePage, bucketsPage, dirBase);
-      await bucketsPage.openBucket(dirBucket);
-      await uploadFixtureFile(consolePage, primaryObject, "initial-stream-bytes\n");
-      await uploadFixtureFile(consolePage, conflictObject, "existing-target-bytes\n");
+      dirBucket = await expressPage.createDirectoryBucket(dirBase, AZ_ID);
     }
 
-    // Unsupported general-bucket settings must be strictly hidden on directory buckets
-    await consolePage.goto(consolePath(`buckets/?bucket=${encodeURIComponent(dirBucket)}`), {
-      waitUntil: "domcontentloaded",
-    });
-    const nav = consolePage.getByRole("navigation", { name: "Bucket navigation" });
-    await expect(nav).toBeVisible();
-    await expect(nav.getByRole("link", { name: /replication/i })).toHaveCount(0);
-    await expect(consolePage.getByText("Bucket CORS", { exact: true })).toHaveCount(0);
-    await expect(consolePage.getByRole("switch", { name: /versioning/i })).toHaveCount(0);
-    await expect(consolePage.getByText(/Unsupported Directory Bucket Features/i)).toBeVisible();
+    // Verify Zonal Session switcher (ReadWrite <-> ReadOnly)
+    const roBtn = consolePage.getByRole("button", { name: /^ReadOnly$/i });
+    const rwBtn = consolePage.getByRole("button", { name: /^ReadWrite$/i });
+    await expect(rwBtn).toBeVisible();
+    await roBtn.click();
+    await expect(consolePage.getByText(/ReadOnly\s*·/i)).toBeVisible({ timeout: 15_000 });
+    await rwBtn.click();
+    await expect(consolePage.getByText(/ReadWrite\s*·/i)).toBeVisible({ timeout: 15_000 });
 
-    // Open directory bucket object browser and exercise native Rename dialog (strict assertions)
-    await bucketsPage.openBucket(dirBucket);
+    // Create Folder (`checkpoints/`)
+    await consolePage.getByRole("button", { name: /^Create Folder$/i }).click();
+    const folderDialog = consolePage.getByRole("dialog").last();
+    await expect(folderDialog).toBeVisible();
+    await folderDialog.locator("#express-folder-name").fill("checkpoints");
+    await folderDialog.getByRole("button", { name: /^Create$/i }).click();
+    await expect(folderDialog).toBeHidden({ timeout: 15_000 });
+    await expect(consolePage.getByText("checkpoints", { exact: false }).first()).toBeVisible({ timeout: 15_000 });
+
+    // Put with Checksum (`CRC32C`)
+    if (LIVE_MODE) {
+      for (const [objKey, body] of [
+        [primaryObject, "step-1\n"],
+        [conflictObject, "existing-conflict\n"],
+      ] as const) {
+        await consolePage.getByRole("button", { name: /^Put with Checksum$/i }).click();
+        const putDialog = consolePage.getByRole("dialog").last();
+        await expect(putDialog).toBeVisible();
+        await putDialog.locator("#express-put-key").fill(objKey);
+        await putDialog.locator("#express-put-text").fill(body);
+        await putDialog.getByRole("button", { name: /^Upload$/i }).click();
+        await expect(putDialog).toBeHidden({ timeout: 20_000 });
+        await expect(consolePage.getByText(objKey, { exact: false }).first()).toBeVisible({ timeout: 20_000 });
+      }
+    }
+
+    await maybeSaveScreenshot(consolePage, "03-s3-express-zonal-objects.png");
+
+    // Exercise Rename failure input preservation
     const rowActionBtn = consolePage.getByRole("button", { name: new RegExp(`^Actions:\\s*${primaryObject}`, "i") });
     await expect(rowActionBtn).toBeVisible({ timeout: 20_000 });
     await rowActionBtn.click();
-
-    const renameItem = consolePage.getByRole("menuitem", { name: /^Rename$/i });
-    await expect(renameItem).toBeVisible();
-    await renameItem.click();
+    await consolePage.getByRole("menuitem", { name: /^Rename$/i }).click();
 
     const renameDialog = consolePage.getByRole("dialog").last();
     await expect(renameDialog).toBeVisible();
     const targetInput = renameDialog.locator("input[name='object-rename-name']");
-    await expect(targetInput).toBeVisible();
-    const renameTarget = LIVE_MODE ? conflictObject : "renamed.bin";
-    await targetInput.fill(renameTarget);
+    const failTarget = LIVE_MODE ? conflictObject : "renamed.txt";
+    await targetInput.fill(failTarget);
     await renameDialog.getByRole("button", { name: /^Rename$/i }).click();
 
     if (!LIVE_MODE) {
@@ -559,24 +640,19 @@ test.describe("S3 Express One Zone console flows (UI-01..UI-04)", { tag: ["@cons
     }
     await expect(renameDialog).toBeVisible();
     await expect(renameDialog.getByRole("alert")).toBeVisible();
-    await expect(targetInput).toHaveValue(renameTarget);
+    await expect(targetInput).toHaveValue(failTarget);
     await renameDialog.getByRole("button", { name: /^Cancel$/i }).click();
     await expect(renameDialog).toBeHidden();
 
-    // Open Append Data dialog and verify InvalidWriteOffset preserves input without duplicate submit
+    // Exercise Append Data failure input preservation (bad offset) + live successful append & atomic rename
     await rowActionBtn.click();
-    const appendItem = consolePage.getByRole("menuitem", { name: /^Append Data$/i });
-    await expect(appendItem).toBeVisible();
-    await appendItem.click();
-
+    await consolePage.getByRole("menuitem", { name: /^Append Data$/i }).click();
     const appendDialog = consolePage.getByRole("dialog").last();
     await expect(appendDialog).toBeVisible();
     const offsetInput = appendDialog.locator("#append-write-offset");
     const payloadInput = appendDialog.locator("#append-text-payload");
-    await expect(offsetInput).toBeVisible();
-    await expect(payloadInput).toBeVisible();
-    await offsetInput.fill(LIVE_MODE ? "999999" : "1024");
-    await payloadInput.fill("append-line-1\n");
+    await offsetInput.fill(LIVE_MODE ? "999999" : "7");
+    await payloadInput.fill("step-2\n");
     await appendDialog.getByRole("button", { name: /^Append Data$/i }).click();
 
     if (!LIVE_MODE) {
@@ -584,49 +660,124 @@ test.describe("S3 Express One Zone console flows (UI-01..UI-04)", { tag: ["@cons
     }
     await expect(appendDialog).toBeVisible();
     await expect(appendDialog.getByRole("alert")).toBeVisible();
-    await expect(payloadInput).toHaveValue("append-line-1\n");
+    await expect(payloadInput).toHaveValue("step-2\n");
+
+    if (LIVE_MODE) {
+      // Valid AppendObject at exact byte offset 7 -> 14 bytes
+      await offsetInput.fill("7");
+      await appendDialog.getByRole("button", { name: /^Append Data$/i }).click();
+      await expect(appendDialog).toBeHidden({ timeout: 20_000 });
+
+      // Valid atomic RenameObject -> epoch-<suffix>-final.txt
+      await rowActionBtn.click();
+      await consolePage.getByRole("menuitem", { name: /^Rename$/i }).click();
+      const validRenameDialog = consolePage.getByRole("dialog").last();
+      await validRenameDialog.locator("input[name='object-rename-name']").fill(renamedObject);
+      await validRenameDialog.getByRole("button", { name: /^Rename$/i }).click();
+      await expect(validRenameDialog).toBeHidden({ timeout: 20_000 });
+      await expect(consolePage.getByText(renamedObject, { exact: false }).first()).toBeVisible({ timeout: 20_000 });
+    }
+
     expect(state.pageErrors).toEqual([]);
   });
 
-  test("UI-04 verifies Access Points, Resource Tags, Inventory & Metrics, and strict token redaction across logs and DOM", async ({
+  test("UI-04 verifies Directory & Global Access Points, all 8 bucket tabs, RTL layout, CORS expose headers, and zero token leaks", async ({
     consolePage,
   }) => {
     const { suffix } = createTestData();
-    const dirBase = `e2e-ctrl-${suffix}`;
+    const dirBase = `e2e-ap-${suffix}`;
     let dirBucket = `${dirBase}--${AZ_ID}--x-s3`;
-    const apName = `e2eap-${suffix}--${AZ_ID}--xa-s3`;
+    const apBase = `ap-${suffix}`;
+    const apAlias = `${apBase}--${AZ_ID}--xa-s3`;
     const bktArn = `arn:aws:s3express:${REGION}:${ACCOUNT_ID}:bucket/${dirBucket}`;
 
     const state = await setupExpressTestHarness(consolePage, {
       expressEnabled: true,
-      directoryBuckets: [dirBucket],
-      accessPoints: [{ name: apName, bucket: dirBucket, prefixes: ["scoped/"], permissions: ["GetObject", "PutObject"] }],
+      directoryBuckets: LIVE_MODE ? [] : [dirBucket],
+      objects: { "dataset.bin": { size: 64, etag: '"etag-ap-1"' } },
       tags: { [bktArn]: [{ key: "suite", value: "s3-express" }] },
     });
 
+    const expressPage = new S3ExpressPage(consolePage);
+    await expressPage.open();
     if (LIVE_MODE) {
-      const bucketsPage = new BucketsPage(consolePage);
-      await bucketsPage.open();
-      dirBucket = await createDirectoryBucketViaUi(consolePage, bucketsPage, dirBase);
+      dirBucket = await expressPage.createDirectoryBucket(dirBase, AZ_ID);
     }
 
-    await consolePage.goto(consolePath(`buckets/?bucket=${encodeURIComponent(dirBucket)}`), {
-      waitUntil: "domcontentloaded",
+    // Create Directory Access Point under Access Points tab
+    await expressPage.sectionTab("Access Points").click();
+    await consolePage.getByRole("button", { name: /^Create Access Point$/i }).click();
+    const apDialog = consolePage.getByRole("dialog").last();
+    await expect(apDialog).toBeVisible();
+    await apDialog.locator("#ap-base-name").fill(apBase);
+    await expect(apDialog.getByText(apAlias, { exact: false })).toBeVisible();
+    await apDialog.getByRole("button", { name: /^Create$/i }).click();
+    await expect(apDialog).toBeHidden({ timeout: 20_000 });
+    await expect(consolePage.getByText(apAlias, { exact: false }).first()).toBeVisible({ timeout: 20_000 });
+
+    // Add tag on Access Point via Tags dialog
+    await consolePage.getByRole("button", { name: /^Tags$/i }).first().click();
+    const tagsDialog = consolePage.getByRole("dialog").last();
+    await expect(tagsDialog).toBeVisible();
+    await tagsDialog.getByLabel("Tag Key").fill("env");
+    await tagsDialog.getByLabel("Tag Value").fill("prod");
+    await tagsDialog.getByRole("button", { name: /^Add$/i }).click();
+    await expect(tagsDialog.getByText("env", { exact: false }).first()).toBeVisible({ timeout: 15_000 });
+    await tagsDialog.getByRole("button", { name: /^Close$/i }).first().click();
+    await expect(tagsDialog).toBeHidden();
+
+    // Click Browse Objects on Access Point -> switches to Objects tab targeting --xa-s3 alias
+    await consolePage.getByRole("button", { name: /^Browse Objects$/i }).first().click();
+    await expect(consolePage.getByLabel("Data-Plane Target")).toContainText(apAlias);
+
+    // Switch top surface tab to global Access Points for Directory Buckets (?view=access-points)
+    await expressPage.globalAccessPointsViewTab.click();
+    await expect(consolePage).toHaveURL(/view=access-points/);
+    await expect(expressPage.globalAccessPointsViewTab).toHaveAttribute("aria-selected", "true");
+    await expect(consolePage.getByText(apAlias, { exact: false }).first()).toBeVisible({ timeout: 20_000 });
+    await consolePage.waitForTimeout(200);
+    await maybeSaveScreenshot(consolePage, "04-s3-express-global-access-points.png");
+
+    // Return to Directory Buckets view and verify remaining configuration tabs
+    await expressPage.directoryBucketsViewTab.click();
+    await expressPage.sectionTab("Bucket Policy").click();
+    await expect(consolePage.locator("#express-bucket-policy")).toBeVisible({ timeout: 15_000 });
+    if (LIVE_MODE) {
+      await consolePage.getByRole("button", { name: /S3 Express Directory ReadWrite/i }).first().click();
+      await consolePage.getByRole("button", { name: /^Save Policy$/i }).click();
+      await expect(consolePage.getByRole("button", { name: /^Delete Policy$/i })).toBeVisible({ timeout: 15_000 });
+    }
+
+    await expressPage.sectionTab("Encryption").click();
+    await expect(consolePage.getByText(/SSE-S3|AES256/i).first()).toBeVisible({ timeout: 15_000 });
+
+    await expressPage.sectionTab("Lifecycle").click();
+    await expect(consolePage.getByText(/Lifecycle/i).first()).toBeVisible({ timeout: 15_000 });
+
+    await expressPage.sectionTab("Inventory & Metrics").click();
+    await expect(consolePage.getByText(/Inventory/i).first()).toBeVisible({ timeout: 15_000 });
+
+    await expressPage.sectionTab("Tags").click();
+    await expect(consolePage.getByText(/Tag/i).first()).toBeVisible({ timeout: 15_000 });
+
+    // Cross-origin CORS response header verification when RUSTFS_S3_ORIGIN is active
+    if (LIVE_MODE && CROSS_ORIGIN_S3) {
+      expect(state.exposedCorsHeaders.length).toBeGreaterThan(0);
+      const joined = state.exposedCorsHeaders.join(",");
+      expect(joined).toContain("x-amz-bucket-location-name");
+      expect(joined).toContain("x-amz-checksum-crc32c");
+      expect(joined).not.toContain("x-amz-s3session-token");
+      expect(joined).not.toContain("x-amz-security-token");
+    }
+
+    // RTL (ar-MA) layout & LTR technical identifier check via real Language Switcher UI
+    await consolePage.getByRole("button", { name: /^Language$/i }).click();
+    await consolePage.getByRole("menuitem", { name: "العربية" }).click();
+    await expect(consolePage.locator("html")).toHaveAttribute("dir", "rtl");
+    await expect(consolePage.locator("bdi[dir='ltr']").filter({ hasText: AZ_ID }).first()).toBeVisible({
+      timeout: 20_000,
     });
-
-    // Strictly assert real directory bucket settings sections are visible
-    const apSection = consolePage.locator("#access-points");
-    await expect(apSection).toBeVisible({ timeout: 20_000 });
-    const tagsSection = consolePage.locator("#express-tags");
-    await expect(tagsSection).toBeVisible({ timeout: 20_000 });
-    const invSection = consolePage.locator("#inventory-metrics");
-    await expect(invSection).toBeVisible({ timeout: 20_000 });
-    await expect(consolePage.locator("#data-protection")).toContainText(/SSE-S3|AES256|SSE-KMS/i);
-
-    if (!LIVE_MODE) {
-      await expect(apSection.getByText(apName, { exact: false }).first()).toBeVisible();
-      await expect(tagsSection.getByText("s3-express", { exact: false }).first()).toBeVisible();
-    }
+    await maybeSaveScreenshot(consolePage, "05-s3-express-rtl-arabic.png");
 
     // Strict token & credential redaction audit across browser console, page errors, and visible DOM
     const domText = await consolePage.locator("body").innerText();
@@ -636,5 +787,115 @@ test.describe("S3 Express One Zone console flows (UI-01..UI-04)", { tag: ["@cons
     );
     expect(leaks, `Sensitive Express credentials leaked in console/DOM: ${leaks.join("; ")}`).toEqual([]);
     expect(state.pageErrors).toEqual([]);
+  });
+
+  test("UI-05 enforces console:S3Express permission gating for scoped s3express:* vs s3-only non-root IAM principals", async ({
+    browser,
+    baseURL,
+    consolePage,
+  }) => {
+    const { suffix, iamPassword } = createTestData();
+    const expressPolicyName = `s3exp-rw-${suffix}`;
+    const expressUser = `expusr-${suffix}`;
+    const s3OnlyUser = `s3usr-${suffix}`;
+
+    if (LIVE_MODE) {
+      if (CROSS_ORIGIN_S3) {
+        await consolePage.evaluate((origin) => {
+          window.localStorage.setItem("rustfs-server-host", origin);
+        }, CROSS_ORIGIN_S3);
+      }
+
+      // 1. Create scoped s3express:* IAM policy via /policies using built-in S3 Express template
+      await consolePage.goto(consolePath("policies/"), { waitUntil: "domcontentloaded" });
+      await consolePage.getByRole("button", { name: /new policy|add policy|create policy|add|new/i }).first().click();
+      const policyDialog = consolePage.getByRole("dialog").filter({ has: consolePage.locator("#policy-name") });
+      await expect(policyDialog).toBeVisible();
+      await policyDialog.getByRole("button", { name: /S3 Express Directory ReadWrite/i }).click();
+      await policyDialog.locator("#policy-name").fill(expressPolicyName);
+      await policyDialog.getByRole("button", { name: /^Save$/i }).click();
+      await expect(policyDialog).toBeHidden({ timeout: 20_000 });
+
+      // 2. Create two non-root IAM users: one s3express-scoped, one s3-only (readonly)
+      const usersPage = new UsersPage(consolePage);
+      await usersPage.open();
+      for (const [username, policyName] of [
+        [expressUser, expressPolicyName],
+        [s3OnlyUser, "readonly"],
+      ] as const) {
+        const userDialog = await usersPage.openCreateDialog();
+        await usersPage.fillCredentials(userDialog, username, iamPassword);
+        await usersPage.selectPolicyInCreateForm(userDialog, policyName);
+        await consolePage.keyboard.press("Escape");
+        await userDialog.getByRole("button", { name: /submit|create|save|confirm/i }).last().click();
+        await expect(userDialog).toBeHidden({ timeout: 20_000 });
+        await expect(consolePage.getByText(username, { exact: true }).first()).toBeVisible({ timeout: 20_000 });
+      }
+
+      // 3. Verify scoped s3express:* non-root user sees S3 Express and opens /s3-express
+      const expCtx = await browser.newContext({ baseURL });
+      try {
+        const expPage = await expCtx.newPage();
+        await expPage.addInitScript((origin) => {
+          window.localStorage.setItem("i18nextLng", "en");
+          window.localStorage.setItem("locale", "en");
+          if (origin) window.localStorage.setItem("rustfs-server-host", origin);
+        }, CROSS_ORIGIN_S3);
+        await expPage.goto(consolePath("auth/login/"), { waitUntil: "domcontentloaded" });
+        await expPage.locator("#accessKey").fill(expressUser);
+        await expPage.locator("#secretKey").fill(iamPassword);
+        await expPage.locator('button[type="submit"]').click();
+        await expect(expPage).not.toHaveURL(/\/auth\/login/, { timeout: 30_000 });
+
+        await expect(expPage.getByRole("link", { name: /^S3 Express$/i }).first()).toBeVisible({ timeout: 20_000 });
+        await expect(expPage.getByRole("link", { name: /^Users$/i })).toHaveCount(0);
+        await expPage.goto(consolePath("s3-express/"), { waitUntil: "domcontentloaded" });
+        await expect(expPage.getByRole("heading", { name: "S3 Express", exact: true })).toBeVisible({ timeout: 20_000 });
+      } finally {
+        await expCtx.close();
+      }
+
+      // 4. Verify s3-only non-root user has S3 Express hidden and is denied /s3-express (/403)
+      const s3Ctx = await browser.newContext({ baseURL });
+      try {
+        const s3Page = await s3Ctx.newPage();
+        await s3Page.addInitScript((origin) => {
+          window.localStorage.setItem("i18nextLng", "en");
+          window.localStorage.setItem("locale", "en");
+          if (origin) window.localStorage.setItem("rustfs-server-host", origin);
+        }, CROSS_ORIGIN_S3);
+        await s3Page.goto(consolePath("auth/login/"), { waitUntil: "domcontentloaded" });
+        await s3Page.locator("#accessKey").fill(s3OnlyUser);
+        await s3Page.locator("#secretKey").fill(iamPassword);
+        await s3Page.locator('button[type="submit"]').click();
+        await expect(s3Page).not.toHaveURL(/\/auth\/login/, { timeout: 30_000 });
+
+        await expect(s3Page.getByRole("link", { name: /^Buckets$/i }).first()).toBeVisible({ timeout: 20_000 });
+        await expect(s3Page.getByRole("link", { name: /^S3 Express$/i })).toHaveCount(0);
+        await s3Page.goto(consolePath("s3-express/"), { waitUntil: "domcontentloaded" });
+        await expect(s3Page).toHaveURL(/\/403/, { timeout: 20_000 });
+      } finally {
+        await s3Ctx.close();
+      }
+    } else {
+      // Deterministic mock verification for s3-only non-root principal blocking /s3-express
+      await setupExpressTestHarness(consolePage, { expressEnabled: true });
+      const s3OnlyPolicy = {
+        Version: "2012-10-17",
+        Statement: [{ Effect: "Allow", Action: ["s3:GetObject", "s3:ListBucket"], Resource: ["arn:aws:s3:::*"] }],
+      };
+      await consolePage.route("**/is-admin**", (route) =>
+        route.fulfill({ status: 200, contentType: "application/json", body: JSON.stringify({ is_admin: false }) }),
+      );
+      await consolePage.route("**/accountinfo**", (route) =>
+        route.fulfill({
+          status: 200,
+          contentType: "application/json",
+          body: JSON.stringify({ Policy: s3OnlyPolicy, policy: JSON.stringify(s3OnlyPolicy) }),
+        }),
+      );
+      await consolePage.goto(consolePath("s3-express/"), { waitUntil: "domcontentloaded" });
+      await expect(consolePage).toHaveURL(/\/403/, { timeout: 20_000 });
+    }
   });
 });

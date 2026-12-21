@@ -365,53 +365,72 @@ def run_verify_phase(
     bkt_arn = s3x.directory_bucket_arn(dir_bucket, cfg.region, cfg.account_id)
 
     # Issue a ReadWrite and ReadOnly session on node 0, then verify them across ALL nodes (old & new pools)!
+    # Refresh before 180s so ultra-wide 48-node sweeps never overrun the 300s AWS S3 Express session TTL.
     node0_client = s3x.ExpressClient(cfg, endpoint_override=endpoints[0])
-    rw_resp = node0_client.create_session(dir_bucket, session_mode="ReadWrite")
-    ro_resp = node0_client.create_session(dir_bucket, session_mode="ReadOnly")
-    if rw_resp.status != 200 or ro_resp.status != 200:
-        report.add(
-            "verify.create_session",
-            False,
-            endpoints[0],
-            rw_resp.elapsed_ms,
-            s3x.redact_express_secrets(
-                f"CreateSession failed rw={rw_resp.status} ({rw_resp.error_code()}) "
-                f"ro={ro_resp.status} ({ro_resp.error_code()})"
-            ),
+
+    def _mint_verify_sessions() -> tuple[s3x.SessionCredentials, s3x.SessionCredentials, float, float]:
+        rw_r = node0_client.create_session(dir_bucket, session_mode="ReadWrite")
+        ro_r = node0_client.create_session(dir_bucket, session_mode="ReadOnly")
+        if rw_r.status != 200 or ro_r.status != 200:
+            raise RuntimeError(
+                s3x.redact_express_secrets(
+                    f"CreateSession failed rw={rw_r.status} ({rw_r.error_code()}) "
+                    f"ro={ro_r.status} ({ro_r.error_code()})"
+                )
+            )
+        return (
+            s3x.parse_create_session_xml(rw_r.body, rw_r.headers),
+            s3x.parse_create_session_xml(ro_r.body, ro_r.headers),
+            time.monotonic(),
+            rw_r.elapsed_ms,
         )
+
+    try:
+        rw_sess, ro_sess, sess_minted_at, init_ms = _mint_verify_sessions()
+    except RuntimeError as exc:
+        report.add("verify.create_session", False, endpoints[0], 0.0, str(exc))
         return
-    rw_sess = s3x.parse_create_session_xml(rw_resp.body, rw_resp.headers)
-    ro_sess = s3x.parse_create_session_xml(ro_resp.body, ro_resp.headers)
-    report.add("verify.create_session", True, endpoints[0], rw_resp.elapsed_ms, "issued RW & RO sessions on node 0")
+    report.add("verify.create_session", True, endpoints[0], init_ms, "issued RW & RO sessions on node 0")
 
     for ep in endpoints:
+        if (time.monotonic() - sess_minted_at) >= 180.0:
+            rw_sess, ro_sess, sess_minted_at, _ = _mint_verify_sessions()
         c = s3x.ExpressClient(cfg, endpoint_override=ep)
 
         # 1. HeadBucket + ListDirectoryBuckets + general separation
         def _chk_discovery() -> str:
-            hb = c.head_bucket_zonal(dir_bucket)
-            if hb.status != 200 or hb.header("x-amz-bucket-location-name") != cfg.az_id:
-                raise RuntimeError(f"HeadBucket failed: {hb.status}")
-            dir_names = {b["Name"] for b in s3x.parse_list_directory_buckets_xml(c.list_directory_buckets().body)[0]}
-            if dir_bucket not in dir_names:
-                raise RuntimeError(f"{dir_bucket} missing from ListDirectoryBuckets")
-            gen_names = {xml_find_text(e, "Name") for e in xml_find_all(c.list_general_buckets().xml(), "Bucket")}
-            if dir_bucket in gen_names:
-                raise RuntimeError("directory bucket leaked into ListBuckets")
-            gen_bkt = state.get("general_bucket")
-            if gen_bkt and (gen_bkt not in gen_names or gen_bkt in dir_names):
-                raise RuntimeError(f"general bucket {gen_bkt} isolation broken")
-            legacy_bkt = state.get("legacy_general_bucket")
-            if legacy_bkt and (legacy_bkt not in gen_names or legacy_bkt in dir_names):
-                raise RuntimeError("legacy --x-s3 general bucket isolation broken")
-            # Confirm reserved --x-s3 / --xa-s3 suffixes remain rejected for new GP CreateBucket
-            for suf in ("--x-s3", "--xa-s3"):
-                chk = c.create_general_bucket(f"verify-res-{secrets.token_hex(3)}--{cfg.az_id}{suf}")
-                if chk.status != 400 or chk.error_code() != "InvalidBucketName":
-                    raise RuntimeError(
-                        f"Reserved GP CreateBucket({suf}) expected 400 InvalidBucketName, "
-                        f"got status={chk.status} code={chk.error_code()!r}"
-                    )
+            for attempt in range(2):
+                try:
+                    hb = c.head_bucket_zonal(dir_bucket)
+                    if hb.status != 200 or hb.header("x-amz-bucket-location-name") != cfg.az_id:
+                        raise RuntimeError(f"HeadBucket failed: {hb.status}")
+                    dir_names = {
+                        b["Name"] for b in s3x.parse_list_directory_buckets_xml(c.list_directory_buckets().body)[0]
+                    }
+                    if dir_bucket not in dir_names:
+                        raise RuntimeError(f"{dir_bucket} missing from ListDirectoryBuckets")
+                    gen_names = {xml_find_text(e, "Name") for e in xml_find_all(c.list_general_buckets().xml(), "Bucket")}
+                    if dir_bucket in gen_names:
+                        raise RuntimeError("directory bucket leaked into ListBuckets")
+                    gen_bkt = state.get("general_bucket")
+                    if gen_bkt and (gen_bkt not in gen_names or gen_bkt in dir_names):
+                        raise RuntimeError(f"general bucket {gen_bkt} isolation broken")
+                    legacy_bkt = state.get("legacy_general_bucket")
+                    if legacy_bkt and (legacy_bkt not in gen_names or legacy_bkt in dir_names):
+                        raise RuntimeError("legacy --x-s3 general bucket isolation broken")
+                    # Confirm reserved --x-s3 / --xa-s3 suffixes remain rejected for new GP CreateBucket
+                    for suf in ("--x-s3", "--xa-s3"):
+                        chk = c.create_general_bucket(f"verify-res-{secrets.token_hex(3)}--{cfg.az_id}{suf}")
+                        if chk.status != 400 or chk.error_code() != "InvalidBucketName":
+                            raise RuntimeError(
+                                f"Reserved GP CreateBucket({suf}) expected 400 InvalidBucketName, "
+                                f"got status={chk.status} code={chk.error_code()!r}"
+                            )
+                    return "discovery, isolation & reserved suffix guard intact"
+                except s3x.EndpointUnavailable:
+                    if attempt == 1:
+                        raise
+                    time.sleep(1.0)
             return "discovery, isolation & reserved suffix guard intact"
 
         ok, ms, detail = _timed(_chk_discovery)
@@ -460,8 +479,9 @@ def run_verify_phase(
 
         # 4. Session security (ReadOnly write denial + forged token rejected without IAM fallback)
         def _chk_session_security() -> str:
-            if c.put_object(dir_bucket, "scoped/ro-deny.txt", b"no", session=ro_sess).status != 403:
-                raise RuntimeError("ReadOnly session unexpectedly allowed PutObject")
+            ro_put = c.put_object(dir_bucket, "scoped/ro-deny.txt", b"no", session=ro_sess)
+            if ro_put.status != 403:
+                raise RuntimeError(f"ReadOnly session PutObject expected 403, got {ro_put.status} ({ro_put.error_code()})")
             forged = s3x.SessionCredentials(cfg.access_key, cfg.secret_key, "FORGED-TOKEN-999", rw_sess.expiration)
             if c.get_object(dir_bucket, "scoped/append-chain.bin", session=forged).status != 403:
                 raise RuntimeError("Forged session token was not rejected")

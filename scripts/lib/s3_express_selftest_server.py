@@ -1157,8 +1157,8 @@ class ExpressLoopbackServer:
                             return
                         for o in objs:
                             k = xml_find_text(o, "Key")
-                            if k is None or k == "":
-                                self._send_error(400, "UserKeyMustBeSpecified", "Empty object key rejected")
+                            if k is None or k.strip() == "":
+                                self._send_error(400, "MalformedXML", "DeleteObjects Object Key must contain a non-whitespace character")
                                 return
                         del_xml: list[str] = []
                         err_xml: list[str] = []

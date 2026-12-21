@@ -1616,13 +1616,14 @@ class ExpressClient:
         session: SessionCredentials | None = None,
     ) -> Response:
         raw = policy.encode("utf-8") if isinstance(policy, str) else json.dumps(policy).encode("utf-8")
+        md5_b64 = base64.b64encode(hashlib.md5(raw).digest()).decode("ascii")
         ak, sk, tok = self._zonal_creds(session)
         return self.raw_request(
             "PUT",
             f"/{bucket}",
             host=self.config.regional_control_host(),
             query=[("policy", "")],
-            headers={"Content-Type": "application/json"},
+            headers={"Content-Type": "application/json", "Content-MD5": md5_b64},
             body=raw,
             service="s3express",
             access_key=ak,
@@ -1657,12 +1658,13 @@ class ExpressClient:
         bucket_key_enabled: bool = True,
     ) -> Response:
         body = build_bucket_encryption_xml(algorithm, kms_key_id=kms_key_id, bucket_key_enabled=bucket_key_enabled)
+        md5_b64 = base64.b64encode(hashlib.md5(body).digest()).decode("ascii")
         return self.raw_request(
             "PUT",
             f"/{bucket}",
             host=self.config.regional_control_host(),
             query=[("encryption", "")],
-            headers={"Content-Type": "application/xml"},
+            headers={"Content-Type": "application/xml", "Content-MD5": md5_b64},
             body=body,
             service="s3express",
         )
