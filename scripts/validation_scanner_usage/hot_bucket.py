@@ -55,15 +55,31 @@ def identity(snapshot):
     return snapshot.get("scanner_epoch"), snapshot.get("scanner_cycle")
 
 
+def usage_snapshot(client):
+    """Check the wire shape before comparing either side of a publication."""
+    data = client.admin(USAGE)
+    require(isinstance(data, dict) and data.get("snapshot_view") is True, "Strict usage snapshot unavailable")
+    measured = data.get("buckets_usage")
+    require(isinstance(measured, dict) and all(
+        isinstance(row, dict) and integer(row.get("objects_count")) and integer(row.get("size"))
+        for row in measured.values()), "Malformed or missing buckets_usage")
+    observed = data.get("observed_buckets", {})
+    require(isinstance(observed, dict) and all(isinstance(row, dict) for row in observed.values()),
+            "Malformed observed_buckets")
+    for field in ("unmeasured_buckets", "usage_snapshot_pending_buckets"):
+        names = data.get(field, [] if field == "usage_snapshot_pending_buckets" else None)
+        require(isinstance(names, list) and all(isinstance(name, str) for name in names), f"Malformed {field}")
+    return data
+
+
 def sample(client, hot):
     # The two routes have no shared read transaction. Discard pairs spanning
     # a new publication, including changes to the observed sidecar alone.
-    before = client.admin(USAGE)
-    require(before.get("snapshot_view") is True, "Strict usage snapshot unavailable")
+    before = usage_snapshot(client)
     if hot in before["buckets_usage"] or hot not in before.get("usage_snapshot_pending_buckets", []):
         return before, None
     row = account_row(client.admin(ACCOUNT), hot)
-    after = client.admin(USAGE)
+    after = usage_snapshot(client)
     if (identity(before) != identity(after)
             or hot not in after.get("usage_snapshot_pending_buckets", [])
             or before.get("observed_buckets", {}).get(hot) != after.get("observed_buckets", {}).get(hot)
@@ -98,7 +114,8 @@ class LiveChecks:
         if row is None or not exact(snapshot, cold, 1, self.size):
             return
         measured = snapshot["buckets_usage"].values()
-        require(snapshot["objects_total_count"] == sum(b["objects_count"] for b in measured)
+        require(integer(snapshot.get("objects_total_count")) and integer(snapshot.get("objects_total_size"))
+                and snapshot["objects_total_count"] == sum(b["objects_count"] for b in measured)
                 and snapshot["objects_total_size"] == sum(b["size"] for b in measured),
                 "Observation leaked into certified totals")
         value = estimate(snapshot["observed_buckets"][hot])
@@ -107,7 +124,8 @@ class LiveChecks:
                 "Observation is outside the append-only inventory bounds")
         require(all(k not in row for k in ("objects", "size", "usage_updated_at", "usage_value_state")),
                 "AccountInfo promoted an unmeasured bucket to a measured row")
-        progress = row.get("scan_progress") or {}
+        progress = row.get("scan_progress", {})
+        require(isinstance(progress, dict), "Malformed account scan_progress")
         record = {"epoch": epoch, "cycle": cycle, "appended": self.store.appended, "observed": value,
                   "account_estimate": row.get("observed_usage"), "initial": row.get("initial_scan"),
                   "progress": progress.get("objects"), "stage": progress.get("stage")}
@@ -147,17 +165,23 @@ class Diagnostics:
     def save(self, stem, record):
         data = record.get("response")
         info = {k: record[k] for k in ("collected_at", "status", "duration_seconds") if k in record}
+        # The client calls this before validating even a non-200 response.
         if isinstance(data, dict):
             hot = self.store.hot
-            if "buckets" in data:
-                row = next((r for r in data["buckets"] if r.get("name") == hot), {})
+            rows = data.get("buckets")
+            if isinstance(rows, list):
+                row = next((r for r in rows if isinstance(r, dict) and r.get("name") == hot), {})
                 info["account"] = {k: row[k] for k in ("objects", "size", "initial_scan", "observed_usage",
                                                         "scan_progress", "usage_value_state") if k in row}
             else:
-                info.update(identity=identity(data), pending=hot in data.get("usage_snapshot_pending_buckets", []),
-                            observed=data.get("observed_buckets", {}).get(hot),
-                            progress=data.get("initial_scan_progress", {}).get(hot),
-                            measured=data.get("buckets_usage", {}).get(hot, {}).get("objects_count"))
+                pending = data.get("usage_snapshot_pending_buckets")
+                info.update(identity=identity(data), pending=isinstance(pending, list) and hot in pending)
+                for field, key in (("observed_buckets", "observed"), ("initial_scan_progress", "progress"),
+                                   ("buckets_usage", "measured")):
+                    mapping = data.get(field)
+                    row = mapping.get(hot) if isinstance(mapping, dict) else None
+                    if isinstance(row, dict):
+                        info[key] = row.get("objects_count") if key == "measured" else row
         with self.path.open("a", encoding="utf-8") as stream:
             stream.write(json.dumps(info) + "\n")
         return self.path.name
@@ -190,7 +214,7 @@ def exercise(options, store, endpoint, report, environment=None):
     count, size = inventory["hot"]["count"], inventory["hot"]["size"]
     deadline = time.monotonic() + options.quiet_timeout
     while time.monotonic() < deadline:
-        snapshot = client.admin(USAGE)
+        snapshot = usage_snapshot(client)
         if (exact(snapshot, store.hot, count, size) and exact(snapshot, store.cold, 1, options.size)
                 and store.hot not in snapshot["unmeasured_buckets"]):
             row = account_row(client.admin(ACCOUNT), store.hot)

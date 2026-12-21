@@ -1,8 +1,11 @@
 """Replay Admin publication boundaries for rustfs/rustfs#10810 without a server."""
 
+import json
+from pathlib import Path
+from tempfile import TemporaryDirectory
 from types import SimpleNamespace
 import unittest
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 from scripts.validation_scanner_usage import hot_bucket as probe
 from scripts.validation_scanner_usage.client import ProbeError
@@ -176,6 +179,43 @@ class HotBucketTests(unittest.TestCase):
                 after[field] = quiet()[0][field] if field == "buckets_usage" else live(2)[0][field]
                 replies = iter([before, {"buckets": [row]}, after])
                 self.assertEqual(probe.sample(SimpleNamespace(admin=lambda _: next(replies)), "hot"), (None, None))
+
+    def test_missing_or_malformed_maps_fail_both_sides_and_quiet_reads(self):
+        for value in (None, [], "hot", {"hot": 5}, {"hot": {"size": 0}}):
+            for step in ("before", "after", "quiet"):
+                with self.subTest(value=value, step=step):
+                    snapshot, row = live(1)
+                    bad = dict(snapshot)
+                    if value is None:
+                        del bad["buckets_usage"]
+                    else:
+                        bad["buckets_usage"] = value
+                    with self.assertRaisesRegex(ProbeError, "buckets_usage") as failure:
+                        if step == "quiet":
+                            self.exercise(live(1), live(2), (bad, row))
+                        else:
+                            replies = iter([bad] if step == "before" else [snapshot, {"buckets": [row]}, bad])
+                            probe.sample(SimpleNamespace(admin=lambda _: next(replies)), "hot")
+                    self.assertEqual(failure.exception.verdict, "FAIL")
+
+    def test_wire_failure_preserves_evidence_and_runs_remote_cleanup(self):
+        with TemporaryDirectory() as temp:
+            options = probe.parse_args(["smoke", "--endpoint", TARGET[1], "--results", str(Path(temp) / "run")])
+            store = Mock(hot="hot", cold="cold", appended=1)
+            bad = {"snapshot_view": True, "buckets_usage": None, "observed_buckets": 7,
+                   "usage_snapshot_pending_buckets": None}
+            with patch.object(probe, "parse_args", return_value=options), patch.object(probe.signal, "signal"), \
+                    patch.object(probe, "HotBucketStore", return_value=store), patch("builtins.print"), \
+                    patch.object(probe.Client, "admin", return_value=bad), \
+                    patch.dict("os.environ", {"RUSTFS_ACCESS_KEY": "example", "RUSTFS_SECRET_KEY": "fixture"}):
+                self.assertEqual(probe.main(), 1)
+            store.cleanup.assert_called_once()
+            report = json.loads((options.results / "result.json").read_text())
+            self.assertEqual((report["verdict"], report["cleanup"]), ("FAIL", "PASS"))
+            self.assertIn("buckets_usage", report["reason"])
+            evidence = probe.Diagnostics(options.results / "samples.jsonl", store)
+            evidence.save("admin", {"response": bad})
+            self.assertEqual(json.loads(evidence.path.read_text())["identity"], [None, None])
 
     def test_unmeasured_observations_never_promote_counters_or_change_totals(self):
         for field in ("objects_total_count", "objects_total_size", "objects", "size", "unmeasured_buckets"):
