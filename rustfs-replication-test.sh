@@ -450,20 +450,23 @@ canonical_query() {
   done | LC_ALL=C sort | paste -sd '&' -
 }
 
-# signed_request <endpoint> <method> <path> [query] [body] [content_type]
+# signed_request <endpoint> <method> <path> [query] [body] [content_type] [md5]
 # Signs with the S3 service name (admin endpoints accept the S3 signing
 # chain), UNSIGNED-PAYLOAD, and content-type;host;x-amz-content-sha256;
 # x-amz-date whenever a body is sent (curl always emits Content-Type for
 # -d and the server signs every header it sees except the ignored few,
 # so an unsigned Content-Type fails with SignatureDoesNotMatch).
+# A seventh argument "md5" also sends and signs Content-MD5 of the body, for
+# S3 operations that require an integrity check (PutBucketReplication).
 # Prints the response body; the HTTP code lands in the file read by signed_code().
 signed_request() {
   local endpoint="$1" method="$2" path="$3" query="${4:-}" body="${5:-}" content_type="${6:-application/xml}"
+  local integrity="${7:-}"
   local amz_date date_stamp host_port
   local canonical_headers signed_headers canonical_request string_to_sign
   local scope k_secret k_date k_region k_service k_signing signature auth
   local url tmp code raw_query
-  local curl_body=()
+  local curl_body=() content_md5 md5_header=() md5_canonical="" md5_signed=""
 
   if [ "${DRY_RUN}" -eq 1 ]; then
     log "DRY-RUN: signed ${method} ${endpoint}${path}${query:+?${query}}"
@@ -483,12 +486,19 @@ signed_request() {
   # The server requires every header actually sent to be signed (it rejects
   # with "missing signed header: content-type"). Always sign content-type and
   # always send it explicitly so the signed and sent sets match exactly.
-  canonical_headers="content-type:${content_type}
+  if [ "${integrity}" = md5 ]; then
+    content_md5="$(printf '%s' "${body}" | openssl dgst -md5 -binary | base64)"
+    md5_header=(-H "Content-MD5: ${content_md5}")
+    md5_canonical="content-md5:${content_md5}
+"
+    md5_signed="content-md5;"
+  fi
+  canonical_headers="${md5_canonical}content-type:${content_type}
 host:${host_port}
 x-amz-content-sha256:UNSIGNED-PAYLOAD
 x-amz-date:${amz_date}
 "
-  signed_headers="content-type;host;x-amz-content-sha256;x-amz-date"
+  signed_headers="${md5_signed}content-type;host;x-amz-content-sha256;x-amz-date"
   canonical_request="${method}
 ${path}
 ${query}
@@ -522,6 +532,7 @@ $(sha256_hex "${canonical_request}")"
   code="$(curl -sS --max-time "${API_REQUEST_TIMEOUT}" -o "${tmp}" -w '%{http_code}' \
     -H "Host: ${host_port}" \
     -H "Content-Type: ${content_type}" \
+    "${md5_header[@]}" \
     -H "x-amz-content-sha256: UNSIGNED-PAYLOAD" \
     -H "x-amz-date: ${amz_date}" \
     -H "Authorization: ${auth}" \
@@ -772,7 +783,7 @@ run_all_bucket_tests() {
   run_test REP-113 "ExistingObjectResyncReportsRefusedVersion" test_rep113
   run_test REP-115 "RejectedDeleteMarkerResync"         test_rep115
   run_test REP-116 "ExpiredRetentionStopsAutomaticRetry" test_rep116
-  run_test REP-124 "DeletedTargetStatusStopsPinning"   test_rep124
+  run_test REP-124 "TargetStatusFollowsRules"          test_rep124
   run_test REP-114 "ReplicaDeleteMarkerRedelivery"      test_rep114
 }
 
@@ -1367,13 +1378,32 @@ test_rep113() (
 
 )
 
-# A version keeps one replication status per target. After its target is
-# deleted, that target's last FAILED must stop deciding the version's status
-# once the version is on the current target; otherwise HEAD reports FAILED
-# forever and the scanner requeues the version every cycle (rustfs#10476).
-test_rep124() (
-  local src="rep124-src-$$" old_dst="rep124-old-$$" new_dst="rep124-new-$$" old_arn new_arn body
+# REP-124: a version keeps one replication status per target, and only the
+# targets its rules still replicate to may decide that status
+# (rustfs#10476). Three ways a rule leaves a target behind:
+#
+#   removed  the rule moves to a new target and the old target is deleted;
+#   kept     the rule moves to a new target and the old target stays
+#            defined;
+#   later    a second rule adds a target while a delete marker is still held
+#            for the first.
+test_rep124() {
+  rep124_moved_rule_stops_pinning removed || return 1
+  rep124_moved_rule_stops_pinning kept || return 1
+  rep124_held_marker_reaches_a_later_target
+}
+
+# rep124_moved_rule_stops_pinning <removed|kept> — a version FAILED against
+# its first target is copied to the target its rule now names. The old
+# target's last FAILED must then stop deciding the version's status;
+# otherwise HEAD reports FAILED forever and the scanner requeues the version
+# every cycle. Removing the old target is not required: a target no rule
+# names is given up whether or not it is still defined.
+rep124_moved_rule_stops_pinning() (
+  local mode="$1" src old_dst new_dst old_arn new_arn body
+  src="rep124${mode:0:1}-src-$$" old_dst="rep124${mode:0:1}-old-$$" new_dst="rep124${mode:0:1}-new-$$"
   trap 'rm_bucket_force main "${src}"; rm_bucket_force site2 "${old_dst}"; rm_bucket_force site2 "${new_dst}"' EXIT
+  echo "[${mode}] old target ${mode} after the rule moves"
 
   new_versioned_bucket main "${src}" || return 1
   new_versioned_bucket site2 "${old_dst}" || return 1
@@ -1386,26 +1416,132 @@ test_rep124() (
   printf 'rep124\n' > "${TEST_TMP}/rep124-v"
   aws_run s3api put-object --bucket "${src}" --key pinned.bin --body "${TEST_TMP}/rep124-v"
   assert_aws_ok "put pinned.bin" || return 1
-  aws_wait_ep "${API_ENDPOINT}" "pinned.bin FAILED against the old target" --expect-true \
+  aws_wait_ep "${API_ENDPOINT}" "[${mode}] pinned.bin FAILED against the old target" --expect-true \
     s3api head-object --bucket "${src}" --key pinned.bin --query 'ReplicationStatus == `"FAILED"`' --output text \
     || return 1
 
-  # Move the rule to a new target, delete the old target, and copy the
-  # existing version to the new one.
+  # Move the rule to a new target and copy the existing version to it. The
+  # resync names the new target: with the old one still defined, the bucket
+  # has two targets.
   new_arn="$(register_replication_target "${src}" "${new_dst}")" || return 1
   put_replication_rule "${src}" "${new_arn}" || return 1
-  node1_admin_api DELETE "/rustfs/admin/v3/remove-remote-target" "bucket=${src}&arn=${old_arn}" >/dev/null
-  case "$(signed_code)" in
-    200|204) ;;
-    *) echo "remove-remote-target HTTP $(signed_code)"; return 1 ;;
-  esac
-  body="$(node1_admin_api PUT "/${src}" "replication-reset")"
-  [ "$(signed_code)" = "200" ] || { echo "replication-reset HTTP $(signed_code): ${body}"; return 1; }
-  aws_wait_ep "${SITE2_ENDPOINT}" "pinned.bin replicated to the new target" \
+  if [ "${mode}" = removed ]; then
+    node1_admin_api DELETE "/rustfs/admin/v3/remove-remote-target" "bucket=${src}&arn=${old_arn}" >/dev/null
+    case "$(signed_code)" in
+      200|204) ;;
+      *) echo "remove-remote-target HTTP $(signed_code)"; return 1 ;;
+    esac
+  fi
+  body="$(node1_admin_api PUT "/${src}" "replication-reset&arn=${new_arn}")"
+  [ "$(signed_code)" = "200" ] || { echo "[${mode}] replication-reset HTTP $(signed_code): ${body}"; return 1; }
+  aws_wait_ep "${SITE2_ENDPOINT}" "[${mode}] pinned.bin replicated to the new target" \
     s3api head-object --bucket "${new_dst}" --key pinned.bin || return 1
 
-  aws_wait_ep "${API_ENDPOINT}" "pinned.bin reports COMPLETED once the deleted target no longer counts" --expect-true \
+  aws_wait_ep "${API_ENDPOINT}" "[${mode}] pinned.bin reports COMPLETED once the old target no longer counts" --expect-true \
     s3api head-object --bucket "${src}" --key pinned.bin --query 'ReplicationStatus == `"COMPLETED"`' --output text
+)
+
+# rep124_marker_status <src> <key> — prints the replication status the source
+# reports for the key's delete marker (PENDING or FAILED), or "settled" once
+# the marker is no longer reported as unreplicated.
+rep124_marker_status() {
+  local src="$1" key="$2" body
+  body="$(node1_admin_api POST "/rustfs/admin/v3/replication/diff" "bucket=${src}&prefix=${key}")"
+  [ "$(signed_code)" = "200" ] || { echo "replication diff HTTP $(signed_code): ${body}" >&2; return 1; }
+  jq -rs --arg key "${key}" \
+    'first(.[] | select(.object == $key and .deletemarker == true) | .rStatus) // "settled"' <<<"${body}"
+}
+
+# rep124_put_rules <src> <arn>... — one enabled rule per target, each
+# replicating delete markers and version deletes. Version deletes make the
+# source hold a marker its target refused in the delete retry journal. The
+# AWS CLI has no field for DeleteReplication, so the configuration is sent
+# as XML.
+rep124_put_rules() {
+  local src="$1" arn rules="" i=0 body
+  shift
+  for arn in "$@"; do
+    i=$((i + 1))
+    rules+="<Rule><ID>rule${i}</ID><Priority>${i}</Priority><Status>Enabled</Status>"
+    rules+="<DeleteMarkerReplication><Status>Enabled</Status></DeleteMarkerReplication>"
+    rules+="<DeleteReplication><Status>Enabled</Status></DeleteReplication>"
+    rules+="<ExistingObjectReplication><Status>Enabled</Status></ExistingObjectReplication>"
+    rules+="<Destination><Bucket>${arn}</Bucket></Destination></Rule>"
+  done
+  body="$(signed_request "http://$(endpoint_host_prefix)1:9000" PUT "/${src}" replication \
+    "<ReplicationConfiguration xmlns=\"http://s3.amazonaws.com/doc/2006-03-01/\"><Role></Role>${rules}</ReplicationConfiguration>" \
+    application/xml md5)"
+  [ "$(signed_code)" = "200" ] || { echo "put replication (${i} rules) HTTP $(signed_code): ${body}"; return 1; }
+}
+
+# A delete marker its first target refuses is held for that target in the
+# delete retry journal. A target a second rule adds afterwards must still get
+# the marker from the scanner: the journal retries only the targets it
+# recorded, so a source that leaves the whole marker to the journal never
+# sends it to the new target. The marker must stay unreplicated while the
+# first target keeps refusing it.
+rep124_held_marker_reaches_a_later_target() (
+  local src="rep124l-src-$$" first_dst="rep124l-first-$$" later_dst="rep124l-later-$$" key="held.bin"
+  local first_arn later_arn marker state deadline
+  trap 'rm_bucket_force main "${src}"; rm_bucket_force site2 "${first_dst}"; rm_bucket_force site2 "${later_dst}"' EXIT
+  echo "[later] delete marker held for its first target"
+
+  new_versioned_bucket main "${src}" || return 1
+  new_versioned_bucket site2 "${first_dst}" || return 1
+  new_versioned_bucket site2 "${later_dst}" || return 1
+  first_arn="$(register_replication_target "${src}" "${first_dst}")" || return 1
+  rep124_put_rules "${src}" "${first_arn}" || return 1
+  printf 'rep124 held\n' > "${TEST_TMP}/rep124-held"
+  aws_run s3api put-object --bucket "${src}" --key "${key}" --body "${TEST_TMP}/rep124-held"
+  assert_aws_ok "put ${key}" || return 1
+  aws_wait_ep "${API_ENDPOINT}" "[later] ${key} COMPLETED on the first target" --expect-true \
+    s3api head-object --bucket "${src}" --key "${key}" --query 'ReplicationStatus == `"COMPLETED"`' --output text \
+    || return 1
+
+  # Without its bucket the first target refuses the marker.
+  rm_bucket_force site2 "${first_dst}"
+  if bucket_exists site2 "${first_dst}"; then echo "could not delete ${first_dst} on site2"; return 1; fi
+  aws_run_node1 s3api delete-object --bucket "${src}" --key "${key}"
+  assert_aws_ok "create source delete marker" || return 1
+  marker="$(jq -er 'select(.DeleteMarker == true) | .VersionId | select(. and . != "null")' <<<"${AWS_OUT}")" \
+    || { echo "delete did not return a marker version: ${AWS_OUT}"; return 1; }
+  # Add the second target only after the first refused the marker, so the
+  # marker is already held for the first target alone.
+  deadline=$((SECONDS + CONVERGE_TIMEOUT))
+  while :; do
+    state="$(rep124_marker_status "${src}" "${key}")" || return 1
+    [ "${state}" = "FAILED" ] && break
+    if [ "${SECONDS}" -ge "${deadline}" ]; then
+      echo "timeout (${CONVERGE_TIMEOUT}s): the marker never read FAILED against the first target; last: ${state}"
+      return 1
+    fi
+    sleep "${CONVERGE_INTERVAL}"
+  done
+
+  # The first rule stays; a second rule adds the later target.
+  later_arn="$(register_replication_target "${src}" "${later_dst}")" || return 1
+  rep124_put_rules "${src}" "${first_arn}" "${later_arn}" || return 1
+
+  # No replication-reset here: a resync names its target itself and would
+  # deliver the marker whether or not the scanner's heal can.
+  wait_for_delete_marker "${SITE2_ENDPOINT}" "[later] delete marker on the later target" "${later_dst}" "${key}" || return 1
+  aws_run_site2 s3api list-object-versions --bucket "${later_dst}" --prefix "${key}"
+  assert_aws_ok "list later target versions" || return 1
+  jq -e --arg key "${key}" --arg id "${marker}" \
+    '[.DeleteMarkers[]? | select(.Key == $key and .IsLatest)] | map(.VersionId) == [$id]' <<<"${AWS_OUT}" >/dev/null \
+    || { echo "unexpected marker on the later target: ${AWS_OUT}"; return 1; }
+
+  # The first target still refuses the marker, so the source must not report
+  # it replicated.
+  state="$(rep124_marker_status "${src}" "${key}")" || return 1
+  [ "${state}" = "settled" ] \
+    && { echo "the source reports the marker replicated while its first target still refuses it"; return 1; }
+  # Delivering the marker must not remove it from the source.
+  aws_run_node1 s3api list-object-versions --bucket "${src}" --prefix "${key}"
+  assert_aws_ok "list source versions" || return 1
+  jq -e --arg key "${key}" --arg id "${marker}" \
+    '[.DeleteMarkers[]? | select(.Key == $key and .IsLatest)] | map(.VersionId) == [$id]' <<<"${AWS_OUT}" >/dev/null \
+    || { echo "the source delete marker did not survive: ${AWS_OUT}"; return 1; }
 )
 
 test_rep114() {
