@@ -2,11 +2,14 @@
 
 from .gates import (
     ABBA_GROUP_ORDER,
+    CHAOS_ABBA_GROUP_ORDER,
     SPEED_PROFILES,
     PerfGateThresholds,
     abba_schedule,
+    chaos_abba_schedule,
     compare_historical_baseline,
     evaluate_abba_matrix,
+    evaluate_chaos_degraded_foreground_abba,
     evaluate_extended_perf_budgets,
     evaluate_soak_stability,
     evaluate_speed_budget_compliance,
@@ -49,6 +52,7 @@ from .warp_runner import (
 
 __all__ = [
     "ABBA_GROUP_ORDER",
+    "CHAOS_ABBA_GROUP_ORDER",
     "PERF_CASES",
     "PERF_CASE_ASSERTIONS",
     "PerfGateThresholds",
@@ -61,12 +65,14 @@ __all__ = [
     "build_deep_namespace_seed_plan",
     "build_validation_receipt",
     "build_warp_command",
+    "chaos_abba_schedule",
     "compare_historical_baseline",
     "compute_diskstats_delta",
     "compute_net_dev_delta",
     "compute_percentiles",
     "compute_process_delta",
     "evaluate_abba_matrix",
+    "evaluate_chaos_degraded_foreground_abba",
     "evaluate_extended_perf_budgets",
     "evaluate_soak_stability",
     "evaluate_speed_budget_compliance",

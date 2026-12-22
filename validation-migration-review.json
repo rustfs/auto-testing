@@ -17,7 +17,7 @@
     "rustfs-tier-test.sh": "9b6b293ad04b775d634277dd052a59b132c7965c318394f1c64ecce1e507572e",
     "rustfs-upgrade-test.sh": "8b08dd212406c043905e5ddcc6ba47e1f12278bed2c166b9755950451b87c969",
     "scripts/macos_overwrite_restart.py": "bebdfab3fc661922a4bc15ab84162ac838e11115d9dac3e7d969db9e0bc5679b",
-    "scripts/run_validation_case.sh": "6000ed05b50587a299ca5b7f5f7b349f59da39f37e75b5253c5d1c2e0fc6b932",
+    "scripts/run_validation_case.sh": "5750e23be0cd031037dd857c9e1ce103372a0d37546b21a6c3d05ab7587011b7",
     "scripts/storage_capacity.py": "01fe5315c8e842fe5c53bf1d1fe530f0c866f25be6a98afd39a5c2d2b91910b7",
     "scripts/storage_cleanup_regressions.py": "17dccefb86109614f5bc95043e7359e79d35ed66904a6427d27905b7edb82b34",
     "scripts/table_catalog_credential_errors.py": "ac7f5e27c8a1781cdaab1f2771cdd5a9bec0b81fc7684a4ec2208edf1a3dcdeb",
@@ -139,7 +139,7 @@
     "test_validation_replication.py": "7b748e0a6260e44a44d041cce59535659a7f16f3ad943dcfc4d6cd2f0e0658f9",
     "test_validation_s3_compatibility.py": "c9de9fd4108eb19f424b6dcf8d50231099a04904f6c9b7877ff6e4bb9749de06",
     "test_validation_scanner_usage.py": "6073579c91baf07a33bf3b742f2779decc70ab1ae1af8859b530c6c880e6f972",
-    "validation-cases.json": "5e516497eb1291d52371e36096dc8a4f439923db19e56144c05a095b5a19b926"
+    "validation-cases.json": "407c628d8319169145e53dc9742d7c3461a95bb723b779ee8f8d4ebb47aa89a1"
   },
   "cases": [
     {

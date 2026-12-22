@@ -14,6 +14,9 @@ from .telemetry import (
 )
 
 ABBA_GROUP_ORDER: tuple[str, ...] = ("A", "B", "C", "C", "B", "A")
+CHAOS_ABBA_GROUP_ORDER: tuple[str, ...] = ("A", "B", "B", "A")
+CHAOS_REQUIRED_FOREGROUND_METHODS: tuple[str, ...] = ("put", "get", "head", "list")
+CHAOS_MIN_ADMIN_POLL_CONCURRENCY: int = 20
 SPEED_PROFILES: tuple[str, ...] = ("slowest", "slow", "default", "fast", "fastest")
 
 
@@ -64,6 +67,8 @@ class PerfGateThresholds:
     min_delete_obj_per_s: float | None = None
     max_p50_to_ttfb_ratio: float | None = None
     max_stall_secs: float | None = None
+    # Fail-closed stall ceiling for perf.chaos-degraded-foreground-abba when max_stall_secs is None
+    max_chaos_stall_secs: float = 5.0
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)
@@ -77,6 +82,18 @@ def abba_schedule(groups: int = 2) -> list[dict[str, Any]]:
     rows: list[dict[str, Any]] = []
     for group in range(1, groups + 1):
         for phase_idx, mode in enumerate(ABBA_GROUP_ORDER, 1):
+            rows.append({"group": group, "phase": phase_idx, "mode": mode})
+    return rows
+
+
+def chaos_abba_schedule(groups: int = 2) -> list[dict[str, Any]]:
+    """Return the exact interleaved A-B-B-A schedule (A=baseline, B=chaos-degraded)."""
+
+    if groups <= 0:
+        raise ValueError("chaos_abba_schedule requires at least 1 group")
+    rows: list[dict[str, Any]] = []
+    for group in range(1, groups + 1):
+        for phase_idx, mode in enumerate(CHAOS_ABBA_GROUP_ORDER, 1):
             rows.append({"group": group, "phase": phase_idx, "mode": mode})
     return rows
 
@@ -131,9 +148,9 @@ def _workload_key(item: Mapping[str, Any]) -> str:
 
 
 def _throughput_value(item: Mapping[str, Any], failures: list[str], context: str) -> float | None:
-    # LIST workloads have negligible payload bytes so ops/s is the primary throughput metric.
+    # LIST and HEAD/STAT workloads have negligible payload bytes so ops/s is the primary throughput metric.
     ops = _finite_float(item.get("ops_per_sec", 0.0), f"{context} ops_per_sec", failures)
-    if str(item.get("method", "")).lower() == "list":
+    if str(item.get("method", "")).lower() in {"list", "head", "stat"}:
         return ops
     mib_s = _finite_float(item.get("throughput_mib_s", 0.0), f"{context} throughput_mib_s", failures)
     if mib_s is None or ops is None:
@@ -1086,3 +1103,490 @@ def evaluate_extended_perf_budgets(
             failures.append(f"soak progress stalled for {max_stall:.1f}s > max_stall_secs {limits.max_stall_secs:.1f}s")
 
     return {"passed": not failures, "failures": failures, "details": details}
+
+
+def _canonical_foreground_method(method: Any) -> str:
+    raw = str(method or "").strip().lower()
+    if raw == "stat":
+        return "head"
+    return raw
+
+
+def _extract_progress_stall_secs(
+    samples: Sequence[Mapping[str, Any]],
+    label: str,
+    failures: list[str],
+) -> tuple[float, bool]:
+    max_stall = 0.0
+    observed = False
+    last_ops: float | None = None
+    stall_start_s: float | None = None
+    for idx, pt in enumerate(samples):
+        if not isinstance(pt, Mapping):
+            failures.append(f"{label} progress sample #{idx}: expected mapping")
+            continue
+        if "stall_secs" in pt and pt["stall_secs"] is not None:
+            st_v = _finite_float(pt["stall_secs"], f"{label} progress sample #{idx} stall_secs", failures)
+            if st_v is not None:
+                max_stall = max(max_stall, st_v)
+                observed = True
+        if "completed_ops" in pt and "elapsed_secs" in pt:
+            ops_v = _finite_float(pt["completed_ops"], f"{label} progress sample #{idx} completed_ops", failures)
+            ts_v = _finite_float(pt["elapsed_secs"], f"{label} progress sample #{idx} elapsed_secs", failures)
+            if ops_v is not None and ts_v is not None:
+                observed = True
+                if last_ops is None or ops_v > last_ops:
+                    last_ops = ops_v
+                    stall_start_s = ts_v
+                elif stall_start_s is not None:
+                    max_stall = max(max_stall, max(0.0, ts_v - stall_start_s))
+    return max_stall, observed
+
+
+def evaluate_chaos_degraded_foreground_abba(
+    phases: Sequence[Mapping[str, Any]],
+    *,
+    thresholds: PerfGateThresholds | None = None,
+    media: str = "flash",
+    historical_baseline: Mapping[str, Any] | None = None,
+) -> dict[str, Any]:
+    """Evaluate foreground PUT/GET/HEAD/LIST ABBA gate under concurrent background chaos.
+
+    Mode A is the healthy baseline; Mode B runs foreground S3 I/O concurrently with:
+    1) Active Scanner,
+    2) >= 20-way concurrent Admin snapshot polling, and
+    3) Active EC Heal / degraded-pool fault.
+    """
+
+    limits = thresholds or PerfGateThresholds()
+    media_norm = media.strip().lower()
+    if media_norm not in {"flash", "hdd"}:
+        raise ValueError(f"unsupported media class: {media!r}; expected 'flash' or 'hdd'")
+
+    max_p95 = limits.max_p95_ratio_c_over_a_hdd if media_norm == "hdd" else limits.max_p95_ratio_c_over_a_flash
+    max_p99 = limits.max_p99_ratio_c_over_a_hdd if media_norm == "hdd" else limits.max_p99_ratio_c_over_a_flash
+    max_p999 = limits.max_p999_ratio_c_over_a_hdd if media_norm == "hdd" else limits.max_p999_ratio_c_over_a_flash
+    effective_max_stall = (
+        limits.max_stall_secs if limits.max_stall_secs is not None else limits.max_chaos_stall_secs
+    )
+    if not math.isfinite(effective_max_stall) or effective_max_stall <= 0.0:
+        raise ValueError(f"max_stall_secs must be positive and finite; got {effective_max_stall!r}")
+
+    throughput_failures: list[str] = []
+    latency_stall_failures: list[str] = []
+    chaos_failures: list[str] = []
+    warnings: list[str] = []
+
+    if not phases or len(phases) % len(CHAOS_ABBA_GROUP_ORDER) != 0:
+        throughput_failures.append(
+            f"chaos-degraded ABBA requires a positive multiple of 4 phases (A-B-B-A); got {len(phases)}"
+        )
+    else:
+        groups = len(phases) // len(CHAOS_ABBA_GROUP_ORDER)
+        expected_seq = chaos_abba_schedule(groups)
+        observed_seq = [
+            {"group": p.get("group"), "phase": p.get("phase"), "mode": str(p.get("mode", "")).upper()}
+            for p in phases
+        ]
+        if observed_seq != expected_seq:
+            throughput_failures.append(
+                "chaos-degraded ABBA phase ordering violated preregistered A-B-B-A schedule"
+            )
+
+    by_mode_workloads: dict[str, dict[str, list[Mapping[str, Any]]]] = {"A": {}, "B": {}}
+    methods_seen_by_mode: dict[str, set[str]] = {"A": set(), "B": set()}
+
+    max_observed_stall_secs = 0.0
+    mode_b_stall_observed = False
+
+    scanner_objects_delta_total = 0
+    scanner_active_ops_total = 0
+    scanner_disk_checks: list[dict[str, Any]] = []
+    admin_poll_min_concurrency: int | None = None
+    admin_poll_total_requests = 0
+    admin_poll_total_errors = 0
+    ec_heal_total_healed_delta = 0
+    ec_heal_fault_phases = 0
+    mode_b_phase_count = 0
+
+    for idx, phase in enumerate(phases):
+        mode = str(phase.get("mode", "")).upper()
+        if mode not in by_mode_workloads:
+            throughput_failures.append(f"phase #{idx + 1}: unknown chaos ABBA mode {mode!r}")
+            continue
+        phase_ctx = f"Mode {mode} group={phase.get('group')} phase={phase.get('phase')}"
+        phase_stall_seen = False
+
+        for field_name in ("foreground_stall_secs", "max_stall_secs", "stall_secs"):
+            if field_name in phase and phase[field_name] is not None:
+                st_val = _finite_float(phase[field_name], f"{phase_ctx} {field_name}", latency_stall_failures)
+                if st_val is not None:
+                    max_observed_stall_secs = max(max_observed_stall_secs, st_val)
+                    phase_stall_seen = True
+
+        if phase.get("progress_samples"):
+            prog_stall, prog_seen = _extract_progress_stall_secs(
+                phase["progress_samples"], phase_ctx, latency_stall_failures
+            )
+            if prog_seen:
+                max_observed_stall_secs = max(max_observed_stall_secs, prog_stall)
+                phase_stall_seen = True
+
+        for wl in phase.get("workloads") or []:
+            canon_method = _canonical_foreground_method(wl.get("method"))
+            key = f"{canon_method}:{wl.get('object_size', 'default')}"
+            ctx = f"{phase_ctx} {key}"
+            err_rate = _finite_float(wl.get("error_rate", 0.0), f"{ctx} error_rate", throughput_failures)
+            err_cnt_f = _finite_float(wl.get("error_count", 0), f"{ctx} error_count", throughput_failures)
+            http_503_f = _finite_float(wl.get("http_503_count", 0), f"{ctx} http_503_count", throughput_failures)
+            tput_check = _throughput_value(wl, throughput_failures, ctx)
+            lat_map = wl.get("latency_ms") if isinstance(wl.get("latency_ms"), Mapping) else {}
+            lat_vals = [
+                _finite_float(lat_map.get(pk), f"{ctx} latency_ms.{pk}", latency_stall_failures)
+                for pk in ("p50", "p90", "p95", "p99", "p999")
+            ]
+            if err_rate is not None and err_cnt_f is not None:
+                err_cnt = int(err_cnt_f)
+                if err_rate > limits.max_error_rate or err_cnt > 0:
+                    throughput_failures.append(
+                        f"{ctx}: non-zero foreground error rate (errors={err_cnt}, rate={err_rate:.4f})"
+                    )
+            if http_503_f is not None and int(http_503_f) > 0:
+                throughput_failures.append(f"{ctx}: HTTP 503 observed during foreground workload")
+
+            for wl_stall_key in ("max_stall_secs", "stall_secs"):
+                if wl_stall_key in wl and wl[wl_stall_key] is not None:
+                    wl_st = _finite_float(wl[wl_stall_key], f"{ctx} {wl_stall_key}", latency_stall_failures)
+                    if wl_st is not None:
+                        max_observed_stall_secs = max(max_observed_stall_secs, wl_st)
+                        phase_stall_seen = True
+
+            if tput_check is not None and all(v is not None for v in lat_vals):
+                by_mode_workloads[mode].setdefault(key, []).append(wl)
+                methods_seen_by_mode[mode].add(canon_method)
+
+        if mode == "B":
+            mode_b_phase_count += 1
+            if phase_stall_seen:
+                mode_b_stall_observed = True
+            else:
+                latency_stall_failures.append(
+                    f"{phase_ctx}: missing foreground stall telemetry (max_stall_secs or progress_samples required)"
+                )
+
+            # 1) Concurrent active Scanner anti-vacuity
+            before_raw = phase.get("scanner_status_before")
+            after_raw = phase.get("scanner_status_after") or phase.get("scanner_status")
+            if not isinstance(before_raw, Mapping) or not before_raw or not isinstance(after_raw, Mapping) or not after_raw:
+                chaos_failures.append(
+                    f"{phase_ctx}: vacuous-chaos: missing scanner_status_before/scanner_status_after proof"
+                )
+            else:
+                try:
+                    before_st = parse_scanner_status(before_raw)
+                    after_st = parse_scanner_status(after_raw)
+                except ValueError as exc:
+                    chaos_failures.append(f"{phase_ctx}: invalid scanner_status telemetry ({exc})")
+                else:
+                    obj_delta = after_st["objects_scanned"] - before_st["objects_scanned"]
+                    if obj_delta <= 0:
+                        chaos_failures.append(
+                            f"{phase_ctx}: vacuous-chaos: active Scanner scanned 0 objects "
+                            f"({before_st['objects_scanned']} -> {after_st['objects_scanned']})"
+                        )
+                    else:
+                        scanner_objects_delta_total += obj_delta
+
+                    phase_active_ops = 0
+                    for src in SCANNER_WORK_SOURCES:
+                        b_src = before_st["work_sources"][src]
+                        a_src = after_st["work_sources"][src]
+                        for field in ("checked", "queued", "executed", "failed", "missed"):
+                            diff = a_src[field] - b_src[field]
+                            if diff < 0:
+                                chaos_failures.append(
+                                    f"{phase_ctx}: ScannerWorkSource '{src}' {field} regressed "
+                                    f"({b_src[field]} -> {a_src[field]})"
+                                )
+                            elif field in ("failed", "missed") and diff > 0:
+                                chaos_failures.append(
+                                    f"{phase_ctx}: ScannerWorkSource '{src}' recorded {field}_delta={diff} (expected 0)"
+                                )
+                        phase_active_ops += max(0, a_src["queued"] - b_src["queued"]) + max(
+                            0, a_src["executed"] - b_src["executed"]
+                        )
+                    scanner_active_ops_total += phase_active_ops
+                    if phase_active_ops <= 0:
+                        chaos_failures.append(
+                            f"{phase_ctx}: vacuous-chaos: active Scanner work_sources queued/executed delta == 0"
+                        )
+                    if after_st["disk_io_budget"]:
+                        b_fails, b_rows = _check_disk_io_budgets(
+                            after_st["disk_io_budget"],
+                            limits.max_disk_io_budget_ratio,
+                            context=phase_ctx,
+                        )
+                        chaos_failures.extend(b_fails)
+                        scanner_disk_checks.extend(b_rows)
+
+            # 2) Concurrent 20-way Admin snapshot polling anti-vacuity
+            admin_poll = phase.get("admin_polling")
+            if not isinstance(admin_poll, Mapping):
+                chaos_failures.append(
+                    f"{phase_ctx}: vacuous-chaos: missing admin_polling telemetry "
+                    f"(requires >= {CHAOS_MIN_ADMIN_POLL_CONCURRENCY}-way snapshot polling)"
+                )
+            else:
+                conc_f = _finite_float(
+                    admin_poll.get("concurrency"), f"{phase_ctx} admin_polling.concurrency", chaos_failures
+                )
+                req_f = _finite_float(
+                    admin_poll.get("requests_completed", admin_poll.get("successful_polls")),
+                    f"{phase_ctx} admin_polling.requests_completed",
+                    chaos_failures,
+                )
+                poll_err_f = _finite_float(
+                    admin_poll.get("error_count", 0), f"{phase_ctx} admin_polling.error_count", chaos_failures
+                )
+                if conc_f is not None:
+                    conc = int(conc_f)
+                    admin_poll_min_concurrency = (
+                        conc if admin_poll_min_concurrency is None else min(admin_poll_min_concurrency, conc)
+                    )
+                    if conc < CHAOS_MIN_ADMIN_POLL_CONCURRENCY:
+                        chaos_failures.append(
+                            f"{phase_ctx}: vacuous-chaos: Admin snapshot polling concurrency {conc} "
+                            f"< required {CHAOS_MIN_ADMIN_POLL_CONCURRENCY}"
+                        )
+                if req_f is not None:
+                    reqs = int(req_f)
+                    admin_poll_total_requests += reqs
+                    if reqs <= 0:
+                        chaos_failures.append(
+                            f"{phase_ctx}: vacuous-chaos: Admin snapshot polling completed 0 requests"
+                        )
+                if poll_err_f is not None:
+                    p_errs = int(poll_err_f)
+                    admin_poll_total_errors += p_errs
+                    if p_errs > 0:
+                        chaos_failures.append(
+                            f"{phase_ctx}: Admin snapshot polling recorded {p_errs} error(s) (expected 0)"
+                        )
+                if admin_poll.get("max_stall_secs") is not None:
+                    p_st = _finite_float(
+                        admin_poll["max_stall_secs"],
+                        f"{phase_ctx} admin_polling.max_stall_secs",
+                        latency_stall_failures,
+                    )
+                    if p_st is not None and p_st > effective_max_stall:
+                        latency_stall_failures.append(
+                            f"{phase_ctx}: Admin snapshot polling stalled for {p_st:.2f}s > "
+                            f"max_stall_secs {effective_max_stall:.2f}s"
+                        )
+
+            # 3) Concurrent active EC Heal / degraded-pool fault anti-vacuity
+            heal_fault = phase.get("ec_heal_fault") or phase.get("degraded_pool_fault")
+            if not isinstance(heal_fault, Mapping):
+                chaos_failures.append(
+                    f"{phase_ctx}: vacuous-chaos: missing ec_heal_fault/degraded_pool_fault telemetry"
+                )
+            else:
+                injected = heal_fault.get("fault_injected")
+                if injected is not True:
+                    chaos_failures.append(
+                        f"{phase_ctx}: vacuous-chaos: degraded-pool fault was not injected (fault_injected={injected!r})"
+                    )
+                else:
+                    ec_heal_fault_phases += 1
+                deg_pools_f = _finite_float(
+                    heal_fault.get("degraded_pools", 0), f"{phase_ctx} ec_heal_fault.degraded_pools", chaos_failures
+                )
+                deg_drives_f = _finite_float(
+                    heal_fault.get("degraded_drives", 0), f"{phase_ctx} ec_heal_fault.degraded_drives", chaos_failures
+                )
+                if deg_pools_f is not None and deg_drives_f is not None:
+                    if int(deg_pools_f) <= 0 and int(deg_drives_f) <= 0:
+                        chaos_failures.append(
+                            f"{phase_ctx}: vacuous-chaos: neither degraded_pools nor degraded_drives > 0 during fault"
+                        )
+
+                raw_healed_delta = heal_fault.get("healed_items_delta")
+                if raw_healed_delta is None and (
+                    "healed_items_before" in heal_fault and "healed_items_after" in heal_fault
+                ):
+                    h_before = _finite_float(
+                        heal_fault["healed_items_before"],
+                        f"{phase_ctx} ec_heal_fault.healed_items_before",
+                        chaos_failures,
+                    )
+                    h_after = _finite_float(
+                        heal_fault["healed_items_after"],
+                        f"{phase_ctx} ec_heal_fault.healed_items_after",
+                        chaos_failures,
+                    )
+                    if h_before is not None and h_after is not None:
+                        if h_after < h_before:
+                            chaos_failures.append(
+                                f"{phase_ctx}: EC heal healed_items regressed ({h_before} -> {h_after})"
+                            )
+                            raw_healed_delta = 0
+                        else:
+                            raw_healed_delta = h_after - h_before
+                if raw_healed_delta is None:
+                    raw_healed_delta = heal_fault.get("active_heal_ops", 0)
+                healed_delta_f = _finite_float(
+                    raw_healed_delta, f"{phase_ctx} ec_heal_fault.healed_items_delta", chaos_failures
+                )
+                if healed_delta_f is not None:
+                    healed_delta = int(healed_delta_f)
+                    ec_heal_total_healed_delta += healed_delta
+                    if healed_delta <= 0:
+                        chaos_failures.append(
+                            f"{phase_ctx}: vacuous-chaos: active EC Heal healed 0 items during degraded-pool fault"
+                        )
+
+                heal_err_f = _finite_float(
+                    heal_fault.get("heal_errors", 0), f"{phase_ctx} ec_heal_fault.heal_errors", chaos_failures
+                )
+                if heal_err_f is not None and int(heal_err_f) > 0:
+                    chaos_failures.append(
+                        f"{phase_ctx}: EC Heal recorded {int(heal_err_f)} unrecoverable heal error(s)"
+                    )
+
+                if heal_fault.get("fault_recovered") is not True:
+                    chaos_failures.append(
+                        f"{phase_ctx}: degraded-pool fault was not confirmed recovered (fault_recovered={heal_fault.get('fault_recovered')!r})"
+                    )
+
+    # Check foreground stall ceiling globally across observed phases
+    if mode_b_phase_count > 0 and mode_b_stall_observed and max_observed_stall_secs > effective_max_stall:
+        latency_stall_failures.append(
+            f"foreground I/O stalled for {max_observed_stall_secs:.2f}s > max_stall_secs {effective_max_stall:.2f}s"
+        )
+
+    # Verify all 4 foreground S3 operations (PUT, GET, HEAD, LIST) were measured in both modes
+    for req_mode in ("A", "B"):
+        missing_methods = [m for m in CHAOS_REQUIRED_FOREGROUND_METHODS if m not in methods_seen_by_mode[req_mode]]
+        if missing_methods:
+            throughput_failures.append(
+                f"Mode {req_mode} missing required foreground S3 workload(s): {', '.join(missing_methods)}"
+            )
+
+    all_keys = sorted(set(by_mode_workloads["A"]) | set(by_mode_workloads["B"]))
+    if not all_keys:
+        throughput_failures.append("no foreground workload measurements recorded across chaos-degraded ABBA phases")
+
+    comparisons: dict[str, dict[str, Any]] = {}
+    mode_b_summary: dict[str, dict[str, Any]] = {}
+    for key in all_keys:
+        rows_a = by_mode_workloads["A"].get(key, [])
+        rows_b = by_mode_workloads["B"].get(key, [])
+        if not rows_a or not rows_b:
+            throughput_failures.append(
+                f"workload {key} missing measurements in baseline or chaos-degraded mode (A={len(rows_a)}, B={len(rows_b)})"
+            )
+            continue
+
+        def _agg(rows: Sequence[Mapping[str, Any]]) -> dict[str, float]:
+            n = float(len(rows))
+            return {
+                "throughput": sum(_throughput_value(r, [], key) or 0.0 for r in rows) / n,
+                "ops_per_sec": sum(float(r.get("ops_per_sec", 0.0)) for r in rows) / n,
+                "p50_ms": sum(float(r["latency_ms"]["p50"]) for r in rows) / n,
+                "p90_ms": sum(float(r["latency_ms"]["p90"]) for r in rows) / n,
+                "p95_ms": sum(float(r["latency_ms"]["p95"]) for r in rows) / n,
+                "p99_ms": sum(float(r["latency_ms"]["p99"]) for r in rows) / n,
+                "p999_ms": sum(float(r["latency_ms"]["p999"]) for r in rows) / n,
+            }
+
+        agg_a, agg_b = _agg(rows_a), _agg(rows_b)
+        mode_b_summary[key] = agg_b
+        if agg_a["throughput"] <= 0 or agg_a["p99_ms"] <= 0 or agg_a["p999_ms"] <= 0:
+            throughput_failures.append(f"Mode A baseline for {key} has non-positive throughput or latency")
+            continue
+
+        tput_ratio = agg_b["throughput"] / agg_a["throughput"]
+        p95_ratio = agg_b["p95_ms"] / agg_a["p95_ms"] if agg_a["p95_ms"] > 0 else 1.0
+        p99_ratio = agg_b["p99_ms"] / agg_a["p99_ms"]
+        p999_ratio = agg_b["p999_ms"] / agg_a["p999_ms"]
+
+        if tput_ratio < limits.min_tput_ratio_c_over_a:
+            throughput_failures.append(
+                f"{key}: chaos-degraded/baseline throughput ratio {tput_ratio:.3f} < "
+                f"{limits.min_tput_ratio_c_over_a:.2f} (hard gate)"
+            )
+        elif tput_ratio < limits.warn_tput_ratio_c_over_a:
+            warnings.append(
+                f"{key}: chaos-degraded/baseline throughput ratio {tput_ratio:.3f} below warning threshold "
+                f"{limits.warn_tput_ratio_c_over_a:.2f}"
+            )
+        if p95_ratio > max_p95:
+            latency_stall_failures.append(
+                f"{key}: chaos-degraded/baseline P95 ratio {p95_ratio:.3f}x > {max_p95:.2f}x ({media_norm})"
+            )
+        if p99_ratio > max_p99:
+            latency_stall_failures.append(
+                f"{key}: chaos-degraded/baseline P99 ratio {p99_ratio:.3f}x > {max_p99:.2f}x ({media_norm})"
+            )
+        if p999_ratio > max_p999:
+            latency_stall_failures.append(
+                f"{key}: chaos-degraded/baseline P99.9 ratio {p999_ratio:.3f}x > {max_p999:.2f}x ({media_norm})"
+            )
+
+        comparisons[key] = {
+            "mode_a": agg_a,
+            "mode_b": agg_b,
+            "ratios": {
+                "tput_b_over_a": tput_ratio,
+                "p95_b_over_a": p95_ratio,
+                "p99_b_over_a": p99_ratio,
+                "p999_b_over_a": p999_ratio,
+            },
+        }
+
+    if mode_b_phase_count == 0:
+        chaos_failures.append("vacuous-chaos: zero Mode B chaos-degraded phases observed")
+
+    historical_report = None
+    if historical_baseline is not None:
+        historical_report = compare_historical_baseline(
+            mode_b_summary,
+            historical_baseline,
+            max_tput_drop=limits.max_historical_tput_drop,
+            max_p99_ratio=limits.max_historical_p99_ratio,
+        )
+        throughput_failures.extend(historical_report["failures"])
+
+    all_failures = throughput_failures + latency_stall_failures + chaos_failures
+    return {
+        "gate": "perf.chaos-degraded-foreground-abba",
+        "media": media_norm,
+        "thresholds": {**limits.to_dict(), "effective_max_stall_secs": effective_max_stall},
+        "passed": not all_failures,
+        "warnings": warnings,
+        "failures": all_failures,
+        "assertion_groups": {
+            "throughput_and_errors": {"passed": not throughput_failures, "failures": throughput_failures},
+            "tail_latency_and_stalls": {"passed": not latency_stall_failures, "failures": latency_stall_failures},
+            "concurrent_chaos_anti_vacuity": {"passed": not chaos_failures, "failures": chaos_failures},
+        },
+        "comparisons": comparisons,
+        "stall_summary": {
+            "max_observed_stall_secs": max_observed_stall_secs,
+            "max_stall_secs_limit": effective_max_stall,
+            "stall_telemetry_present": mode_b_stall_observed,
+        },
+        "chaos_anti_vacuity": {
+            "passed": not chaos_failures,
+            "mode_b_phases": mode_b_phase_count,
+            "scanner_objects_scanned_delta": scanner_objects_delta_total,
+            "scanner_active_ops_delta": scanner_active_ops_total,
+            "admin_poll_min_concurrency": admin_poll_min_concurrency,
+            "admin_poll_requests_completed": admin_poll_total_requests,
+            "admin_poll_error_count": admin_poll_total_errors,
+            "ec_heal_fault_phases": ec_heal_fault_phases,
+            "ec_heal_healed_items_delta": ec_heal_total_healed_delta,
+        },
+        "disk_io_budgets": scanner_disk_checks,
+        "historical_comparison": historical_report,
+    }

@@ -13,7 +13,7 @@ import re
 import subprocess
 from typing import Any, Mapping, Sequence
 
-SUPPORTED_METHODS: tuple[str, ...] = ("put", "get", "mixed", "list")
+SUPPORTED_METHODS: tuple[str, ...] = ("put", "get", "head", "stat", "mixed", "list")
 DEFAULT_OBJECT_SIZES: tuple[str, ...] = ("4KiB", "256KiB", "4MiB")
 DEFAULT_MIXED_WEIGHTS: tuple[int, int, int, int] = (45, 35, 10, 10)  # GET, PUT, STAT, DELETE
 
@@ -240,6 +240,7 @@ def build_warp_command(
     op = method.strip().lower()
     if op not in SUPPORTED_METHODS:
         raise ValueError(f"unsupported warp method: {method!r}")
+    warp_op = "stat" if op == "head" else op
     host_str = hosts if isinstance(hosts, str) else ",".join(hosts)
     if not host_str.strip():
         raise ValueError("warp requires at least one host")
@@ -249,7 +250,7 @@ def build_warp_command(
 
     cmd = [
         warp_bin,
-        op,
+        warp_op,
         "--host",
         host_str,
         "--bucket",
@@ -266,11 +267,11 @@ def build_warp_command(
     if json_output:
         cmd.append("--json")
 
-    if op in {"put", "get", "mixed"}:
+    if warp_op in {"put", "get", "mixed"}:
         cmd.extend(["--obj.size", object_size])
-    if op in {"get", "mixed", "list"}:
+    if warp_op in {"get", "stat", "mixed", "list"}:
         cmd.extend(["--objects", str(objects)])
-    if op == "mixed":
+    if warp_op == "mixed":
         get_w, put_w, stat_w, del_w = mixed_weights
         if get_w + put_w + stat_w + del_w != 100:
             raise ValueError(f"mixed weights must sum to 100; got {mixed_weights}")
@@ -286,7 +287,7 @@ def build_warp_command(
                 str(del_w),
             ]
         )
-    if op == "list":
+    if warp_op == "list":
         cmd.extend(["--max-objects", str(list_max_keys)])
     cmd.extend(str(item) for item in extra_args)
     return cmd
