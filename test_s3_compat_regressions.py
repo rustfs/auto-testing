@@ -116,6 +116,17 @@ def _make_handler(state: _MockS3State):
             origins = self.headers.get_all("Origin", [])
             methods = self.headers.get_all("Access-Control-Request-Method", [])
             fields = self.headers.get_all("Access-Control-Request-Headers", [])
+            if not origins or not methods:
+                if state.defect == "cors_empty_error" and not origins and not methods:
+                    self._send(400)
+                    return
+                code = "BadRequest"
+                if state.defect == "cors_missing_method_code" and origins:
+                    code = "AccessForbidden"
+                request_id = "req-2" if state.defect == "cors_missing_origin_id" and methods else "req-1"
+                body = f"<Error><Code>{code}</Code><RequestId>{request_id}</RequestId></Error>".encode()
+                self._send(400, body, {"x-amz-request-id": "req-1"})
+                return
             if origins == [origin, origin]:
                 allowed = state.defect == "cors_allow_duplicate_origin"
             elif origins == [origin + " " + origin]:
@@ -1125,6 +1136,9 @@ class S3CompatRegressionsTest(unittest.TestCase):
 
     def test_s3c_1416_preflight_failures(self):
         for defect, expected in [
+            ("cors_empty_error", "headerless preflight: invalid XML"),
+            ("cors_missing_method_code", "missing method preflight: expected BadRequest"),
+            ("cors_missing_origin_id", "missing origin preflight: missing or inconsistent request ID"),
             ("cors_reject_wildcard", "wildcard preflight"),
             ("cors_lowercase_echo", "preflight echo"),
             ("cors_allow_mixed", "mixed preflight"),

@@ -840,6 +840,9 @@ def _check_cors_preflights(client: SigV4Client, bucket: str) -> None:
     for label, origins, methods, fields, expected in [
         ("wildcard", [origin], ["PUT"], [names], 200),
         ("blank", [origin], ["PUT"], [""], 200),
+        ("headerless", [], [], [], 400),
+        ("missing origin", [], ["PUT"], [], 400),
+        ("missing method", [origin], [], [], 400),
         ("duplicate origin", [origin, origin], ["PUT"], [names], 403),
         ("duplicate method", [origin], ["PUT", "PUT"], [names], 403),
         ("invalid origin", [origin + " " + origin], ["PUT"], [names], 403),
@@ -875,8 +878,9 @@ def _check_cors_preflights(client: SigV4Client, bucket: str) -> None:
                 error = ET.fromstring(body)
             except ET.ParseError as exc:
                 raise CaseFailed(f"{label} preflight: invalid XML") from exc
-            if error.tag.split("}")[-1] != "Error" or error.findtext("{*}Code") != "AccessForbidden":
-                raise CaseFailed(f"{label} preflight: expected AccessForbidden")
+            expected_code = "BadRequest" if expected == 400 else "AccessForbidden"
+            if error.tag.split("}")[-1] != "Error" or error.findtext("{*}Code") != expected_code:
+                raise CaseFailed(f"{label} preflight: expected {expected_code}")
             request_id = error.findtext("{*}RequestId")
             if not request_id or response.headers.get_all("x-amz-request-id") != [request_id]:
                 raise CaseFailed(f"{label} preflight: missing or inconsistent request ID")
