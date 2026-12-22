@@ -500,15 +500,187 @@ class RunnerTests(unittest.TestCase):
         self.assertFalse(probe.passed)
 
     @staticmethod
-    def snapshot_estimate_client(snapshot_value, account_value, paths):
+    def snapshot_estimate_client(snapshot_value, account_value, paths, info_value=None):
         def admin(path="/rustfs/admin/v3/datausageinfo", endpoint_index=0):
             paths.append(path)
             if path == "/rustfs/admin/v3/datausageinfo?view=snapshot":
                 return copy.deepcopy(snapshot_value)
             if path == "/rustfs/admin/v3/accountinfo?view=snapshot":
                 return copy.deepcopy(account_value)
+            if path == "/rustfs/admin/v3/info" and info_value is not None:
+                return copy.deepcopy(info_value)
             raise AssertionError(path)
         return SimpleNamespace(admin=admin)
+
+    @staticmethod
+    def unmeasured_snapshot_payloads(objects=25, size=250, completed_secs=1800000001,
+                                    completed_nanos=500000000, updated_at=1800000001500,
+                                    in_flight_reset=False):
+        completed_ms = completed_secs * 1000 + completed_nanos // 1_000_000
+        snapshot_value = {
+            "usage_snapshot_complete": False,
+            "usage_snapshot_converged": False,
+            "snapshot_view": True,
+            "buckets_usage": {},
+            "observed_buckets": {
+                "bucket": {
+                    "objects": objects,
+                    "size": size,
+                    "completed_at": {"secs_since_epoch": completed_secs, "nanos_since_epoch": completed_nanos},
+                }
+            },
+        }
+        if in_flight_reset:
+            progress = {
+                "stage": "scanning",
+                "updated_at": updated_at,
+                "objects": max(0, objects // 5),
+                "size": max(0, size // 5),
+                "sources_observed": 1,
+                "sources_total": 2,
+                "partial": True,
+                "converged": False,
+            }
+            initial_scan = True
+        else:
+            progress = None
+            initial_scan = False
+        account_row = {
+            "name": "bucket",
+            "initial_scan": initial_scan,
+            "observed_usage": {
+                "objects": objects,
+                "size": size,
+                "completed_at": completed_ms,
+            },
+        }
+        if progress is not None:
+            account_row["scan_progress"] = progress
+        account_value = {"buckets": [account_row]}
+        info_value = {
+            "objects": {"count": 0, "error": "data usage snapshot unavailable"},
+            "usage": {"size": 0, "error": "data usage snapshot unavailable"},
+        }
+        return snapshot_value, account_value, info_value
+
+    def test_unmeasured_snapshot_estimate_validates_user_facing_api_triad(self):
+        snapshot_value, account_value, info_value = self.unmeasured_snapshot_payloads()
+        paths = []
+        probe = PublicProbe(self.snapshot_estimate_client(snapshot_value, account_value, paths, info_value),
+                            Mock(), Mock(), options())
+        result = probe.unmeasured_snapshot_estimate("bucket", check_server_info=True)
+        self.assertEqual(result["observed"], {"objects": 25, "size": 250, "completed_at_ms": 1800000001500})
+        self.assertEqual(result["account_observed"]["objects"], 25)
+        self.assertEqual(result["server_info"]["objects"]["error"], "data usage snapshot unavailable")
+        self.assertEqual(paths, ["/rustfs/admin/v3/datausageinfo?view=snapshot",
+                                 "/rustfs/admin/v3/accountinfo?view=snapshot",
+                                 "/rustfs/admin/v3/info"])
+
+        # Retained observed_usage stays valid even while the next cycle's live
+        # initial_scan_progress resets to partial/scanning (#10810 additive contract).
+        snap_reset, acct_reset, info_reset = self.unmeasured_snapshot_payloads(in_flight_reset=True)
+        probe = PublicProbe(self.snapshot_estimate_client(snap_reset, acct_reset, [], info_reset),
+                            Mock(), Mock(), options())
+        reset_res = probe.unmeasured_snapshot_estimate("bucket", check_server_info=True)
+        self.assertEqual(reset_res["account_observed"]["objects"], 25)
+        self.assertEqual(reset_res["account_progress"]["stage"], "scanning")
+
+        # Certified/carried bucket beside an uncertified observed bucket still keeps /info fail-closed.
+        snapshot_value["buckets_usage"]["certified-bucket"] = {
+            "objects_count": 3, "size": 30, "usage_value_state": "certified",
+            "usage_certification": certificate(4)}
+        account_value["buckets"].append({
+            "name": "certified-bucket", "objects": 3, "size": 30, "usage_value_state": "certified",
+            "usage_updated_at": 1800000000000, "initial_scan": False})
+        probe = PublicProbe(self.snapshot_estimate_client(snapshot_value, account_value, [], info_value),
+                            Mock(), Mock(), options())
+        self.assertIsNotNone(probe.unmeasured_snapshot_estimate("bucket", check_server_info=True))
+
+        # Full-set non-partial superseded observations are also legally surfaced on /info (admin_server_info.rs).
+        full_info = {"objects": {"count": 28, "error": None}, "usage": {"size": 280, "error": None}}
+        probe = PublicProbe(self.snapshot_estimate_client(snapshot_value, account_value, [], full_info),
+                            Mock(), Mock(), options())
+        full_res = probe.unmeasured_snapshot_estimate("bucket", check_server_info=True)
+        self.assertEqual(full_res["server_info"]["objects"]["count"], 28)
+
+    def test_unmeasured_snapshot_estimate_preserves_cross_cycle_non_regression_and_shrinkage(self):
+        c1_snap, c1_acct, c1_info = self.unmeasured_snapshot_payloads(
+            objects=25, size=250, completed_secs=1800000001, completed_nanos=500000000, updated_at=1800000001500)
+        # Subsequent cycle after deletions shrinks observed objects/size while retaining observed_usage during live scan.
+        c2_snap, c2_acct, c2_info = self.unmeasured_snapshot_payloads(
+            objects=10, size=100, completed_secs=1800000003, completed_nanos=0, updated_at=1800000003500,
+            in_flight_reset=True)
+        # Even deleting to empty (0/0) converges cleanly without dropping observed_usage.
+        c3_snap, c3_acct, c3_info = self.unmeasured_snapshot_payloads(
+            objects=0, size=0, completed_secs=1800000005, completed_nanos=0, updated_at=1800000005200)
+        frames = iter([(c1_snap, c1_acct, c1_info), (c2_snap, c2_acct, c2_info), (c3_snap, c3_acct, c3_info)])
+        current = {}
+
+        def admin(path="/rustfs/admin/v3/datausageinfo", endpoint_index=0):
+            if path == "/rustfs/admin/v3/datausageinfo?view=snapshot":
+                current["snap"], current["acct"], current["info"] = next(frames)
+                return copy.deepcopy(current["snap"])
+            if path == "/rustfs/admin/v3/accountinfo?view=snapshot":
+                return copy.deepcopy(current["acct"])
+            if path == "/rustfs/admin/v3/info":
+                return copy.deepcopy(current["info"])
+            raise AssertionError(path)
+
+        probe = PublicProbe(SimpleNamespace(admin=admin), Mock(), Mock(), options())
+        r1 = probe.unmeasured_snapshot_estimate("bucket", check_server_info=True)
+        r2 = probe.unmeasured_snapshot_estimate("bucket", check_server_info=True)
+        r3 = probe.unmeasured_snapshot_estimate("bucket", check_server_info=True)
+        self.assertEqual((r1["observed"]["objects"], r1["observed"]["size"]), (25, 250))
+        self.assertEqual((r2["observed"]["objects"], r2["observed"]["size"]), (10, 100))
+        self.assertEqual((r3["observed"]["objects"], r3["observed"]["size"]), (0, 0))
+
+    def test_unmeasured_snapshot_estimate_rejects_contract_violations(self):
+        cases = {
+            "missing_snapshot_view": (lambda s, a, i: s.pop("snapshot_view"), False, "UNSUPPORTED"),
+            "disabled_snapshot_view": (lambda s, a, i: s.update(snapshot_view=False), False, "FAIL"),
+            "uncertified_row_in_buckets_usage": (lambda s, a, i: s["buckets_usage"].update(
+                bucket={"objects_count": 25, "size": 250, "usage_value_state": "observed", "usage_certification": None}), False, "FAIL"),
+            "missing_account_observed_usage": (lambda s, a, i: a["buckets"][0].pop("observed_usage"), False, "FAIL"),
+            "observed_usage_time_backwards": (lambda s, a, i: a["buckets"][0]["observed_usage"].update(completed_at=1800000001499), False, "FAIL"),
+            "initial_scan_without_progress": (lambda s, a, i: a["buckets"][0].update(initial_scan=True), False, "FAIL"),
+            "invalid_progress_stage": (lambda s, a, i: a["buckets"][0].update(scan_progress={"stage": "bogus", "objects": 1, "size": 1, "updated_at": 1800000001500}), False, "FAIL"),
+            "completed_progress_still_partial": (lambda s, a, i: a["buckets"][0].update(scan_progress={
+                "stage": "completed", "updated_at": 1800000001500, "objects": 25, "size": 250,
+                "sources_observed": 2, "sources_total": 2, "partial": True, "converged": True}), False, "FAIL"),
+            "leaked_top_level_objects": (lambda s, a, i: a["buckets"][0].update(objects=25), False, "FAIL"),
+            "leaked_top_level_size": (lambda s, a, i: a["buckets"][0].update(size=250), False, "FAIL"),
+            "leaked_usage_value_state_observed": (lambda s, a, i: a["buckets"][0].update(usage_value_state="observed"), False, "FAIL"),
+            "leaked_usage_updated_at": (lambda s, a, i: a["buckets"][0].update(usage_updated_at=1800000001500), False, "FAIL"),
+            "info_mixed_objects_error_state": (lambda s, a, i: i["objects"].update(count=25, error=None), True, "FAIL"),
+            "info_mixed_usage_error_state": (lambda s, a, i: i["usage"].update(size=250, error=None), True, "FAIL"),
+            "info_regressed_zero_totals": (lambda s, a, i: (i["objects"].update(count=0, error=None), i["usage"].update(size=0, error=None)), True, "FAIL"),
+        }
+        for name, (mutate, check_info, verdict) in cases.items():
+            with self.subTest(name=name):
+                snapshot_value, account_value, info_value = self.unmeasured_snapshot_payloads()
+                mutate(snapshot_value, account_value, info_value)
+                probe = PublicProbe(self.snapshot_estimate_client(snapshot_value, account_value, [], info_value),
+                                    Mock(), Mock(), options())
+                with self.assertRaises(ProbeError) as error:
+                    probe.unmeasured_snapshot_estimate("bucket", check_server_info=check_info)
+                self.assertEqual(error.exception.verdict, verdict, name)
+
+    def test_unmeasured_snapshot_estimate_returns_none_when_certified_or_absent(self):
+        snapshot_value, account_value, info_value = self.unmeasured_snapshot_payloads()
+        for certified_row in (True, False):
+            with self.subTest(certified_row=certified_row):
+                snap = copy.deepcopy(snapshot_value)
+                if certified_row:
+                    snap["buckets_usage"]["bucket"] = {
+                        "objects_count": 25, "size": 250, "usage_value_state": "certified",
+                        "usage_certification": certificate(4)}
+                else:
+                    snap["observed_buckets"] = {}
+                paths = []
+                probe = PublicProbe(self.snapshot_estimate_client(snap, account_value, paths, info_value),
+                                    Mock(), Mock(), options())
+                self.assertIsNone(probe.unmeasured_snapshot_estimate("bucket", check_server_info=True))
+                self.assertEqual(paths, ["/rustfs/admin/v3/datausageinfo?view=snapshot"])
 
     @staticmethod
     def snapshot_estimate_payloads():
