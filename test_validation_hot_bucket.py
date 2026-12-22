@@ -7,7 +7,7 @@ from types import SimpleNamespace
 import unittest
 from unittest.mock import Mock, patch
 
-from scripts.validation_scanner_usage import hot_bucket as probe
+from scripts.validation_scanner_usage import hot_bucket as probe, hot_bucket_controls as controls
 from scripts.validation_scanner_usage.client import ProbeError
 
 
@@ -119,6 +119,89 @@ class HotBucketTests(unittest.TestCase):
         self.assertEqual(self.report["first_mismatch"]["observed"]["objects"], COUNT)
         self.assertEqual(self.report["distinct_cycles"], 2)
         self.assertEqual(self.report["quiet_certificate"]["cycle"], 3)
+
+    def test_red_green_red_controls_reject_only_the_intended_failure(self):
+        for phase in ("baseline", "candidate", "mutant"):
+            with self.subTest(phase=phase):
+                self.report = {}
+                first, second = live(1), live(2)
+                # Progress first exceeds, then drops below the retained estimate.
+                first[1]["scan_progress"]["objects"] = COUNT + 1
+                if phase == "baseline":
+                    for _, row in (first, second):
+                        del row["observed_usage"]
+                if phase == "mutant":
+                    self.assertEqual(controls.drop_on_reset({"buckets": [first[1], second[1]]}), 1)
+                    self.assertIn("observed_usage", first[1])
+                try:
+                    self.exercise(first, second, quiet())
+                    self.report.update(verdict="PASS")
+                    code = 0
+                except ProbeError as exc:
+                    self.report.update(verdict=exc.verdict, reason=str(exc))
+                    code = 1
+                self.report.update(cleanup="PASS")
+                self.assertTrue(controls.accepted(phase, code, self.report))
+                self.assertFalse(controls.accepted(phase, code, dict(self.report, cleanup="FAILED")))
+                self.assertFalse(controls.accepted(phase, code, dict(self.report, quiet_certificate=None)))
+                self.assertFalse(controls.accepted(phase, 1, dict(self.report, verdict="FAIL", reason="timeout")))
+                self.assertFalse(controls.accepted(phase, 1 - code, self.report))
+
+    def test_controls_cli_mutates_only_third_trial_and_writes_evidence(self):
+        def local(options, report):
+            clock, store = Clock(), Store()
+            report.update(binary_sha256=options.binary.name, cleanup="PASS")
+            options.size = SIZE
+            options.write_interval = options.poll_interval = 1
+
+            def exchange(method, path, *_):
+                self.assertEqual(method, "GET")
+                snapshot, row = quiet() if store.stopped else live(int(clock.now) + 1)
+                if options.binary.name == "old":
+                    row.pop("observed_usage", None)
+                if path == probe.USAGE:
+                    return snapshot
+                self.assertEqual(path, probe.ACCOUNT)
+                return {"buckets": [row]}
+
+            auth = {"RUSTFS_ACCESS_KEY": "example", "RUSTFS_SECRET_KEY": "fixture"}
+            with patch.object(probe, "time", clock), patch.object(probe.Client, "_admin", side_effect=exchange):
+                probe.exercise(options, store, TARGET[1], report, auth)
+
+        with TemporaryDirectory() as temp, patch.object(probe, "run_local", side_effect=local), \
+                patch.object(probe.signal, "signal"), patch("builtins.print"):
+            path = Path(temp) / "controls"
+            self.assertEqual(controls.main(["--baseline", "old", "--candidate", "new", "--results", str(path)]), 0)
+            phases = json.loads((path / "controls.json").read_text())
+            self.assertEqual([phase["verdict"] for phase in phases.values()], ["FAIL", "PASS", "FAIL"])
+            self.assertEqual([phase["response_mutations"] for phase in phases.values()], [0, 0, 2])
+            self.assertTrue(all(phase["accepted"] for phase in phases.values()))
+            # An unchanged old binary cannot pass as the candidate.
+            failed = Path(temp) / "failed"
+            self.assertEqual(controls.main(["--baseline", "old", "--candidate", "old", "--results", str(failed)]), 1)
+            self.assertFalse((failed / "mutant").exists())
+
+    def test_single_bad_refresh_cannot_be_hidden_by_exact_quiet_recovery(self):
+        for change in ("objects", "size", "completed_at", "progress", "bool"):
+            with self.subTest(change=change):
+                second = live(2)
+                row = second[1]
+                if change == "progress":
+                    row["observed_usage"]["objects"] = row["scan_progress"]["objects"]
+                elif change == "bool":
+                    row["observed_usage"]["objects"] = True
+                else:
+                    row["observed_usage"][change] -= 1
+                with self.assertRaisesRegex(ProbeError, "AccountInfo lost"):
+                    self.exercise(live(1), second, quiet())
+                self.assertEqual(self.report["first_mismatch"]["cycle"], 2)
+                self.assertEqual(self.report["quiet_certificate"]["cycle"], 3)
+
+    def test_quiet_measurement_cannot_double_count_earlier_estimate(self):
+        snapshot, row = quiet()
+        snapshot["objects_total_size"] += COUNT * SIZE
+        with self.assertRaisesRegex(ProbeError, "leaked into certified totals"):
+            self.exercise(live(1), live(2), (snapshot, row))
 
     def test_completed_observation_must_not_disappear_or_regress(self):
         for case in ("missing", "time", "count"):

@@ -335,6 +335,38 @@ The isolated loopback fixture seeds 2,048 keys and a one-object control with sca
 
 A passing run needs a measured cold control, two different completed cycles in one epoch, newer completion times and intervening acknowledged appends. The runner brackets AccountInfo with two DataUsageInfo reads to discard pairs straddling a publication. It checks count and byte bounds, excludes observations from totals, stops writes, paginates the entire S3 inventory and verifies the exact quiet measurement on both routes. `--require-reset` additionally requires a later partial progress sample smaller than a retained observation. Without it, API coverage alone cannot establish that the displayed counter would have dropped.
 
+### Paired regression controls
+
+Use the **same** smoke probe against a trusted 1.1.0 baseline and a local candidate. Both paths must point to executable binaries. This runs three isolated trials, each with a new directory and fresh credentials. No cloud services are needed.
+
+```bash
+python3 -B -m scripts.validation_scanner_usage.hot_bucket_controls \
+  --baseline "$OLD_RUSTFS_BIN" --candidate "$RUSTFS_BIN" \
+  --results "$RUN_DIR/controls"
+```
+
+The command succeeds only on a specific baseline failure, a candidate pass and a failure when the candidate response loses `observed_usage` at the next smaller partial sample. The third trial changes only the in-memory AccountInfo response after the original HTTP exchange has been logged. Inspect `controls.json` for the mutation count, binary hashes and accepted phases. In each phase inspect `result.json` for the effective sample. A timeout, missing reset, missing quiet certificate or incomplete cleanup cannot stand in for detecting the bug. The command exits early on an unexpected result. An ordinary unmodified smoke run still returns failure on the old server.
+
+For the display selector, use Node.js 22.13+ and two trusted local Console checkouts. This invokes their real usage helpers on identical rows. It checks the old partial fallback, the corrected result, measured totals and the effect of removing the estimate only on reset. A newer complete estimate can legitimately decrease after deletion, including to zero.
+
+```bash
+node scripts/validation_scanner_usage/check_display_controls.mjs \
+  "$OLD_CONSOLE/lib/account-bucket-usage.js" "$CONSOLE/lib/account-bucket-usage.js"
+```
+
+| Invariant | Evidence here | Negative control |
+| --- | --- | --- |
+| INV-01 | Two distinct completed cycles under new writes | Repeated publication or no intervening append |
+| INV-02 | Verified complete traversal before first certification | Remove the observation while pending |
+| INV-03 | Retained estimate through a smaller live sample | Drop it on that refresh only |
+| INV-04 | Same observation and time on both Admin routes | Alter count, bytes or completion time independently |
+| INV-05 | Real display helper and opt-in Playwright rendering | Restore the partial fallback on reset |
+| INV-06 | Measured rows and totals exclude the estimate | Promote an estimate or double count its bytes |
+| INV-07 | Post-write S3 pagination and exact quiet measurement | Stale hot, control or account value |
+| INV-08 | Covered separately by DST, Jepsen and s3chaos | A restart between seeding and scanning here does not establish fault recovery |
+
+For quota isolation the native runner also validates the ECStore evidence in `USAGE-08-A02`, `USAGE-18-A03` and `USAGE-19-A02`. It requires a companion without a primary to leave the quota baseline empty, repeated Admin and quota reads to remain distinct (250 and 100 bytes in the native fixture), rejected writes of the Admin projection and all nine legacy and durable admission fixtures. A successful test exit and a `PASS` label alone are insufficient. These are separate native tests. The live smoke measures totals and never configures quotas. The single-epoch API check deliberately rejects epoch changes. Use separate recovery workloads for leadership changes and expansion.
+
 ### Separate million-object soak
 
 Run this explicitly on a disposable host. It is excluded from ordinary CI. Reserve disk space and inodes for at least one million object directories, metadata files, checkpoints, extra writes and cleanup. The default 1 KiB body is a logical payload size, not a disk estimate. Account for request, storage and runtime cost before launch.

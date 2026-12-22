@@ -19,6 +19,7 @@ from .hot_bucket_s3 import HotBucketStore
 
 USAGE = "/rustfs/admin/v3/datausageinfo?view=snapshot"
 ACCOUNT = "/rustfs/admin/v3/accountinfo?view=snapshot"
+LOST_OBSERVATION = "AccountInfo lost or changed the completed observation for an unmeasured bucket"
 
 
 def require(ok, message):
@@ -38,6 +39,7 @@ def estimate(row):
 
 
 def account_row(account, bucket):
+    require(isinstance(account, dict), "Malformed account response")
     rows = account.get("buckets")
     require(isinstance(rows, list), "Missing account bucket list")
     found = [r for r in rows if isinstance(r, dict) and r.get("name") == bucket]
@@ -49,6 +51,14 @@ def exact(snapshot, bucket, count, size):
     view = bucket_view(snapshot, bucket)
     return (view["state"] in ("certified", "carried") and view["certificate"] is not None
             and (view["count"], view["size"]) == (count, size) and not view["pending"])
+
+
+def check_totals(snapshot):
+    measured = snapshot["buckets_usage"].values()
+    require(integer(snapshot.get("objects_total_count")) and integer(snapshot.get("objects_total_size"))
+            and snapshot["objects_total_count"] == sum(b["objects_count"] for b in measured)
+            and snapshot["objects_total_size"] == sum(b["size"] for b in measured),
+            "Observation leaked into certified totals")
 
 
 def identity(snapshot):
@@ -113,11 +123,7 @@ class LiveChecks:
             return
         if row is None or not exact(snapshot, cold, 1, self.size):
             return
-        measured = snapshot["buckets_usage"].values()
-        require(integer(snapshot.get("objects_total_count")) and integer(snapshot.get("objects_total_size"))
-                and snapshot["objects_total_count"] == sum(b["objects_count"] for b in measured)
-                and snapshot["objects_total_size"] == sum(b["size"] for b in measured),
-                "Observation leaked into certified totals")
+        check_totals(snapshot)
         value = estimate(snapshot["observed_buckets"][hot])
         require(self.count <= value["objects"] <= self.count + self.store.appended
                 and value["size"] == value["objects"] * self.size,
@@ -217,6 +223,7 @@ def exercise(options, store, endpoint, report, environment=None):
         snapshot = usage_snapshot(client)
         if (exact(snapshot, store.hot, count, size) and exact(snapshot, store.cold, 1, options.size)
                 and store.hot not in snapshot["unmeasured_buckets"]):
+            check_totals(snapshot)
             row = account_row(client.admin(ACCOUNT), store.hot)
             require(row.get("usage_value_state") in ("carried", "certified") and row.get("initial_scan") is False
                     and (row.get("objects"), row.get("size")) == (count, size), "AccountInfo did not settle exactly")
@@ -225,7 +232,7 @@ def exercise(options, store, endpoint, report, environment=None):
         time.sleep(options.poll_interval)
     else:
         raise ProbeError("No exact post-write certificate before deadline", "FAIL")
-    require(live.regression is None, "AccountInfo lost or changed the completed observation for an unmeasured bucket")
+    require(live.regression is None, LOST_OBSERVATION)
 
 
 def seed(options, store, report):
@@ -315,8 +322,8 @@ def interrupted(signum, _frame):
     raise ProbeError("Run interrupted")
 
 
-def main():
-    options = parse_args()
+def main(argv=None):
+    options = parse_args(argv)
     signal.signal(signal.SIGTERM, interrupted)
     options.results.mkdir(parents=True, exist_ok=False, mode=0o700)
     report = {"case": options.case, "seed_objects": options.count, "object_bytes": options.size,
