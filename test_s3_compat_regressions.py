@@ -30,6 +30,7 @@ from scripts import s3_compat_regressions as mod
 class _MockS3State:
     def __init__(self, defect: str | None = None) -> None:
         self.defect = defect
+        self.strict = False
         self.lock = threading.Lock()
         self.buckets: dict[str, dict] = {}
         # objects[bucket][key] = list of dicts (newest last)
@@ -160,6 +161,24 @@ def _make_handler(state: _MockS3State):
             bucket, key, q, _ = self._parse()
             body = self._read_body()
             with state.lock:
+                if state.strict:
+                    credential = q.get("X-Amz-Credential", self.headers.get("Authorization", ""))
+                    if "//s3/aws4_request" in credential and state.defect != "empty_region":
+                        code = "AuthorizationQueryParametersError" if "X-Amz-Credential" in q else "AuthorizationHeaderMalformed"
+                        self._xml_err(400, code)
+                        return
+                    if len(q.get("X-Amz-Content-Sha256", "")) == 44 and state.defect != "base64_query":
+                        self._xml_err(400, "InvalidRequest")
+                        return
+                    if len(self.headers.get("x-amz-content-sha256", "")) == 44 and state.defect != "base64_payload":
+                        self._xml_err(400, "InvalidRequest")
+                        return
+                    if (key.startswith("/") or "//" in key) and state.defect != "folded_path":
+                        self._xml_err(400, "InvalidArgument")
+                        return
+                    if "x-id" in q and ("tagging" in q or self.path.count("x-id=") > 1) and state.defect != "x_id":
+                        self._xml_err(400, "InvalidRequest")
+                        return
                 if bucket == "iceberg" and key.startswith("v1/buckets/"):
                     self._send(200)
                     return
@@ -252,6 +271,9 @@ def _make_handler(state: _MockS3State):
                         self._xml_err(412, "PreconditionFailed")
                         return
                     src_b, src_k = copy_src.lstrip("/").split("/", 1)
+                    src_k = urllib.parse.unquote(src_k)
+                    if state.defect == "double_decode_copy":
+                        src_k = urllib.parse.unquote(src_k)
                     src_hist = state.objects.get(src_b, {}).get(src_k, [])
                     if not src_hist:
                         self._xml_err(404, "NoSuchKey")
@@ -294,6 +316,11 @@ def _make_handler(state: _MockS3State):
             bucket, key, q, _ = self._parse()
             body = self._read_body()
             with state.lock:
+                if state.strict and "delete" in q and b"<Key>/a/b</Key>" in body:
+                    if state.defect == "delete_alias":
+                        state.objects[bucket].pop("a/b", None)
+                    self._xml_err(400, "InvalidArgument")
+                    return
                 # DeleteObjects
                 if not key and "delete" in q:
                     root = ET.fromstring(body)
@@ -345,9 +372,14 @@ def _make_handler(state: _MockS3State):
                     host = self.headers.get("Host", "127.0.0.1")
                     loc = f"http://{host}/{bucket}/{encoded_key}"
                     resp_xml = f"<PostResponse><Location>{loc}</Location><Bucket>{bucket}</Bucket><Key>{key_name}</Key></PostResponse>".encode()
-                    payload = body.rsplit(b"\r\n\r\n", 1)[1].split(b"\r\n--", 1)[0]
+                    file_part = body.split(b'name="file"; filename="file.txt"', 1)[1]
+                    payload = file_part.split(b"\r\n\r\n", 1)[1].rsplit(b"\r\n--", 1)[0]
                     etag = f'"{hashlib.md5(payload).hexdigest()}"'
                     vid = state.next_id("v") if state.buckets[bucket]["versioning"] else "null"
+                    if not payload and state.defect == "post_empty_reuses_version":
+                        vid = state.objects[bucket][key_name][-1]["version_id"]
+                    if not payload and state.defect == "post_empty_keeps_old_bytes":
+                        payload = state.objects[bucket][key_name][-1]["body"]
                     if state.defect == "post_null_version":
                         vid = "null"
                     if state.defect == "post_wrong_payload":
@@ -1012,8 +1044,9 @@ class _QuietHTTPServer(ThreadingHTTPServer):
 
 
 class S3CompatRegressionsTest(unittest.TestCase):
-    def _run_with_stub(self, case_id: str, defect: str | None = None):
+    def _run_with_stub(self, case_id: str, defect: str | None = None, *, strict: bool = False):
         state = _MockS3State(defect=defect)
+        state.strict = strict
         server = _QuietHTTPServer(("127.0.0.1", 0), _make_handler(state))
         thread = threading.Thread(target=server.serve_forever, daemon=True)
         thread.start()
@@ -1028,6 +1061,7 @@ class S3CompatRegressionsTest(unittest.TestCase):
                 xl_meta_header_bytes=128,
                 mpu_part1_bytes=4096,
                 table_list_keys=3,
+                strict_checks=frozenset({"paths", "region", "payload-sha256"}) if strict else frozenset(),
             )
             _, fn = mod.CASES[case_id]
             return fn(ctx)
@@ -1035,6 +1069,18 @@ class S3CompatRegressionsTest(unittest.TestCase):
             server.shutdown()
             server.server_close()
             thread.join(timeout=2)
+
+    def test_strict_compatibility_checks(self):
+        for case, defects in [
+            ("S3C-1409", ["empty_region"]),
+            ("S3C-1411", ["folded_path", "x_id", "delete_alias", "double_decode_copy"]),
+            ("S3C-1412", ["base64_payload", "base64_query"]),
+        ]:
+            with self.subTest(case=case):
+                self._run_with_stub(case, strict=True)
+            for defect in defects:
+                with self.subTest(case=case, defect=defect), self.assertRaises(mod.CaseFailed):
+                    self._run_with_stub(case, defect, strict=True)
 
     def test_all_regression_cases_pass_against_compliant_stub(self):
         for cid in mod.CASES:
@@ -1196,6 +1242,8 @@ class S3CompatRegressionsTest(unittest.TestCase):
             ("S3C-1415", "list_parts_premature_end"),
             ("S3C-1415", "list_uploads_unencoded"),
             ("S3C-1415", "post_location_space"),
+            ("S3C-1415", "post_empty_keeps_old_bytes"),
+            ("S3C-1415", "post_empty_reuses_version"),
             ("S3C-1416", "cors_missing_vary_origin"),
             ("S3C-1416", "bad_date_returns_500"),
             ("S3C-1417", "missing_location_header"),
