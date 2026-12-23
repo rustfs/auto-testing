@@ -24,6 +24,10 @@
 #
 set -Eeuo pipefail
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+if [[ -n "${RUSTFS_S3_STRICT_CHECKS:-}" ]]; then
+  RUSTFS_S3_STRICT_CHECKS="$(python3 "${SCRIPT_DIR}/scripts/lib/s3_strict_checks.py")" || exit 1
+  export RUSTFS_S3_STRICT_CHECKS
+fi
 
 # Per-run temp dir (shared runners may leave stale /tmp files owned by other users)
 TEST_TMP="$(mktemp -d "${TMPDIR:-/tmp}/rustfs-test.XXXXXX")"
@@ -194,6 +198,9 @@ wait_service_active() {
 
 rustfs_config_body() {
   local volumes="$1"
+  if [[ -n "${RUSTFS_S3_STRICT_CHECKS:-}" ]]; then
+    printf 'RUSTFS_S3_STRICT_CHECKS=%s\n' "$RUSTFS_S3_STRICT_CHECKS"
+  fi
   cat <<EOF
 RUSTFS_ACCESS_KEY=${ACCESS_KEY}
 RUSTFS_SECRET_KEY=${SECRET_KEY}
@@ -1102,7 +1109,7 @@ S3_COMPAT_REGRESSION_ENTRIES=(
 
 s3_compat_regression_case() {
   RUSTFS_ACCESS_KEY="${ACCESS_KEY}" RUSTFS_SECRET_KEY="${SECRET_KEY}" AWS_DEFAULT_REGION="${REGION}" \
-    python3 "${SCRIPT_DIR}/scripts/s3_compat_regressions.py" --endpoint "${ENDPOINT}" --case "$1"
+    python3 "${SCRIPT_DIR}/scripts/s3_compat_regressions.py" --endpoint "${ENDPOINT}" --case "$1" --verify-rustfs-defaults
 }
 
 test_s3c1408() { s3_compat_regression_case S3C-1408; }
@@ -2773,16 +2780,17 @@ test_s3c704() {
     || { echo "lifecycle rule mismatch: ${AWS_OUT}"; return 1; }
 
   local previous="${AWS_OUT}" code
-  _s3c704_put_rule() {
-    local id="$1" filter="$2" expiration="$3" md5
-    printf '<LifecycleConfiguration><Rule><ID>%s</ID><Status>Enabled</Status>%s<Expiration>%s</Expiration></Rule></LifecycleConfiguration>' \
-      "${id}" "${filter}" "${expiration}" > "${TEST_TMP}/s3c704.xml" || return 1
+  _s3c704_put_document() {
+    local md5
+    printf '%s' "$1" > "${TEST_TMP}/s3c704.xml" || return 1
     md5="$(openssl dgst -md5 -binary "${TEST_TMP}/s3c704.xml" | openssl base64 -A)" || return 1
     s3_signed_curl PUT "/s3c704-b1?lifecycle" -H 'Content-Type: application/xml' -H "Content-MD5: ${md5}" --data "${TEST_TMP}/s3c704.xml"
   }
-  _s3c704_reject_rule() {
-    local id="$1" expected="$2" code
-    code="$(_s3c704_put_rule "${id}" "$3" "$4")" || return 1
+  _s3c704_put_rule() {
+    _s3c704_put_document "<LifecycleConfiguration><Rule><ID>$1</ID><Status>Enabled</Status>$2<Expiration>$3</Expiration></Rule></LifecycleConfiguration>"
+  }
+  _s3c704_assert_rejected() {
+    local id="$1" expected="$2" code="$3"
     [ "${code}" = 400 ] && grep -Fq "<Code>${expected}</Code>" "${TEST_TMP}/curl.out" \
       || { echo "${id} did not return ${expected} (HTTP ${code})"; return 1; }
     aws_run s3api get-bucket-lifecycle-configuration --bucket "s3c704-b1"
@@ -2790,7 +2798,20 @@ test_s3c704() {
     jq -e --argjson previous "${previous}" '.Rules == $previous.Rules' <<<"${AWS_OUT}" >/dev/null \
       || { echo "${id}: rejected PUT changed lifecycle rules"; return 1; }
   }
+  _s3c704_reject_rule() {
+    local result
+    result="$(_s3c704_put_rule "$1" "$3" "$4")" || return 1
+    _s3c704_assert_rejected "$1" "$2" "${result}"
+  }
+  code="$(_s3c704_put_document '')" || return 1
+  _s3c704_assert_rejected empty-body MissingRequestBodyError "${code}" || return 1
+  code="$(_s3c704_put_document '<LifecycleConfiguration/>')" || return 1
+  _s3c704_assert_rejected no-rules MalformedXML "${code}" || return 1
   _s3c704_reject_rule missing MalformedXML '' '<Days>7</Days>' || return 1
+  _s3c704_reject_rule no-tag-key MalformedXML '<Filter><Tag><Value>prod</Value></Tag></Filter>' '<Days>7</Days>' || return 1
+  _s3c704_reject_rule empty-tag-key InvalidArgument '<Filter><Tag><Key/><Value>prod</Value></Tag></Filter>' '<Days>7</Days>' || return 1
+  _s3c704_reject_rule no-and-tag-key MalformedXML '<Filter><And><Prefix>logs/</Prefix><Tag><Value>prod</Value></Tag></And></Filter>' '<Days>7</Days>' || return 1
+  _s3c704_reject_rule empty-and-tag-key InvalidArgument '<Filter><And><Prefix>logs/</Prefix><Tag><Key/><Value>prod</Value></Tag></And></Filter>' '<Days>7</Days>' || return 1
   _s3c704_reject_rule fractional-days InvalidArgument '<Filter/>' '<Days>30.5</Days>' || return 1
   _s3c704_reject_rule split-days InvalidArgument '<Filter/>' '<Days>30<![CDATA[.5]]></Days>' || return 1
   _s3c704_reject_rule size-unit InvalidArgument '<Filter><ObjectSizeGreaterThan>1KiB</ObjectSizeGreaterThan></Filter>' '<Days>30</Days>' || return 1
@@ -3325,9 +3346,11 @@ test_s3c1002() {
   s3cmd --host "${ENDPOINT#http://}" --host-bucket "" --access_key="${ACCESS_KEY}" --secret_key="${SECRET_KEY}" \
     --no-ssl --signature-v2 put ${TEST_TMP}/s3c-v "s3://s3c1002-b1/f" >/dev/null 2>&1
   local rc=$?
-  [ "${rc}" -eq 0 ] || { echo "s3cmd SigV2 put failed (exit ${rc})"; return 1; }
+  [ "${rc}" -eq 0 ] || { echo "s3cmd SigV2 put failed (exit ${rc})"; rm_bucket "s3c1002-b1"; return 1; }
   aws_run s3api head-object --bucket "s3c1002-b1" --key f
-  assert_aws_ok || return 1
+  assert_aws_ok || { rm_bucket "s3c1002-b1"; return 1; }
+  "${S3_BULK_PYTHON}" -B "${SCRIPT_DIR}/scripts/s3_sigv2_delete.py" \
+    "${ENDPOINT}" "${REGION}" "s3c1002-b1" "${TEST_TMP}/s3c-v" || { rm_bucket "s3c1002-b1"; return 1; }
   rm_bucket "s3c1002-b1"
 }
 
@@ -3571,15 +3594,31 @@ test_s3c1104() {
     cmp -s "${TEST_TMP}/s3c-v" "${TEST_TMP}/s3c-checksum-dl" \
       || { echo "GET payload mismatch for ${alg}"; rm_bucket "s3c1104-b1"; return 1; }
   done
-  # Negative: mismatched SHA256 checksum header must be rejected with HTTP 400 BadDigest/InvalidDigest
+  # Use different bytes on a rejected overwrite so GET can distinguish a partial commit.
+  local expected claim
+  printf 'rejected replacement' > "${TEST_TMP}/s3c-replacement" || return 1
+  for expected in BadDigest InvalidDigest InvalidRequest; do
+    case "${expected}" in
+      BadDigest) claim="x-amz-checksum-sha256: AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=" ;;
+      InvalidDigest) claim="x-amz-checksum-sha256: invalid!" ;;
+      InvalidRequest) claim="x-amz-sdk-checksum-algorithm: SHA256" ;;
+    esac
+    code="$(s3_signed_curl PUT "/s3c1104-b1/f-SHA256" -H "${claim}" --data "${TEST_TMP}/s3c-replacement")"
+    if [ "${code}" != "400" ] || ! grep -Fq "<Code>${expected}</Code>" "${TEST_TMP}/curl.out"; then
+      echo "Expected HTTP 400 ${expected}, got HTTP ${code}: $(head -c 300 "${TEST_TMP}/curl.out")"
+      rm_bucket "s3c1104-b1"
+      return 1
+    fi
+    rm -f "${TEST_TMP}/s3c-after-rejection"
+    aws_run s3api get-object --bucket "s3c1104-b1" --key f-SHA256 --checksum-mode ENABLED "${TEST_TMP}/s3c-after-rejection"
+    assert_aws_ok "GET after ${expected}" && cmp -s "${TEST_TMP}/s3c-v" "${TEST_TMP}/s3c-after-rejection" \
+      || { echo "Original object changed after ${expected}"; rm_bucket "s3c1104-b1"; return 1; }
+  done
   code="$(s3_signed_curl PUT "/s3c1104-b1/f-bad-sha256" \
     -H "x-amz-checksum-sha256: AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=" \
     --data "${TEST_TMP}/s3c-v")"
-  if [ "${code}" != "400" ] || ! grep -qiE 'BadDigest|InvalidDigest|InvalidRequest|Checksum' "${TEST_TMP}/curl.out"; then
-    echo "corrupted x-amz-checksum-sha256 expected HTTP 400 BadDigest/InvalidDigest, got HTTP ${code}: $(head -c 300 "${TEST_TMP}/curl.out")"
-    rm_bucket "s3c1104-b1"
-    return 1
-  fi
+  [ "${code}" = "400" ] && grep -Fq '<Code>BadDigest</Code>' "${TEST_TMP}/curl.out" \
+    || { echo "New key with invalid checksum was not refused with BadDigest"; rm_bucket "s3c1104-b1"; return 1; }
   aws_run s3api head-object --bucket "s3c1104-b1" --key f-bad-sha256
   assert_aws_fails_with "404" || { echo "object stored despite corrupted checksum"; rm_bucket "s3c1104-b1"; return 1; }
   rm_bucket "s3c1104-b1"
