@@ -69,6 +69,7 @@ class S3CompatContext:
     mpu_part1_bytes: int = 5 * 1024 * 1024 + 137
     table_list_keys: int = 16001
     strict_checks: frozenset[str] = frozenset()
+    verify_rustfs_defaults: bool = False
 
 
 def _create_bucket(client: SigV4Client, bucket: str, *, object_lock: bool = False) -> Response:
@@ -265,16 +266,23 @@ def case_s3c_1409(ctx: S3CompatContext) -> dict[str, Any]:
                 raise CaseFailed(f"{method} lost the website redirect metadata")
             if response.header("location") is not None:
                 raise CaseFailed(f"{method} returned a website redirect on the S3 endpoint")
-        if "region" in ctx.strict_checks:
+        strict_region = "region" in ctx.strict_checks
+        if strict_region or ctx.verify_rustfs_defaults:
             old = replace(client, region="")
             target = f"/{bucket}/hoisted.txt"
             link = old.presign_path("PUT", target)
-            refused = old.raw_request_path("PUT", link, body=b"replaced")
-            require_error(refused, 400, ["AuthorizationQueryParametersError"], "empty-region presigned PUT")
-            _assert_object_bytes(client, target, payload)
-            refused = old.request("PUT", target, body=b"replaced")
-            require_error(refused, 400, ["AuthorizationHeaderMalformed"], "empty-region header PUT")
-            _assert_object_bytes(client, target, payload)
+            query = old.raw_request_path("PUT", link, body=b"query")
+            if strict_region:
+                require_error(query, 400, ["AuthorizationQueryParametersError"], "empty-region presigned PUT")
+            else:
+                require_status(query, 200, "empty-region presigned PUT")
+            _assert_object_bytes(client, target, payload if strict_region else b"query")
+            header = old.request("PUT", target, body=b"header")
+            if strict_region:
+                require_error(header, 400, ["AuthorizationHeaderMalformed"], "empty-region header PUT")
+            else:
+                require_status(header, 200, "empty-region header PUT")
+            _assert_object_bytes(client, target, payload if strict_region else b"header")
         return {"bucket": bucket, "owner": head_resp.header("x-amz-meta-owner")}
     finally:
         _cleanup_bucket(client, bucket)
@@ -327,14 +335,29 @@ def _assert_object_bytes(client: SigV4Client, target: str, expected: bytes) -> N
         raise CaseFailed("stored object bytes changed unexpectedly")
 
 
-def _check_literal_keys(client: SigV4Client, bucket: str) -> None:
+def _check_literal_keys(client: SigV4Client, bucket: str, *, strict: bool) -> None:
     target = f"/{bucket}/a/b"
     original = b"keep this object"
     seed = client.request("PUT", target, query={"x-id": "PutObject"}, body=original)
     require_status(seed, 200, "PUT with matching operation")
+    # A literal percent escape names a different object in both modes.
+    literal = f"/{bucket}/a%2Fb"
+    copy = f"/{bucket}/copy"
+    require_status(client.request("PUT", literal, body=b"literal"), 200, "PUT literal percent")
+    source = urllib.parse.quote(literal, safe="/")
+    require_status(client.request("PUT", copy, headers={"x-amz-copy-source": source}), 200, "COPY literal percent")
+    _assert_object_bytes(client, copy, b"literal")
+
+    # RustFS already refuses repeated internal slashes with the compatibility profile.
+    refused = client.request("PUT", f"/{bucket}/a//b", body=b"new")
+    require_error(refused, 400, ["InvalidArgument"], "repeated-slash PUT")
+    _assert_object_bytes(client, literal, b"literal")
+    _assert_object_bytes(client, target, original)
+
+    if not strict:
+        return
     for path, code in [
         (f"/{bucket}//a/b", "InvalidArgument"),
-        (f"/{bucket}/a//b", "InvalidArgument"),
         (f"{target}?tagging&x-id=PutObject", "InvalidRequest"),
         (f"{target}?x-id=PutObject&x-id=PutObject", "InvalidRequest"),
     ]:
@@ -350,15 +373,6 @@ def _check_literal_keys(client: SigV4Client, bucket: str) -> None:
     require_error(response, 400, ["InvalidArgument"], "rooted DeleteObjects key")
     _assert_object_bytes(client, target, original)
 
-    # A literal percent escape names a different object. Copy must decode the header exactly once.
-    literal = f"/{bucket}/a%2Fb"
-    copy = f"/{bucket}/copy"
-    require_status(client.request("PUT", literal, body=b"literal"), 200, "PUT literal percent")
-    source = urllib.parse.quote(literal, safe="/")
-    require_status(client.request("PUT", copy, headers={"x-amz-copy-source": source}), 200, "COPY literal percent")
-    _assert_object_bytes(client, copy, b"literal")
-    _assert_object_bytes(client, target, original)
-
 
 def case_s3c_1411(ctx: S3CompatContext) -> dict[str, Any]:
     """PUT /a/b followed by DeleteObjects with <Key>/a/b</Key> succeeds without InvalidArgument (#9248)."""
@@ -367,7 +381,7 @@ def case_s3c_1411(ctx: S3CompatContext) -> dict[str, Any]:
     _create_bucket(client, bucket)
     try:
         if "paths" in ctx.strict_checks:
-            _check_literal_keys(client, bucket)
+            _check_literal_keys(client, bucket, strict=True)
             return {"bucket": bucket, "literal_paths": True}
         put_resp = client.request("PUT", f"/{bucket}//a/b", body=b"leading-slash-object")
         require_status(put_resp, 200, "PUT leading-slash key /a/b")
@@ -396,6 +410,8 @@ def case_s3c_1411(ctx: S3CompatContext) -> dict[str, Any]:
 
         head_after = client.request("HEAD", f"/{bucket}//a/b")
         require_status(head_after, 404, "HEAD /a/b after DeleteObjects")
+        if ctx.verify_rustfs_defaults:
+            _check_literal_keys(client, bucket, strict=False)
         return {"bucket": bucket, "deleted": deleted_keys}
     finally:
         _cleanup_bucket(client, bucket)
@@ -460,6 +476,12 @@ def case_s3c_1412(ctx: S3CompatContext) -> dict[str, Any]:
             link = client.presign_path("PUT", target, query={"X-Amz-Content-Sha256": sha256_b64(b"new")})
             refused = client.raw_request_path("PUT", link, body=b"new")
             require_error(refused, 400, ["InvalidRequest"], "presigned Base64 payload declaration")
+            _assert_object_bytes(client, target, part_data)
+        elif ctx.verify_rustfs_defaults:
+            # Sign the canonical hex digest but declare the same bytes in Base64.
+            target = f"/{bucket}/payload"
+            legacy = client.request("PUT", target, body=part_data, headers={"x-amz-content-sha256": part_sha})
+            require_status(legacy, 200, "legacy Base64 payload declaration")
             _assert_object_bytes(client, target, part_data)
         return {"bucket": bucket, "status": comp.status, "error_code": comp.error_code()}
     finally:
@@ -835,29 +857,55 @@ def case_s3c_1415(ctx: S3CompatContext) -> dict[str, Any]:
 
 
 def _check_cors_preflights(client: SigV4Client, bucket: str) -> None:
-    for label, fields, expected in [
-        ("wildcard", ["X-Amz-Acl, x-amz-meta-a"], 200),
-        ("mixed", ["X-Amz-Acl, x-other"], 403),
-        ("repeated", ["X-Amz-Acl", "x-amz-meta-a"], 403),
+    origin = "https://app.example.com"
+    names = "X-Amz-Acl, x-amz-meta-a"
+    for label, origins, methods, fields, expected in [
+        ("wildcard", [origin], ["PUT"], [names], 200),
+        ("blank", [origin], ["PUT"], [""], 200),
+        ("headerless", [], [], [], 400),
+        ("missing origin", [], ["PUT"], [], 400),
+        ("missing method", [origin], [], [], 400),
+        ("duplicate origin", [origin, origin], ["PUT"], [names], 403),
+        ("duplicate method", [origin], ["PUT", "PUT"], [names], 403),
+        ("invalid origin", [origin + " " + origin], ["PUT"], [names], 403),
+        ("mixed", [origin], ["PUT"], ["X-Amz-Acl, x-other"], 403),
+        ("repeated", [origin], ["PUT"], ["X-Amz-Acl", "x-amz-meta-a"], 403),
     ]:
-        # A mapping would collapse two field lines into one and miss the repeated-field case.
+        # Send separate field lines. A mapping would hide duplicates.
         conn = client._connection()
         try:
             conn.putrequest("OPTIONS", f"/{bucket}/cors.txt")
-            conn.putheader("Origin", "https://app.example.com")
-            conn.putheader("Access-Control-Request-Method", "PUT")
+            for value in origins:
+                conn.putheader("Origin", value)
+            for value in methods:
+                conn.putheader("Access-Control-Request-Method", value)
             for value in fields:
                 conn.putheader("Access-Control-Request-Headers", value)
             conn.endheaders()
             response = conn.getresponse()
-            response.read()
+            body = response.read()
             if response.status != expected:
                 raise CaseFailed(f"{label} preflight: expected HTTP {expected}, got {response.status}")
-            echo = response.headers.get_all("Access-Control-Allow-Headers", [])
-            if expected == 200 and echo != fields:
-                raise CaseFailed(f"preflight echo: expected {fields!r}, got {echo!r}")
-            if expected == 403 and echo:
-                raise CaseFailed(f"{label} denied preflight returned Access-Control-Allow-Headers")
+            if expected == 200:
+                if response.headers.get_all("Access-Control-Allow-Origin") != origins:
+                    raise CaseFailed(f"{label} preflight grant: missing or incorrect origin")
+                echo = response.headers.get_all("Access-Control-Allow-Headers", [])
+                wanted = [value for value in fields if value]
+                if echo != wanted:
+                    raise CaseFailed(f"{label} preflight echo: expected {wanted!r}, got {echo!r}")
+                continue
+            if any(key.lower().startswith("access-control-") for key in response.headers):
+                raise CaseFailed(f"{label} denied preflight returned CORS grants")
+            try:
+                error = ET.fromstring(body)
+            except ET.ParseError as exc:
+                raise CaseFailed(f"{label} preflight: invalid XML") from exc
+            expected_code = "BadRequest" if expected == 400 else "AccessForbidden"
+            if error.tag.split("}")[-1] != "Error" or error.findtext("{*}Code") != expected_code:
+                raise CaseFailed(f"{label} preflight: expected {expected_code}")
+            request_id = error.findtext("{*}RequestId")
+            if not request_id or response.headers.get_all("x-amz-request-id") != [request_id]:
+                raise CaseFailed(f"{label} preflight: missing or inconsistent request ID")
         except (OSError, http.client.HTTPException) as exc:
             raise EndpointUnavailable(f"{label} preflight failed: {exc}") from exc
         finally:
@@ -2169,6 +2217,11 @@ CASES = {
 
 
 def _extra_args(parser: argparse.ArgumentParser) -> None:
+    parser.add_argument(
+        "--verify-rustfs-defaults",
+        action="store_true",
+        help="Verify RustFS signing and path behavior for checks left disabled",
+    )
     parser.add_argument("--restricted-access-key", default=os.environ.get("RUSTFS_RESTRICTED_ACCESS_KEY"))
     parser.add_argument("--restricted-secret-key", default=os.environ.get("RUSTFS_RESTRICTED_SECRET_KEY"))
     parser.add_argument("--xl-meta-versions", type=int, default=int(os.environ.get("S3C_XL_META_VERSIONS", "32")))
@@ -2180,6 +2233,7 @@ def _build_ctx(args: argparse.Namespace, client: SigV4Client) -> S3CompatContext
     return S3CompatContext(
         client=client,
         strict_checks=frozenset(selected_checks()),
+        verify_rustfs_defaults=args.verify_rustfs_defaults,
         restricted_access_key=args.restricted_access_key,
         restricted_secret_key=args.restricted_secret_key,
         xl_meta_versions=args.xl_meta_versions,
