@@ -5,6 +5,7 @@ from __future__ import annotations
 import argparse
 from collections import Counter
 import json
+import math
 import os
 from pathlib import Path
 import re
@@ -135,14 +136,18 @@ class AdminSnapshotPoller:
         *,
         concurrency: int = CHAOS_MIN_ADMIN_POLL_CONCURRENCY,
         interval_seconds: float = 0.05,
+        join_timeout_seconds: float = 5.0,
         clock_fn: Callable[[], float] = time.monotonic,
         sleep_fn: Callable[[float], None] = time.sleep,
     ) -> None:
         if concurrency < 1:
             raise ValueError("AdminSnapshotPoller requires concurrency >= 1")
+        if join_timeout_seconds <= 0:
+            raise ValueError("AdminSnapshotPoller requires join_timeout_seconds > 0")
         self._admin = admin
         self.concurrency = concurrency
         self._interval_seconds = interval_seconds
+        self._join_timeout_seconds = float(join_timeout_seconds)
         self._clock_fn = clock_fn
         self._sleep_fn = sleep_fn
         self._stop = threading.Event()
@@ -152,6 +157,10 @@ class AdminSnapshotPoller:
         self._error_count = 0
         self._max_poll_latency_ms = 0.0
         self._max_stall_secs = 0.0
+
+    @property
+    def alive_threads(self) -> tuple[threading.Thread, ...]:
+        return tuple(thread for thread in self._threads if thread.is_alive())
 
     def _worker(self, worker_idx: int) -> None:
         paths = ("/rustfs/admin/v3/datausageinfo", "/rustfs/admin/v3/scanner/status")
@@ -176,6 +185,11 @@ class AdminSnapshotPoller:
                 self._stop.wait(self._interval_seconds)
 
     def start(self) -> None:
+        leftover = self.alive_threads
+        if leftover:
+            raise RuntimeError(
+                f"AdminSnapshotPoller cannot start while {len(leftover)} prior worker thread(s) are still alive"
+            )
         self._stop.clear()
         self._threads = [
             threading.Thread(target=self._worker, args=(idx,), daemon=True, name=f"admin-snapshot-poll-{idx}")
@@ -186,9 +200,12 @@ class AdminSnapshotPoller:
 
     def stop(self) -> dict[str, Any]:
         self._stop.set()
+        deadline = time.monotonic() + self._join_timeout_seconds
         for thread in self._threads:
-            thread.join(timeout=5.0)
-        self._threads = []
+            remaining = max(0.0, deadline - time.monotonic())
+            thread.join(timeout=remaining)
+        alive = [thread for thread in self._threads if thread.is_alive()]
+        self._threads = alive
         with self._lock:
             return {
                 "concurrency": self.concurrency,
@@ -196,6 +213,9 @@ class AdminSnapshotPoller:
                 "error_count": self._error_count,
                 "max_poll_latency_ms": self._max_poll_latency_ms,
                 "max_stall_secs": self._max_stall_secs,
+                "dangling_threads": len(alive),
+                "dangling_thread_names": [thread.name for thread in alive],
+                "stopped_cleanly": len(alive) == 0,
             }
 
 
@@ -233,6 +253,7 @@ class LivePerfGateDriver:
         readiness_timeout: float = 90.0,
         ssh_runner: Callable[[str, str], dict[str, Any]] | None = None,
         fault_controller: Callable[[str, dict[str, Any]], dict[str, Any]] | None = None,
+        poller_join_timeout_seconds: float = 5.0,
     ) -> None:
         self.hosts = hosts
         self.nodes = nodes
@@ -250,6 +271,7 @@ class LivePerfGateDriver:
         self.readiness_timeout = readiness_timeout
         self._ssh_runner = ssh_runner
         self._fault_controller = fault_controller
+        self._poller_join_timeout_seconds = float(poller_join_timeout_seconds)
         self.created_buckets: set[str] = set()
         self._dropin_written = False
 
@@ -750,6 +772,7 @@ class LivePerfGateDriver:
                                 admin,
                                 concurrency=CHAOS_MIN_ADMIN_POLL_CONCURRENCY,
                                 interval_seconds=0.02,
+                                join_timeout_seconds=self._poller_join_timeout_seconds,
                                 clock_fn=self._clock_fn,
                                 sleep_fn=self._sleep_fn,
                             )
@@ -769,32 +792,58 @@ class LivePerfGateDriver:
                                     warp_bin=self.warp_bin,
                                 )
                                 workloads.append(wl)
-                                completed_ops += max(1, int(wl.get("sample_count", 100)))
-                                progress_samples.append(
-                                    {
-                                        "elapsed_secs": max(0.0, self._clock_fn() - phase_start),
-                                        "completed_ops": completed_ops,
-                                        "stall_secs": float(wl.get("max_stall_secs", 0.0)),
-                                    }
-                                )
+                                sample: dict[str, Any] = {
+                                    "elapsed_secs": max(0.0, self._clock_fn() - phase_start),
+                                }
+                                raw_sample_count = wl.get("sample_count")
+                                if (
+                                    isinstance(raw_sample_count, int)
+                                    and not isinstance(raw_sample_count, bool)
+                                    and raw_sample_count >= 0
+                                ):
+                                    completed_ops += raw_sample_count
+                                    sample["completed_ops"] = completed_ops
+                                raw_stall = wl.get("max_stall_secs")
+                                if raw_stall is None:
+                                    raw_stall = wl.get("stall_secs")
+                                if (
+                                    isinstance(raw_stall, (int, float))
+                                    and not isinstance(raw_stall, bool)
+                                    and math.isfinite(float(raw_stall))
+                                    and float(raw_stall) >= 0.0
+                                ):
+                                    sample["stall_secs"] = float(raw_stall)
+                                if "completed_ops" in sample or "stall_secs" in sample:
+                                    progress_samples.append(sample)
                     finally:
                         poll_summary = poller.stop() if poller is not None else None
                         if fault_active:
                             rec_info = dict(self._fault_controller("recover", dict(spec)) or {})
                             fault_info.update(rec_info)
+                    if poll_summary is not None and int(poll_summary.get("dangling_threads", 0)) > 0:
+                        dangling_names = ", ".join(poll_summary.get("dangling_thread_names") or [])
+                        raise ProbeError(
+                            f"AdminSnapshotPoller left {poll_summary['dangling_threads']} live thread(s) "
+                            f"after {self._poller_join_timeout_seconds:.2f}s stop timeout ({dangling_names}); "
+                            "aborting phase to prevent Mode A contamination",
+                            "FAIL",
+                            cleanup_status="FAIL",
+                        )
                     status_after = (
                         admin.admin("/rustfs/admin/v3/scanner/status") if mode == "B" else {}
                     )
                     snap_end = collector.collect_once()
+                    measured_stalls = [
+                        float(pt["stall_secs"]) for pt in progress_samples if pt.get("stall_secs") is not None
+                    ]
                     phase_entry: dict[str, Any] = {
                         **spec,
                         "workloads": workloads,
                         "host_telemetry": self._summarize_host_window(snap_start, snap_end),
                         "progress_samples": progress_samples,
-                        "foreground_stall_secs": max(
-                            (float(pt.get("stall_secs", 0.0)) for pt in progress_samples), default=0.0
-                        ),
                     }
+                    if measured_stalls:
+                        phase_entry["foreground_stall_secs"] = max(measured_stalls)
                     if mode == "B":
                         phase_entry["scanner_status_before"] = status_before
                         phase_entry["scanner_status_after"] = status_after

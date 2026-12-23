@@ -1372,6 +1372,20 @@ def evaluate_chaos_degraded_foreground_abba(
                         chaos_failures.append(
                             f"{phase_ctx}: Admin snapshot polling recorded {p_errs} error(s) (expected 0)"
                         )
+                dangling_f = _finite_float(
+                    admin_poll.get("dangling_threads", 0),
+                    f"{phase_ctx} admin_polling.dangling_threads",
+                    chaos_failures,
+                )
+                if dangling_f is not None and int(dangling_f) > 0:
+                    chaos_failures.append(
+                        f"{phase_ctx}: Admin snapshot polling left {int(dangling_f)} hung thread(s) alive after stop "
+                        "(cannot rule out Mode A contamination)"
+                    )
+                elif admin_poll.get("stopped_cleanly") is False:
+                    chaos_failures.append(
+                        f"{phase_ctx}: Admin snapshot polling did not stop cleanly before the next phase"
+                    )
                 if admin_poll.get("max_stall_secs") is not None:
                     p_st = _finite_float(
                         admin_poll["max_stall_secs"],

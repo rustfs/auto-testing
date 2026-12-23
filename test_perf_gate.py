@@ -1483,6 +1483,267 @@ class ChaosDegradedForegroundPerfGateTests(unittest.TestCase):
             self.assertEqual(poll_stats["concurrency"], 20)
             self.assertGreater(poll_stats["requests_completed"], 0)
             self.assertEqual(poll_stats["error_count"], 0)
+            self.assertEqual(poll_stats["dangling_threads"], 0)
+            self.assertTrue(poll_stats["stopped_cleanly"])
+            self.assertEqual(poller.alive_threads, ())
+
+    def test_warp_runner_measures_real_max_stall_secs_only_from_real_timestamps(self) -> None:
+        # 1. Timestamped raw samples with a 6.5s gap report real max_stall_secs == 6.5.
+        stalled_payload = json.dumps(
+            [
+                {"start_ns": 1_000_000_000, "end_ns": 1_010_000_000, "bytes": 4096},
+                {"start_ns": 1_010_000_000, "end_ns": 1_020_000_000, "bytes": 4096},
+                {"start_ns": 7_500_000_000, "end_ns": 7_520_000_000, "bytes": 4096},
+            ]
+        )
+        stalled_metrics = parse_warp_json_samples(stalled_payload, method="put", object_size="4KiB", concurrency=4)
+        self.assertAlmostEqual(stalled_metrics["max_stall_secs"], 6.5, places=3)
+
+        # 2. Steady 0.1s cadence reports real max_stall_secs == 0.1.
+        steady_payload = json.dumps(
+            [
+                {"start_ns": 1_000_000_000, "end_ns": 1_005_000_000, "bytes": 4096},
+                {"start_ns": 1_100_000_000, "end_ns": 1_105_000_000, "bytes": 4096},
+                {"start_ns": 1_200_000_000, "end_ns": 1_205_000_000, "bytes": 4096},
+            ]
+        )
+        steady_metrics = parse_warp_json_samples(steady_payload, method="put", object_size="4KiB", concurrency=4)
+        self.assertAlmostEqual(steady_metrics["max_stall_secs"], 0.1, places=3)
+
+        # 3. Samples without timestamps and summary-only outputs omit max_stall_secs (never fabricate 0.0).
+        untimestamped_payload = json.dumps([{"duration_ms": 2.0, "bytes": 4096}, {"duration_ms": 3.0, "bytes": 4096}])
+        untimestamped = parse_warp_json_samples(untimestamped_payload, method="put", object_size="4KiB", concurrency=4)
+        self.assertNotIn("max_stall_secs", untimestamped)
+
+        summary_json = json.dumps(
+            {
+                "total": {
+                    "throughput": {"obj_per_sec": 1000.0, "bytes_per_sec": 4_096_000.0},
+                    "latencies": {"avg_ms": 2.0, "p50_ms": 1.5, "p90_ms": 3.0, "p99_ms": 5.0},
+                    "total_requests": 500,
+                }
+            }
+        )
+        summary_metrics = parse_warp_summary_json(summary_json, method="put", object_size="4KiB", concurrency=4)
+        self.assertNotIn("max_stall_secs", summary_metrics)
+
+    def test_live_driver_does_not_fabricate_stall_or_clamp_zero_sample_count(self) -> None:
+        from scripts.validation_scanner_usage.client import Evidence
+
+        def _make_admin() -> object:
+            class FakeAdmin:
+                def __init__(self) -> None:
+                    self.step = 0
+
+                def admin(self, path: str, **_kwargs: object) -> dict:
+                    self.step += 1
+                    if path.endswith("/scanner/status"):
+                        return _scanner_status_fixture(multiplier=self.step)
+                    return {"usage_snapshot_complete": True}
+
+                def s3(self, op: str, *_args: object, **_kwargs: object) -> dict:
+                    if op == "list-object-versions":
+                        return {"Versions": [], "DeleteMarkers": []}
+                    return {}
+
+            return FakeAdmin()
+
+        def _fake_fault(action: str, _spec: dict) -> dict:
+            if action == "inject":
+                return {"fault_injected": True, "degraded_pools": 1, "degraded_drives": 1}
+            return {"healed_items_delta": 8, "heal_errors": 0, "fault_recovered": True}
+
+        with tempfile.TemporaryDirectory() as tmp:
+            troot = Path(tmp)
+
+            # Subcase A: Workloads emit neither max_stall_secs nor sample_count.
+            # Driver must NOT fabricate stall_secs=0.0, foreground_stall_secs=0.0, or completed_ops=100.
+            clock_a = {"now": 100.0}
+
+            def warp_no_stall_no_samples(method: str, **_kwargs: object) -> dict:
+                clock_a["now"] += 2.0
+                return {
+                    "method": method,
+                    "object_size": "4KiB",
+                    "throughput_mib_s": 0.0 if method in {"head", "list"} else 100.0,
+                    "ops_per_sec": 25000.0,
+                    "error_count": 0,
+                    "error_rate": 0.0,
+                    "http_503_count": 0,
+                    "latency_ms": {"p50": 1.0, "p90": 2.0, "p95": 2.5, "p99": 3.0, "p999": 4.5},
+                }
+
+            driver_a = LivePerfGateDriver(
+                hosts=["127.0.0.1:9000"],
+                nodes=["vm000"],
+                workload_profile="smoke",
+                ssh_user="azureuser",
+                evidence=Evidence(troot / "ev-no-telemetry"),
+                admin_client=_make_admin(),
+                mode_switcher=lambda _env: None,
+                warp_executor=warp_no_stall_no_samples,
+                collector_factory=lambda p: TelemetryCollector(["vm000"], p, interval_seconds=60.0, node_fetcher=lambda _n: {}),
+                clock_fn=lambda: clock_a["now"],
+                sleep_fn=lambda _s: None,
+                readiness_waiter=lambda: None,
+                fault_controller=_fake_fault,
+            )
+            obs_a = driver_a.run_case("perf.chaos-degraded-foreground-abba")
+            mode_b_phase = next(p for p in obs_a["phases"] if p["mode"] == "B")
+            self.assertEqual(mode_b_phase["progress_samples"], [])
+            self.assertNotIn("foreground_stall_secs", mode_b_phase)
+            ev_a = evaluate_chaos_degraded_foreground_abba(obs_a["phases"])
+            self.assertFalse(ev_a["passed"])
+            self.assertFalse(ev_a["stall_summary"]["stall_telemetry_present"])
+            self.assertTrue(any("missing foreground stall telemetry" in f for f in ev_a["failures"]), ev_a["failures"])
+
+            # Subcase B: sample_count == 0 on later methods after an initial workload must NOT be clamped to 1,
+            # so a >5s zero-progress freeze trips the stall gate.
+            clock_b = {"now": 200.0}
+
+            def warp_zero_progress(method: str, **_kwargs: object) -> dict:
+                clock_b["now"] += 3.0
+                return {
+                    "method": method,
+                    "object_size": "4KiB",
+                    "sample_count": 100 if method == "put" else 0,
+                    "throughput_mib_s": 0.0 if method in {"head", "list"} else 100.0,
+                    "ops_per_sec": 25000.0,
+                    "error_count": 0,
+                    "error_rate": 0.0,
+                    "http_503_count": 0,
+                    "latency_ms": {"p50": 1.0, "p90": 2.0, "p95": 2.5, "p99": 3.0, "p999": 4.5},
+                }
+
+            driver_b = LivePerfGateDriver(
+                hosts=["127.0.0.1:9000"],
+                nodes=["vm000"],
+                workload_profile="smoke",
+                ssh_user="azureuser",
+                evidence=Evidence(troot / "ev-zero-samples"),
+                admin_client=_make_admin(),
+                mode_switcher=lambda _env: None,
+                warp_executor=warp_zero_progress,
+                collector_factory=lambda p: TelemetryCollector(["vm000"], p, interval_seconds=60.0, node_fetcher=lambda _n: {}),
+                clock_fn=lambda: clock_b["now"],
+                sleep_fn=lambda _s: None,
+                readiness_waiter=lambda: None,
+                fault_controller=_fake_fault,
+            )
+            obs_b = driver_b.run_case("perf.chaos-degraded-foreground-abba")
+            mode_b_zero = next(p for p in obs_b["phases"] if p["mode"] == "B")
+            self.assertEqual([pt["completed_ops"] for pt in mode_b_zero["progress_samples"]], [100, 100, 100, 100])
+            self.assertNotIn("foreground_stall_secs", mode_b_zero)
+            ev_b = evaluate_chaos_degraded_foreground_abba(obs_b["phases"])
+            self.assertFalse(ev_b["passed"])
+            self.assertGreater(ev_b["stall_summary"]["max_observed_stall_secs"], 5.0)
+            self.assertTrue(any("stalled" in f for f in ev_b["failures"]), ev_b["failures"])
+
+    def test_admin_snapshot_poller_tracks_hung_threads_and_aborts_before_mode_a(self) -> None:
+        import threading
+        from scripts.validation_scanner_usage.client import Evidence, ProbeError
+
+        entered = threading.Event()
+        release = threading.Event()
+
+        class HungAdmin:
+            def __init__(self) -> None:
+                self.step = 0
+
+            def admin(self, path: str, **_kwargs: object) -> dict:
+                if path.endswith("/datausageinfo"):
+                    entered.set()
+                    release.wait(timeout=5.0)
+                    return {"usage_snapshot_complete": True}
+                self.step += 1
+                return _scanner_status_fixture(multiplier=self.step)
+
+            def s3(self, op: str, *_args: object, **_kwargs: object) -> dict:
+                if op == "list-object-versions":
+                    return {"Versions": [], "DeleteMarkers": []}
+                return {}
+
+        # 1. Direct AdminSnapshotPoller check: hung thread stays tracked and stop() reports dangling_threads > 0.
+        direct_admin = HungAdmin()
+        poller = AdminSnapshotPoller(direct_admin, concurrency=2, interval_seconds=0.005, join_timeout_seconds=0.05)
+        try:
+            poller.start()
+            self.assertTrue(entered.wait(timeout=1.0))
+            stats = poller.stop()
+            self.assertGreaterEqual(stats["dangling_threads"], 1)
+            self.assertFalse(stats["stopped_cleanly"])
+            self.assertEqual(len(poller.alive_threads), stats["dangling_threads"])
+            self.assertEqual(len(stats["dangling_thread_names"]), stats["dangling_threads"])
+            with self.assertRaises(RuntimeError):
+                poller.start()
+        finally:
+            release.set()
+            for t in poller.alive_threads:
+                t.join(timeout=2.0)
+
+        # 2. Evaluator rejects any phase whose admin_polling reports dangling_threads > 0.
+        leaked_phases = _healthy_chaos_degraded_phases()
+        leaked_phases[1]["admin_polling"]["dangling_threads"] = 2
+        leaked_phases[1]["admin_polling"]["stopped_cleanly"] = False
+        ev_leaked = evaluate_chaos_degraded_foreground_abba(leaked_phases)
+        self.assertFalse(ev_leaked["passed"])
+        self.assertTrue(any("hung thread" in f for f in ev_leaked["failures"]), ev_leaked["failures"])
+
+        # 3. LivePerfGateDriver recovers fault and aborts before entering the next Mode A phase.
+        entered.clear()
+        release.clear()
+        fault_events: list[str] = []
+        buckets_seen: list[str] = []
+
+        def _hung_fault(action: str, _spec: dict) -> dict:
+            fault_events.append(action)
+            if action == "inject":
+                return {"fault_injected": True, "degraded_pools": 1, "degraded_drives": 1}
+            return {"healed_items_delta": 5, "heal_errors": 0, "fault_recovered": True}
+
+        def _fast_warp(method: str, **kwargs: object) -> dict:
+            buckets_seen.append(str(kwargs.get("bucket", "")))
+            if "perf-chaos-b-" in str(kwargs.get("bucket", "")):
+                entered.wait(timeout=1.0)
+            return {
+                "method": method,
+                "object_size": "4KiB",
+                "sample_count": 50,
+                "max_stall_secs": 0.1,
+                "throughput_mib_s": 0.0 if method in {"head", "list"} else 100.0,
+                "ops_per_sec": 25000.0,
+                "error_count": 0,
+                "error_rate": 0.0,
+                "http_503_count": 0,
+                "latency_ms": {"p50": 1.0, "p90": 2.0, "p95": 2.5, "p99": 3.0, "p999": 4.5},
+            }
+
+        try:
+            with tempfile.TemporaryDirectory() as tmp:
+                driver = LivePerfGateDriver(
+                    hosts=["127.0.0.1:9000"],
+                    nodes=["vm000"],
+                    workload_profile="smoke",
+                    ssh_user="azureuser",
+                    evidence=Evidence(Path(tmp) / "ev-hung-poller"),
+                    admin_client=HungAdmin(),
+                    mode_switcher=lambda _env: None,
+                    warp_executor=_fast_warp,
+                    collector_factory=lambda p: TelemetryCollector(["vm000"], p, interval_seconds=60.0, node_fetcher=lambda _n: {}),
+                    sleep_fn=lambda _s: None,
+                    readiness_waiter=lambda: None,
+                    fault_controller=_hung_fault,
+                    poller_join_timeout_seconds=0.05,
+                )
+                with self.assertRaises(ProbeError) as ctx:
+                    driver.run_case("perf.chaos-degraded-foreground-abba")
+                self.assertEqual(ctx.exception.verdict, "FAIL")
+                self.assertIn("live thread", str(ctx.exception))
+                # Fault from Mode B phase 2 was recovered before aborting; phase 3 (Mode B) / phase 4 (Mode A) never ran.
+                self.assertEqual(fault_events, ["inject", "recover"])
+                self.assertFalse(any("p4" in b or "p3" in b for b in buckets_seen), buckets_seen)
+        finally:
+            release.set()
 
 
 if __name__ == "__main__":

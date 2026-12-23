@@ -451,6 +451,9 @@ def _summarize_raw_samples(
     errors = 0
     status_503 = 0
     timestamps_s: list[float] = []
+    start_ts_s: list[float] = []
+    end_ts_s: list[float] = []
+    completed_ts_s: list[float] = []
 
     for row in records:
         dur = _extract_sample_duration_ms(row)
@@ -465,12 +468,16 @@ def _summarize_raw_samples(
         coerced_size = _coerce_finite_nonneg_float(size_val, field_name="bytes")
         if coerced_size is not None:
             total_bytes += int(coerced_size)
-        if _is_error_sample(row):
+        is_err = _is_error_sample(row)
+        if is_err:
             errors += 1
         code = row.get("http_status") or row.get("status_code")
         err_text = str(row.get("error") or row.get("err") or "")
         if str(code) == "503" or (not code and err_text and _HTTP_503_TOKEN_RE.search(err_text)):
             status_503 += 1
+        row_start_s: float | None = None
+        row_end_s: float | None = None
+        row_point_s: float | None = None
         for ts_field, scale in (
             ("start_ns", 1e-9),
             ("end_ns", 1e-9),
@@ -481,7 +488,25 @@ def _summarize_raw_samples(
         ):
             ts_val = _coerce_finite_nonneg_float(row.get(ts_field), field_name=ts_field)
             if ts_val is not None:
-                timestamps_s.append(ts_val * scale)
+                scaled = ts_val * scale
+                timestamps_s.append(scaled)
+                if ts_field in {"start_ns", "start"} and row_start_s is None:
+                    row_start_s = scaled
+                elif ts_field in {"end_ns", "end"} and row_end_s is None:
+                    row_end_s = scaled
+                elif row_point_s is None:
+                    row_point_s = scaled
+        if row_start_s is not None:
+            start_ts_s.append(row_start_s)
+        if row_end_s is not None:
+            end_ts_s.append(row_end_s)
+        completion_s = row_end_s
+        if completion_s is None and row_start_s is not None and dur is not None:
+            completion_s = row_start_s + (dur / 1000.0)
+        if completion_s is None:
+            completion_s = row_point_s
+        if not is_err and completion_s is not None:
+            completed_ts_s.append(completion_s)
 
     if not latencies:
         raise ValueError("warp sample payload contained no valid latency measurements")
@@ -494,12 +519,32 @@ def _summarize_raw_samples(
             # Fall back to effective active wall duration implied by concurrency.
             elapsed = max(1e-3, sum(latencies) / 1000.0 / max(1, concurrency))
 
+    # Measure real inter-completion stall only when actual per-operation timestamps exist.
+    measured_max_stall_secs: float | None = None
+    min_start_s = min(start_ts_s) if start_ts_s else None
+    max_end_s = max(end_ts_s) if end_ts_s else None
+    if len(completed_ts_s) >= 2:
+        ordered_completions = sorted(completed_ts_s)
+        gaps = [max(0.0, b - a) for a, b in zip(ordered_completions, ordered_completions[1:])]
+        if min_start_s is not None:
+            gaps.append(max(0.0, ordered_completions[0] - min_start_s))
+        if max_end_s is not None:
+            gaps.append(max(0.0, max_end_s - ordered_completions[-1]))
+        measured_max_stall_secs = max(gaps)
+    elif len(completed_ts_s) == 1 and (min_start_s is not None or max_end_s is not None):
+        only_ts = completed_ts_s[0]
+        leading = max(0.0, only_ts - min_start_s) if min_start_s is not None else 0.0
+        trailing = max(0.0, max_end_s - only_ts) if max_end_s is not None else 0.0
+        measured_max_stall_secs = max(leading, trailing)
+    elif not completed_ts_s and len(timestamps_s) >= 2:
+        measured_max_stall_secs = max(0.0, max(timestamps_s) - min(timestamps_s))
+
     total_ops = len(records)
     successful_ops = total_ops - errors
     if total_bytes == 0 and method != "list":
         total_bytes = successful_ops * parse_size_bytes(object_size)
 
-    return {
+    summary: dict[str, Any] = {
         "method": method,
         "object_size": object_size,
         "concurrency": concurrency,
@@ -514,6 +559,9 @@ def _summarize_raw_samples(
         "ttfb_ms": compute_percentiles(ttfbs) if ttfbs else None,
         "source_format": "raw-samples",
     }
+    if measured_max_stall_secs is not None:
+        summary["max_stall_secs"] = measured_max_stall_secs
+    return summary
 
 
 def parse_warp_json_samples(
