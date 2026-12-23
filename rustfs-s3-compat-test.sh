@@ -1164,6 +1164,7 @@ run_all_tests() {
   run_test S3C-214 "BulkDeleteDuplicateKeys" test_s3c214
   run_test S3C-215 "BulkDeleteMixedDuplicateAndExplicitVersion" test_s3c215
   run_test S3C-216 "BulkDeleteDirAndNullVersionBothOrders" test_s3c216
+  run_test S3C-217 "ConcurrentDeleteObjectsAcrossBuckets" test_s3c217
   run_test S3C-301 "MultipartFullFlow"       test_s3c301
   run_test S3C-302 "UploadPartCopy"          test_s3c302
   run_test S3C-303 "ListPartsAndUploads"     test_s3c303
@@ -1796,6 +1797,50 @@ test_s3c208() {
   printf '%s' "${AWS_OUT}" | jq -e '[.Contents[]?.Key] == ["prefix/o4","prefix/o5"]' >/dev/null \
     || { echo "unexpected remaining keys: ${AWS_OUT}"; return 1; }
   rm_bucket "s3c208-b1"
+}
+
+test_s3c217() {
+  local dir="${TEST_TMP}/s3c217" bucket i batch pid failed=0
+  local -a pids=()
+  mkdir -p "${dir}" || return 1
+  for ((i=0; i<64; i++)); do
+    printf 'payload-%s\n' "${i}" > "${dir}/key-${i}" || return 1
+  done
+  batch="$(jq -cn '{Objects: [range(64) | {Key: ("key-" + tostring)}]}')" || return 1
+  for bucket in s3c217-b1 s3c217-b2; do
+    new_bucket "${bucket}" || return 1
+    aws_run s3 cp "${dir}/" "s3://${bucket}/" --recursive --only-show-errors
+    assert_aws_ok "seed ${bucket}" || return 1
+    aws_run s3api list-objects-v2 --bucket "${bucket}"
+    assert_aws_ok "verify seed ${bucket}" || return 1
+    jq -e --argjson request "${batch}" '
+      ([.Contents[]?.Key] | sort) == ([$request.Objects[].Key] | sort)
+    ' <<< "${AWS_OUT}" >/dev/null || { echo "missing seed objects in ${bucket}"; return 1; }
+  done
+
+  # Each client must inspect the per-key results even on HTTP 200 (rustfs/rustfs#10775).
+  for bucket in s3c217-b1 s3c217-b2; do
+    (
+      AWS_MAX_ATTEMPTS=1 aws_run s3api delete-objects --bucket "${bucket}" --delete "${batch}" --cli-read-timeout 30
+      assert_aws_ok "delete ${bucket}" || exit 1
+      jq -e --argjson request "${batch}" '
+        ((.Errors // []) | length == 0) and
+        ([.Deleted[]?.Key] | sort) == ([$request.Objects[].Key] | sort)
+      ' <<< "${AWS_OUT}" >/dev/null || { echo "incomplete delete for ${bucket}: ${AWS_OUT}"; exit 1; }
+    ) &
+    pids+=("$!")
+  done
+  for pid in "${pids[@]}"; do
+    wait "${pid}" || failed=1
+  done
+  for bucket in s3c217-b1 s3c217-b2; do
+    aws_run s3api list-objects-v2 --bucket "${bucket}"
+    assert_aws_ok "list ${bucket}" && jq -e '(.Contents // []) | length == 0' <<< "${AWS_OUT}" >/dev/null \
+      || { echo "unexpected inventory for ${bucket}: ${AWS_OUT}"; failed=1; }
+    rm_bucket "${bucket}"
+    assert_aws_ok "remove ${bucket}" || failed=1
+  done
+  return "${failed}"
 }
 
 # Dates bracket the Last-Modified time of the source just written by the case.
@@ -2626,17 +2671,40 @@ test_s3c604() {
   rm_bucket "${bucket}"
 }
 
+s3c605_reject_lock() {
+  local path="$1" body="$2" expected="$3" md5 code
+  shift 3
+  md5="$(openssl dgst -md5 -binary "${body}" | openssl base64 -A)" || return 1
+  code="$(s3_signed_curl PUT "${path}" -H "Content-MD5: ${md5}" "$@" --data "${body}")" || return 1
+  [ "${code}" = 400 ] && grep -Fq "<Code>${expected}</Code>" "${TEST_TMP}/curl.out" \
+    || { echo "${path}: expected ${expected} (HTTP ${code})"; return 1; }
+}
+
 test_s3c605() {
   local bucket="s3c605-lk-${RANDOM}-$$" vid marker
   aws_run s3api create-bucket --bucket "${bucket}" --object-lock-enabled-for-bucket
   assert_aws_ok || return 1
   make_test_file "${TEST_TMP}/s3c-v" 512
+  local until="2099-01-01T00:00:00Z" xml="${TEST_TMP}/s3c605.xml" key code
+  s3c605_reject_lock "/${bucket}/invalid-mode" "${TEST_TMP}/s3c-v" InvalidArgument \
+    -H 'x-amz-object-lock-mode: ARCHIVE' -H "x-amz-object-lock-retain-until-date: ${until}" || return 1
+  s3c605_reject_lock "/${bucket}/invalid-hold" "${TEST_TMP}/s3c-v" InvalidArgument \
+    -H 'x-amz-object-lock-legal-hold: on' || return 1
+  for key in invalid-mode invalid-hold; do
+    code="$(s3_signed_curl HEAD "/${bucket}/${key}")" || return 1
+    [ "${code}" = 404 ] || { echo "expected ${key} to be absent (HTTP ${code})"; return 1; }
+  done
+
   aws_run s3api put-object --bucket "${bucket}" --key f --body "${TEST_TMP}/s3c-v"
   assert_aws_ok || return 1
   vid="$(printf '%s' "${AWS_OUT}" | jq -r '.VersionId // empty')"
   [ -n "${vid}" ] && [ "${vid}" != "null" ] || { echo "put-object returned no VersionId"; return 1; }
   aws_run s3api put-object-legal-hold --bucket "${bucket}" --key f --version-id "${vid}" --legal-hold Status=ON
   assert_aws_ok || return 1
+  printf '<LegalHold><Status>on</Status></LegalHold>' > "${xml}" || return 1
+  s3c605_reject_lock "/${bucket}/f?legal-hold" "${xml}" MalformedXML -H 'Content-Type: application/xml' || return 1
+  printf '<Retention><Mode>ARCHIVE</Mode><RetainUntilDate>%s</RetainUntilDate></Retention>' "${until}" > "${xml}" || return 1
+  s3c605_reject_lock "/${bucket}/f?retention" "${xml}" MalformedXML -H 'Content-Type: application/xml' || return 1
   assert_object_lock_protects_version "${bucket}" f "${vid}" "${TEST_TMP}/s3c-v" || return 1
   # Simple delete without --version-id only creates a delete marker (allowed).
   aws_run s3api delete-object --bucket "${bucket}" --key f
