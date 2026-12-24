@@ -15,6 +15,10 @@
 set -Eeuo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+if [[ -n "${RUSTFS_S3_STRICT_CHECKS:-}" ]]; then
+  RUSTFS_S3_STRICT_CHECKS="$(python3 "${SCRIPT_DIR}/scripts/lib/s3_strict_checks.py")" || exit 1
+  export RUSTFS_S3_STRICT_CHECKS
+fi
 
 # ==================== Defaults ====================
 ACCESS_KEY="${RUSTFS_ACCESS_KEY:-rustfs@test}"
@@ -149,41 +153,44 @@ PY
   mkdir -p "${VALIDATION_ARTIFACTS_DIR}"
 }
 
-# ==================== SigV4 REST client (plain curl + aws cli presign) ====================
-# signed_rest <method> <path-with-query> [json-body] — SigV4 via aws-cli's
-# presigning for GET/HEAD and --data + sigv4 for the rest; requires the aws
-# CLI that every suite host already ships.
+# ==================== S3 CLI and signed REST requests ====================
 aws_run() {
   AWS_OUT="$(aws --endpoint-url "${API_ENDPOINT}" --region "${REGION}" "$@" 2>&1)"; AWS_CODE=$?
 }
 aws_code_of() { printf '%s' "$1" | grep -oE 'HTTP [0-9]{3}' | tail -1 | grep -oE '[0-9]+' || true; }
 
-# signed_rest <method> <path> [body-json]
-# Uses curl against the REST endpoint with SigV4 headers computed by the aws
-# CLI's embedded signer (aws s3api is not usable for /iceberg routes, so we
-# sign with a generic signed request through `aws curl` shim via presigned
-# query strings - presign covers all methods with a body via expiry URL).
+# signed_rest <method> <path> [body-json] [signing-service] [digest-encoding]
+# The same helper signs ordinary S3 probes and Iceberg REST requests.
 signed_rest() {
-  local method="$1" path="$2" body="${3:-}"
+  local method="$1" path="$2" body="${3:-}" service="${4:-}"
+  if [[ -z "$service" ]]; then
+    case "$path" in
+      "${REST_PATH%/}/v1/"*|"${COMPAT_PATH%/}/v1/"*) service=s3tables ;;
+      *) service=s3 ;;
+    esac
+  fi
   # shellcheck disable=SC2016
   RUSTFS_ACCESS_KEY="${ACCESS_KEY}" RUSTFS_SECRET_KEY="${SECRET_KEY}" RUSTFS_REGION="${REGION}" \
-    python3 - "$method" "${API_ENDPOINT}${path}" "${body}" <<'PYEOF'
-import sys, datetime, hashlib, hmac, os, urllib.request, urllib.error
+    python3 - "$method" "${API_ENDPOINT}${path}" "${body}" "${service}" "${5:-hex}" <<'PYEOF'
+import base64, sys, datetime, hashlib, hmac, os, urllib.request, urllib.error
 method, url, body = sys.argv[1], sys.argv[2], sys.argv[3]
 ak, sk, region = os.environ["RUSTFS_ACCESS_KEY"], os.environ["RUSTFS_SECRET_KEY"], os.environ["RUSTFS_REGION"]
-service = "s3"
+service = sys.argv[4]
 def _b(x): return x if isinstance(x, bytes) else x.encode("utf-8")
 def csign(key, msg): return hmac.new(_b(key), _b(msg), hashlib.sha256).digest()
 t = datetime.datetime.now(datetime.timezone.utc)
 amzdate, datestamp = t.strftime("%Y%m%dT%H%M%SZ"), t.strftime("%Y%m%d")
-payload_hash = hashlib.sha256(body.encode() if body else b"").hexdigest()
+digest = hashlib.sha256(body.encode())
+payload_hash = digest.hexdigest()
+# Iceberg clients can send a Base64 header while signing a hex payload hash.
+header_hash = base64.b64encode(digest.digest()).decode("ascii") if sys.argv[5] == "base64" else payload_hash
 from urllib.parse import urlparse, urlsplit, parse_qsl, urlencode, quote
 p = urlsplit(url)
 # canonical path must keep the URL-encoded segments exactly as sent
 canonical_path = p.path
 host = p.netloc
 canonical_query = urlencode(sorted(parse_qsl(p.query)))
-canonical_headers = f"host:{host}\nx-amz-content-sha256:{payload_hash}\nx-amz-date:{amzdate}\n"
+canonical_headers = f"host:{host}\nx-amz-content-sha256:{header_hash}\nx-amz-date:{amzdate}\n"
 signed_headers = "host;x-amz-content-sha256;x-amz-date"
 canonical_request = "\n".join([method, canonical_path, canonical_query, canonical_headers, signed_headers, payload_hash])
 scope = f"{datestamp}/{region}/{service}/aws4_request"
@@ -194,7 +201,7 @@ auth = (f"AWS4-HMAC-SHA256 Credential={ak}/{scope}, SignedHeaders={signed_header
 req = urllib.request.Request(url, data=(body.encode() if body else (None if method in ("GET","HEAD","DELETE") else b"")), method=method)
 req.add_header("Authorization", auth)
 req.add_header("x-amz-date", amzdate)
-req.add_header("x-amz-content-sha256", payload_hash)
+req.add_header("x-amz-content-sha256", header_hash)
 if body: req.add_header("Content-Type", "application/json")
 try:
     with urllib.request.urlopen(req, timeout=20) as resp:
@@ -223,6 +230,9 @@ remote_root() {
 rustfs_table_config() {
   local volumes="http://rustfs-node{1...4}:9000/data/rustfs{1...4}/mnmd"
   if [ -n "${VALIDATION_CASE}" ]; then volumes="/data/rustfs{1...4}/table-${RUN_ID}"; fi
+  if [[ -n "${RUSTFS_S3_STRICT_CHECKS:-}" ]]; then
+    printf 'RUSTFS_S3_STRICT_CHECKS=%s\n' "$RUSTFS_S3_STRICT_CHECKS"
+  fi
   cat <<CFG
 RUSTFS_ACCESS_KEY=${ACCESS_KEY}
 RUSTFS_SECRET_KEY=${SECRET_KEY}
@@ -357,7 +367,7 @@ test_tbl101() {
   RUSTFS_ACCESS_KEY="${ACCESS_KEY}" RUSTFS_SECRET_KEY="${SECRET_KEY}" RUSTFS_ENDPOINT="${API_ENDPOINT}" \
     "${venv}/bin/python" "${SMOKE_SCRIPT}" \
       --endpoint "${API_ENDPOINT}" --access-key "${ACCESS_KEY}" --secret-key "${SECRET_KEY}" \
-      --bucket "tblsmoke${RUN_ID}" --profile rustfs --cleanup --replace \
+      --bucket "tblsmoke${RUN_ID}" --profile rustfs --rest-signing-name s3tables --cleanup --replace \
       --skip-catalog-api-probes
 }
 
@@ -435,7 +445,31 @@ check_warehouse_head() {
   check_warehouse_read_versions "${request_id}"
 }
 
+check_catalog_payloads() {
+  local name="$1" prefix path
+  for prefix in "$REST_PATH" "$COMPAT_PATH"; do
+    path="${prefix%/}/v1/${bucket}/namespaces"
+    REST_OUT="$(signed_rest POST "$path" "{\"namespace\":[\"$name\"]}" s3tables base64)"
+    if [[ ",${RUSTFS_S3_STRICT_CHECKS:-}," == *,payload-sha256,* ]]; then
+      [[ "$(rest_code)" == 400 ]] && rest_body | jq -e \
+        '.error | .code == 400 and .type == "BadRequestException" and (.message | contains("x-amz-content-sha256"))' >/dev/null \
+        || { echo "unexpected Base64 rejection at $prefix: HTTP $(rest_code)"; return 1; }
+      REST_OUT="$(signed_rest GET "$path/$name")"
+      [[ "$(rest_code)" == 404 ]] && rest_body | jq -e '.error.type == "NoSuchNamespaceException"' >/dev/null \
+        || { echo "rejected namespace must be absent at $prefix"; return 1; }
+    else
+      [[ "$(rest_code)" == 200 ]] || { echo "Base64 namespace write at $prefix: HTTP $(rest_code)"; return 1; }
+      REST_OUT="$(signed_rest GET "$path/$name")"
+      [[ "$(rest_code)" == 200 ]] && rest_body | jq -e --arg name "$name" '.namespace == [$name]' >/dev/null \
+        || { echo "cannot read back Base64 namespace at $prefix"; return 1; }
+      REST_OUT="$(signed_rest DELETE "$path/$name")"
+      [[ "$(rest_code)" == 204 ]] || { echo "cannot remove Base64 namespace at $prefix"; return 1; }
+    fi
+  done
+}
+
 test_tbl103() {
+  check_catalog_payloads "${ns}digest" || return 1
   local ns_path="${REST_PATH}/v1/${bucket}/namespaces"
   REST_OUT="$(signed_rest POST "${ns_path}" '{"namespace":["'"${ns}"'"]}')" 
   [ "$(rest_code)" = "200" ] || { echo "create namespace HTTP $(rest_code): $(rest_body)"; return 1; }
@@ -595,6 +629,18 @@ test_tbl106() {
   printf '%s' "$(rest_body)" | jq -e '.version != null or (has("overrides"))' >/dev/null || { echo "config body malformed: $(rest_body)"; return 1; }
   REST_OUT="$(signed_rest GET "${COMPAT_PATH}/v1/config")"
   [ "$(rest_code)" = "200" ] || { echo "compat config HTTP $(rest_code): $(rest_body)"; return 1; }
+  local prefix
+  for prefix in "$REST_PATH" "$COMPAT_PATH"; do
+    REST_OUT="$(signed_rest GET "${prefix}/v1/config" "" s3)"
+    if [[ ",${RUSTFS_S3_STRICT_CHECKS:-}," == *,catalog-service,* ]]; then
+      if [[ "$(rest_code)" != 400 ]] || ! rest_body | jq -e '.error.code == 400 and .error.type == "BadRequestException"' >/dev/null; then
+        echo "unexpected s3 scope response on ${prefix}: $(rest_code)"
+        return 1
+      fi
+    else
+      [[ "$(rest_code)" == 200 ]] || { echo "legacy s3 scope refused on ${prefix}: $(rest_code)"; return 1; }
+    fi
+  done
   # unauthenticated request must be rejected
   local code
   code="$(curl -s -o /dev/null -w '%{http_code}' --max-time 6 "${API_ENDPOINT}${REST_PATH}/v1/config")"
