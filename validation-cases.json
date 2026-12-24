@@ -11596,6 +11596,33 @@
           }
         },
         {
+          "id": "source-procedure.kms.kms-503",
+          "source_status": "procedure-ready",
+          "priority": "P1",
+          "channels": [
+            "s3-api",
+            "admin-api"
+          ],
+          "assertions": [
+            "KMS-503 executes the existing isolated procedure from rustfs-kms-test.sh.",
+            "The procedure retains its original response assertions, cleanup handling, and failure evidence."
+          ],
+          "probes": {
+            "sourceCase": "KMS-503",
+            "executionMode": "configured-endpoint",
+            "runner": "rustfs-kms-test.sh",
+            "topology": "configured-suite"
+          },
+          "reuse_candidates": {
+            "suites": [
+              "rustfs-kms-test.sh"
+            ],
+            "case_ids": [
+              "KMS-503"
+            ]
+          }
+        },
+        {
           "id": "source-procedure.kms.kms-307",
           "source_status": "procedure-ready",
           "priority": "P1",
