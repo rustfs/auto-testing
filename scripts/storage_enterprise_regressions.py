@@ -25,7 +25,7 @@ from __future__ import annotations
 
 import argparse
 import base64
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 import hashlib
 import json
 import os
@@ -119,6 +119,7 @@ class EnterpriseContext:
     bulk_delete_count: int = 1000
     stor138_interruption: str | None = None
     stor138_rejoin: bool = False
+    admin_client: SigV4Client | None = None
 
 
 # ---------------------------------------------------------------------------
@@ -149,7 +150,7 @@ def _check_quota_interruption(ctx: EnterpriseContext, phase: str) -> None:
     client, peer = ctx.client, ctx.peer_client
     bucket = unique_bucket("stor138-int")
     require_status(client.request("PUT", f"/{bucket}"), (200, 204), "CreateBucket for interrupted PUT")
-    _set_quota_v2(client, bucket, 32768)
+    _set_quota_v2(ctx.admin_client or client, bucket, 32768)
     seed = b"R" * 8192
     require_status(client.request("PUT", f"/{bucket}/retained.bin", body=seed), 200, "seed 8 KiB")
 
@@ -194,7 +195,7 @@ def _check_quota_rejoin(ctx: EnterpriseContext) -> None:
     bucket = unique_bucket("stor138-return")
     require_status(client.request("PUT", f"/{bucket}"), (200, 204), "CreateBucket for node rejoin")
     limit = 128 * 1024
-    _set_quota_v2(client, bucket, limit)
+    _set_quota_v2(ctx.admin_client or client, bucket, limit)
 
     # Use three distinct quota shards. The last PUT changes the allocator while the peer is away.
     first = "exp/4096/00000000.bin"
@@ -247,7 +248,7 @@ def case_stor_138(ctx: EnterpriseContext) -> dict[str, Any]:
     bucket = unique_bucket("stor138")
     require_status(client.request("PUT", f"/{bucket}"), (200, 204), "CreateBucket stor138")
 
-    _set_quota_v2(client, bucket, 8192)
+    _set_quota_v2(ctx.admin_client or client, bucket, 8192)
 
     # 1. Cross-node quota reload (#8728, #9271): peer node enforces 8 KiB immediately.
     over_peer = peer.request("PUT", f"/{bucket}/too-big-peer.bin", body=b"X" * 9000)
@@ -820,6 +821,8 @@ CASES = {
 
 
 def _extra_args(parser: argparse.ArgumentParser) -> None:
+    parser.add_argument("--admin-endpoint", default=os.environ.get("RUSTFS_ADMIN_ENDPOINT"),
+                        help="Management URL for quota configuration and fixture control (defaults to the S3 URL).")
     parser.add_argument("--peer-endpoint", default=os.environ.get("RUSTFS_PEER_ENDPOINT"))
     parser.add_argument("--site2-endpoint", default=os.environ.get("RUSTFS_SITE2_ENDPOINT"))
     parser.add_argument("--generic-s3-endpoint", default=os.environ.get("RUSTFS_GENERIC_S3_ENDPOINT"))
@@ -840,16 +843,18 @@ def _build_ctx(args: argparse.Namespace, client: SigV4Client) -> EnterpriseConte
     peer = SigV4Client(args.peer_endpoint or client.endpoint, client.access_key, client.secret_key, region=client.region)
     site2 = SigV4Client(args.site2_endpoint or client.endpoint, client.access_key, client.secret_key, region=client.region)
     generic = SigV4Client(args.generic_s3_endpoint or client.endpoint, client.access_key, client.secret_key, region=client.region)
+    admin = replace(client, endpoint=args.admin_endpoint) if args.admin_endpoint else client
     return EnterpriseContext(
         client=client,
         peer_client=peer,
         site2_client=site2,
         generic_s3_client=generic,
-        telemetry=HttpEnterpriseTelemetryHook(collector_url=args.collector_url, client=client),
+        telemetry=HttpEnterpriseTelemetryHook(collector_url=args.collector_url, client=admin),
         flat_object_count=args.flat_object_count,
         bulk_delete_count=args.bulk_delete_count,
         stor138_interruption=args.stor138_interruption,
         stor138_rejoin=args.stor138_rejoin,
+        admin_client=admin,
     )
 
 

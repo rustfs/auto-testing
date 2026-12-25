@@ -152,6 +152,37 @@ wait_s3_ready
         self.assertIn("RUSTFS_WARP_READY_TIMEOUT:-240", text)
         self.assertGreaterEqual(text.count("wait_s3_ready"), 3)
 
+    def test_storage_quota_keeps_seed_on_s3_and_set_clear_on_management(self):
+        shell = r"""
+            source "$1"
+            ENDPOINT=http://fixture.invalid:9000
+            new_bucket() { :; }
+            make_test_file() { printf x > "$1"; }
+            quota_v1_mpu_file() { printf '%s\t%s\tcomplete\t200\tok\t0\t\t\n' "$1" "$3" >> "$5"; }
+            curl() {
+              local url="${!#}"
+              printf '%s\n' "$url" >> "$REQUEST_LOG"
+              case "$url" in
+                */rustfs/admin/v3/quota/*) printf 200 ;;
+                *) printf '200\t0\n' ;;
+              esac
+            }
+            test_stor141
+        """
+        for admin in ("", "https://fixture.invalid:9001"):
+            with self.subTest(admin=admin), tempfile.TemporaryDirectory() as directory:
+                log = Path(directory) / "requests"
+                result = subprocess.run(
+                    ["bash", "-c", shell, "_", str(ROOT / "rustfs-storage-test.sh")],
+                    env={**os.environ, "REQUEST_LOG": str(log), "RUSTFS_ADMIN_ENDPOINT": admin},
+                    capture_output=True, text=True, timeout=15,
+                )
+                self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+                quota = (admin or "http://fixture.invalid:9000") + "/rustfs/admin/v3/quota/stor141-mpu"
+                self.assertEqual(log.read_text().splitlines(), [
+                    quota, "http://fixture.invalid:9000/stor141-mpu/seed", quota,
+                ])
+
     def test_rc_alias_retry_in_s3_compat_storage_and_kms_suites(self):
         for rel in ("rustfs-s3-compat-test.sh", "rustfs-storage-test.sh", "rustfs-kms-test.sh"):
             text = (ROOT / rel).read_text(encoding="utf-8")

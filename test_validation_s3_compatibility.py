@@ -97,6 +97,37 @@ class S3CompatibilityCatalogTests(unittest.TestCase):
                 actual = [line for line in result.stdout.splitlines() if line.startswith("RUSTFS_OUTBOUND_ALLOW_ORIGINS=")]
                 self.assertEqual(actual, ["RUSTFS_OUTBOUND_ALLOW_ORIGINS=" + origin] if allowed else [])
 
+    def test_snowball_quota_uses_the_rc_management_endpoint(self) -> None:
+        shell = r"""
+            source "$1"
+            ENDPOINT=http://fixture.invalid:9000
+            new_bucket() { :; }
+            rm_bucket() { :; }
+            rc() { printf '%s %s\n' "$RC_ADMIN_ENDPOINT_local" "$*" >> "$REQUEST_LOG"; }
+            aws() {
+              [ "$1 $2" = "--endpoint-url $ENDPOINT" ] || return 99
+              case "$*" in
+                *"--key a.tar "*) return 0 ;;
+                *"--key big.txt"*) echo NoSuchKey; return 1 ;;
+                *) echo QuotaExceeded; return 1 ;;
+              esac
+            }
+            if test_snw110; then exit 0; else exit "$?"; fi
+        """
+        endpoint = "http://fixture.invalid:9001"
+        with tempfile.TemporaryDirectory() as directory:
+            log = Path(directory) / "requests"
+            result = subprocess.run(
+                ["bash", "-c", shell, "_", str(SCRIPT)],
+                env={**os.environ, "REQUEST_LOG": str(log), "RUSTFS_ADMIN_ENDPOINT": endpoint},
+                text=True, capture_output=True, timeout=15,
+            )
+            self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+            self.assertEqual(log.read_text().splitlines(), [
+                f"{endpoint} quota set local/snw110-b1 1KB",
+                f"{endpoint} quota clear local/snw110-b1",
+            ])
+
     def test_every_existing_compatibility_case_is_catalogued_and_reusable(self) -> None:
         source = SCRIPT.read_text(encoding="utf-8")
         source_cases = dict(

@@ -47,6 +47,10 @@ PACKAGES_DIR="/home/rustfs/packages"
 PACKAGE_FILE="rustfs.deb"
 PACKAGE_SHA256="${PACKAGE_SHA256:-}"
 
+# Set RUSTFS_ADMIN_ENDPOINT to the management URL on split-listener deployments.
+if [ -n "${RUSTFS_ADMIN_ENDPOINT:-}" ]; then
+  export RC_ADMIN_ENDPOINT_local="${RUSTFS_ADMIN_ENDPOINT}"
+fi
 ACCESS_KEY="${RUSTFS_ACCESS_KEY:-rustfs@test}"
 SECRET_KEY="${RUSTFS_SECRET_KEY:-rustfs@test}"
 REGION="us-east-1"
@@ -4242,6 +4246,7 @@ PY
   aws_run s3api head-object --bucket "snw110-b1" --key "big.txt"
   assert_aws_fails_with "404|NoSuchKey" || { echo "over-quota entry stored with ignore-errors"; return 1; }
   rc_run quota clear "local/snw110-b1"
+  assert_rc_ok "clear quota" || return 1
   rm_bucket "snw110-b1"
 }
 

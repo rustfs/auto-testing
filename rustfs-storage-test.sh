@@ -49,7 +49,11 @@ PACKAGES_DIR="/home/rustfs/packages"
 PACKAGE_FILE="rustfs.deb"
 PACKAGE_SHA256="${PACKAGE_SHA256:-}"
 
-API_ENDPOINT="${RUSTFS_API_ENDPOINT:-${RUSTFS_RC_ENDPOINT:-http://rustfs-node1:9000}}"
+API_ENDPOINT="${RUSTFS_ADMIN_ENDPOINT:-${RUSTFS_API_ENDPOINT:-${RUSTFS_RC_ENDPOINT:-http://rustfs-node1:9000}}}"
+# Set RUSTFS_ADMIN_ENDPOINT to the management URL on split-listener deployments.
+if [ -n "${RUSTFS_ADMIN_ENDPOINT:-}" ]; then
+  export RC_ADMIN_ENDPOINT_local="${RUSTFS_ADMIN_ENDPOINT}"
+fi
 ACCESS_KEY="${RUSTFS_ACCESS_KEY:-rustfs@test}"
 SECRET_KEY="${RUSTFS_SECRET_KEY:-rustfs@test}"
 REGION="us-east-1"
@@ -475,7 +479,7 @@ admin_api() {
   local amz_date date_stamp host_port
   local canonical_headers signed_headers canonical_request string_to_sign
   local scope k_date k_region k_service k_signing signature auth
-  local url tmp code
+  local scheme=http url tmp code
 
   if [ "${DRY_RUN}" -eq 1 ]; then
     log "DRY-RUN: admin API ${method} ${API_ENDPOINT}${path}${query:+?${query}}"
@@ -515,7 +519,8 @@ $(sha256_hex "${canonical_request}")"
   signature="$(hmac_sha256_hex "${k_signing}" "${string_to_sign}")"
   auth="AWS4-HMAC-SHA256 Credential=${ACCESS_KEY}/${scope}, SignedHeaders=${signed_headers}, Signature=${signature}"
 
-  url="http://${host_port}${path}${query:+?${query}}"
+  if [[ "${API_ENDPOINT}" == https://* ]]; then scheme=https; fi
+  url="${scheme}://${host_port}${path}${query:+?${query}}"
   tmp="$(mktemp)"
   local curl_args=(-X "${method}")
   if [ -n "${body}" ]; then
@@ -818,7 +823,7 @@ quota_v1_put() {
 quota_v1_seed() {
   local bucket="$1" limit="$2" body="$3" sha="$4" output="$5" deadline
   new_bucket "${bucket}" || return 1
-  API_ENDPOINT="${ENDPOINT}" admin_api PUT "/rustfs/admin/v3/quota/${bucket}" "" \
+  API_ENDPOINT="${RUSTFS_ADMIN_ENDPOINT:-${ENDPOINT}}" admin_api PUT "/rustfs/admin/v3/quota/${bucket}" "" \
     "{\"quota\":${limit},\"quota_type\":\"HARD\",\"reservation_protocol\":1}" >/dev/null || return 1
   [ "$(admin_api_code)" = 200 ] || { echo "setting the v1 hard quota failed"; return 1; }
   deadline=$((SECONDS + 90))
@@ -1040,7 +1045,7 @@ test_stor141() {
   quota_v1_seed "${bucket}" 17179869184 "${fixture}/seed" "${seed_sha}" "${fixture}/warm" || return 1
   for mode in hard unlimited; do
     if [ "${mode}" = unlimited ]; then
-      API_ENDPOINT="${ENDPOINT}" admin_api DELETE "/rustfs/admin/v3/quota/${bucket}" "" "" > /dev/null || return 1
+      API_ENDPOINT="${RUSTFS_ADMIN_ENDPOINT:-${ENDPOINT}}" admin_api DELETE "/rustfs/admin/v3/quota/${bucket}" "" "" > /dev/null || return 1
       case "$(admin_api_code)" in
         200|204) ;;
         *) echo "clearing the v1 hard quota failed"; return 1 ;;

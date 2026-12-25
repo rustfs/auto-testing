@@ -26,8 +26,9 @@ from scripts import storage_enterprise_regressions as mod
 
 
 class _MockEnterpriseState:
-    def __init__(self, defect: str | None = None) -> None:
+    def __init__(self, defect: str | None = None, *, split_quota_endpoint: bool = False) -> None:
         self.defect = defect
+        self.split_quota_endpoint = split_quota_endpoint
         self.lock = threading.Lock()
         self.buckets: dict[str, dict] = {}
         self.objects: dict[str, dict[str, list[dict]]] = {}  # primary
@@ -90,8 +91,11 @@ def _make_handler(state: _MockEnterpriseState, role: str):
             full_path, bucket, key, q = self._parse()
             body = self._read_body()
             with state.lock:
-                # Admin Quota v2
-                if full_path == "/rustfs/admin/v3/set-bucket-quota":
+                quota_path = full_path == "/rustfs/admin/v3/set-bucket-quota"
+                if state.split_quota_endpoint and quota_path != (role == "admin"):
+                    self._err(404, "NotFound")
+                    return
+                if quota_path:
                     b = q["bucket"]
                     state.quotas[b] = int(json.loads(body.decode())["quota"])
                     state.usage.setdefault(b, 0)
@@ -546,29 +550,34 @@ class _MockTelemetryHook:
 
 class StorageEnterpriseRegressionsTests(unittest.TestCase):
     def _run_case(
-        self, case_id: str, defect: str | None = None, interruption: str | None = None, *, rejoin: bool = False
+        self, case_id: str, defect: str | None = None, interruption: str | None = None, *,
+        rejoin: bool = False, split_quota_endpoint: bool = False,
     ):
-        state = _MockEnterpriseState(defect=defect)
+        state = _MockEnterpriseState(defect=defect, split_quota_endpoint=split_quota_endpoint)
         srvs = {}
         threads = []
-        for role in ("primary", "peer", "site2", "generic"):
+        roles = ("primary", "peer", "site2", "generic")
+        for role in (*roles, "admin") if split_quota_endpoint else roles:
             srv = ThreadingHTTPServer(("127.0.0.1", 0), _make_handler(state, role))
             t = threading.Thread(target=srv.serve_forever, kwargs={"poll_interval": 0.05}, daemon=True)
             t.start()
             srvs[role] = srv
             threads.append(t)
         try:
-            ctx = mod.EnterpriseContext(
-                client=SigV4Client(f"http://127.0.0.1:{srvs['primary'].server_port}", "ak", "sk"),
-                peer_client=SigV4Client(f"http://127.0.0.1:{srvs['peer'].server_port}", "ak", "sk"),
-                site2_client=SigV4Client(f"http://127.0.0.1:{srvs['site2'].server_port}", "ak", "sk"),
-                generic_s3_client=SigV4Client(f"http://127.0.0.1:{srvs['generic'].server_port}", "ak", "sk"),
-                telemetry=_MockTelemetryHook(state),
-                flat_object_count=25,
-                bulk_delete_count=20,
-                stor138_interruption=interruption,
-                stor138_rejoin=rejoin,
-            )
+            def endpoint(role):
+                return f"http://127.0.0.1:{srvs[role].server_port}"
+
+            parser = argparse.ArgumentParser()
+            mod._extra_args(parser)
+            args = parser.parse_args([
+                "--peer-endpoint", endpoint("peer"), "--site2-endpoint", endpoint("site2"),
+                "--generic-s3-endpoint", endpoint("generic"), "--flat-object-count", "25",
+                "--bulk-delete-count", "20", "--admin-endpoint",
+                endpoint("admin" if split_quota_endpoint else "primary"),
+            ])
+            args.stor138_interruption, args.stor138_rejoin = interruption, rejoin
+            ctx = mod._build_ctx(args, SigV4Client(endpoint("primary"), "ak", "sk"))
+            ctx.telemetry = _MockTelemetryHook(state)
             _, fn = mod.CASES[case_id]
             return fn(ctx)
         finally:
@@ -597,6 +606,10 @@ class StorageEnterpriseRegressionsTests(unittest.TestCase):
             CaseFailed, "distinct peer"
         ):
             mod.case_stor_138(ctx)
+
+    def test_quota_configuration_uses_the_management_listener(self):
+        result = self._run_case("STOR-138", rejoin=True, interruption="reserved", split_quota_endpoint=True)
+        self.assertIs(result["rejoin"], True)
 
     def test_quota_rejoin(self):
         result = self._run_case("STOR-138", rejoin=True)
