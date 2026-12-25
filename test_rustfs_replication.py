@@ -288,6 +288,93 @@ python3() { printf '%s %s\n' "${RUSTFS_ACCESS_KEY}:${RUSTFS_SECRET_KEY}" "$*"; r
 
 
 class SiteReplicationTests(unittest.TestCase):
+    def test_signed_target_body_is_sent_on_stdin(self):
+        script = r'''
+source "$1/rustfs-replication-test.sh"
+ACCESS_KEY=fixture
+SECRET_KEY=fixture-secret
+curl() {
+  [[ "$*" != *fixture-secret* && "$*" == *"--data-binary @-"* ]] || return 1
+  [ "$(cat)" = '{"secretKey":"fixture-secret"}' ] || return 1
+  printf 200
+}
+signed_request http://localhost PUT /rustfs/admin/v3/set-remote-target "bucket=b1" '{"secretKey":"fixture-secret"}'
+[ "$(signed_code)" = 200 ]
+curl() {
+  [[ "$*" != *--data-binary* && "$*" == *"-X GET"* ]] || return 1
+  printf 200
+}
+signed_request http://localhost GET /rustfs/admin/v3/list-remote-targets "bucket=b1"
+[ "$(signed_code)" = 200 ]
+'''
+        result = subprocess.run(["bash", "-c", script, "_", str(ROOT)], capture_output=True, text=True, timeout=10)
+        self.assertEqual(result.returncode, 0, result.stderr)
+
+    def test_combined_target_update_checks_original_ownership_and_readback(self):
+        script = r'''
+source "$1/rustfs-replication-test.sh"
+endpoint_host_prefix() { echo node; }
+SITE2_HOSTPORT=peer:19000
+SITE2_ENDPOINT=http://peer:19000
+ACCESS_KEY=fixture
+SECRET_KEY=fixture-secret
+new_versioned_bucket() { printf '%s' "$2" > "$TEST_TMP/src"; }
+rm_bucket_force() { [ "$2" = "$(cat "$TEST_TMP/src")" ] && echo cleaned; }
+node1_admin_api() {
+  echo 200 > "$SIGNED_CODE_FILE"
+  if [ "$1:$2" = GET:/rustfs/admin/v3/site-replication/info ]; then
+    echo '{"sites":[{"deploymentID":"site-b","endpoint":"http://peer:19000"}]}'
+    return
+  fi
+  local src endpoint=peer:19000
+  src="$(cat "$TEST_TMP/src")"
+  case "$1:$2" in
+    PUT:/rustfs/admin/v3/set-remote-target)
+      jq -e '.type == "replication" and .targetbucket == "site103-b1" and .secure == false
+          and .insecureTLS == false and (has("skipTlsVerify") | not)
+          and .credentials == {accessKey:"fixture",secretKey:"fixture-secret"}' <<<"$4" >/dev/null || return 1
+      if [ "$3" = "bucket=$src" ]; then
+        jq -e '.endpoint == "node2:9000" and (has("arn") | not)' <<<"$4" >/dev/null || return 1
+      else
+        [ "$3" = "bucket=$src&update=true&creds=true&tls=true" ] || return 1
+        if [ -f "$TEST_TMP/updated" ]; then
+          jq -e '.arn == "arn:target" and .endpoint == "node2:9000"' <<<"$4" >/dev/null || return 1
+          touch "$TEST_TMP/rejected"
+          [ "$CASE" != accepted-peer ] || { echo '"arn:target"'; return; }
+          echo 400 > "$SIGNED_CODE_FILE"
+          [ "$CASE" != malformed ] || { echo 'InvalidRequest fixture-secret'; return; }
+          echo 'InvalidRequest: cannot change site-replication peer'
+          return
+        fi
+        jq -e '.arn == "arn:target" and .endpoint == "peer:19000"' <<<"$4" >/dev/null || return 1
+        touch "$TEST_TMP/updated"
+        [ "$CASE" != rejected-ordinary ] || { echo 400 > "$SIGNED_CODE_FILE"; echo fixture-secret; return; }
+        [ "$CASE" != changed-arn ] || { echo '"arn:wrong"'; return; }
+      fi
+      echo '"arn:target"' ;;
+    GET:/rustfs/admin/v3/list-remote-targets)
+      [ "$3" = "bucket=$src" ] || return 1
+      if [ -f "$TEST_TMP/rejected" ]; then
+        [ "$CASE" != persisted-rejection ] || endpoint=node2:9000
+      else
+        [ "$CASE" != ignored-update ] || endpoint=node2:9000
+      fi
+      jq -nc --arg ep "$endpoint" '[{arn:"arn:target",targetbucket:"site103-b1",endpoint:$ep,credentials:{accessKey:"fixture"},
+          deploymentID:"site-b",secure:false,skipTlsVerify:false}]' ;;
+    *) return 1 ;;
+  esac
+}
+check_combined_target_update site103-b1
+'''
+        for case in ("success", "rejected-ordinary", "changed-arn", "ignored-update",
+                     "accepted-peer", "malformed", "persisted-rejection"):
+            with self.subTest(case=case):
+                result = subprocess.run(["bash", "-c", script, "_", str(ROOT)],
+                                        env={**os.environ, "CASE": case}, capture_output=True, text=True, timeout=10)
+                self.assertNotIn("fixture-secret", result.stdout + result.stderr)
+                self.assertIn("cleaned", result.stdout)
+                self.assertEqual(result.returncode == 0, case == "success", result.stdout + result.stderr)
+
     SITE101_HARNESS = r"""
 API_ENDPOINT=http://first
 SITE2_ENDPOINT=http://second

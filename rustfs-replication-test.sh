@@ -463,7 +463,6 @@ signed_request() {
   local canonical_headers signed_headers canonical_request string_to_sign
   local scope k_secret k_date k_region k_service k_signing signature auth
   local url tmp code raw_query
-  local curl_body=()
 
   if [ "${DRY_RUN}" -eq 1 ]; then
     log "DRY-RUN: signed ${method} ${endpoint}${path}${query:+?${query}}"
@@ -512,20 +511,22 @@ $(sha256_hex "${canonical_request}")"
 
   url="http://${host_port}${path}${raw_query:+?${raw_query}}"
   tmp="$(mktemp)"
+  set --
   if [ -n "${body}" ]; then
-    curl_body=(-d "${body}")
+    # Target updates carry credentials. Keep the request body out of curl's argv.
+    set -- --data-binary @-
   fi
   # Keep whatever -w printed even when curl exits non-zero (e.g. a reset
   # keep-alive connection after the response arrived): the body below is
   # authoritative proof the transaction completed, and clobbering the code
   # to 000 would fail cases that actually succeeded.
-  code="$(curl -sS --max-time "${API_REQUEST_TIMEOUT}" -o "${tmp}" -w '%{http_code}' \
+  code="$(printf '%s' "${body}" | curl -sS --max-time "${API_REQUEST_TIMEOUT}" -o "${tmp}" -w '%{http_code}' \
     -H "Host: ${host_port}" \
     -H "Content-Type: ${content_type}" \
     -H "x-amz-content-sha256: UNSIGNED-PAYLOAD" \
     -H "x-amz-date: ${amz_date}" \
     -H "Authorization: ${auth}" \
-    "${curl_body[@]}" -X "${method}" "${url}")"
+    "$@" -X "${method}" "${url}")"
   [ -n "${code}" ] || code="000"
   # Publish via a file, not a variable: callers invoke signed_request inside
   # $(...) command substitution, and a variable set in that subshell can never
@@ -2033,6 +2034,58 @@ test_site102() {
   admin_wait_user admin_api "user visible on site1" siteuser102 || return 1
 }
 
+# rustfs/rustfs#10932 and #10948. Start with an ordinary target on the second
+# node of site1, then move it to the registered site2 endpoint. Check ownership
+# against the stored target even when the credentials update installs a peer ID
+# before the TLS option is processed. The HTTP fixture requires insecureTLS=false.
+check_combined_target_update() (
+  local dst="$1" src ordinary peer_id body arn response query list
+  src="site103-update-$(openssl rand -hex 6)" || return 1
+  ordinary="$(endpoint_host_prefix)2:9000"
+  response="$(node1_admin_api GET /rustfs/admin/v3/site-replication/info)" || return 1
+  [ "$(signed_code)" = 200 ] || return 1
+  peer_id="$(jq -er --arg ep "${SITE2_ENDPOINT}" '.sites[] | select(.endpoint == $ep)
+      | .deploymentID | strings | select(length > 0)' <<<"${response}")" || return 1
+  trap 'rm_bucket_force main "${src}"' EXIT
+  new_versioned_bucket main "${src}" || return 1
+  body="$(printf '%s' "${SECRET_KEY}" | jq -Rsc --arg ak "${ACCESS_KEY}" --arg ep "${ordinary}" --arg dst "${dst}" \
+      '{type:"replication",endpoint:$ep,targetbucket:$dst,secure:false,insecureTLS:false,
+        credentials:{accessKey:$ak,secretKey:.}}')" || return 1
+  response="$(node1_admin_api PUT /rustfs/admin/v3/set-remote-target "bucket=${src}" "${body}")" || return 1
+  [ "$(signed_code)" = 200 ] || { echo "ordinary target setup failed, HTTP $(signed_code)"; return 1; }
+  arn="$(jq -er 'strings | select(startswith("arn:"))' <<<"${response}")" || return 1
+  query="bucket=${src}&update=true&creds=true&tls=true"
+  body="$(jq -c --arg arn "${arn}" '.arn = $arn' <<<"${body}")" || return 1
+  local replacement
+  replacement="$(jq -c --arg ep "${SITE2_HOSTPORT}" '.endpoint = $ep' <<<"${body}")" || return 1
+  response="$(node1_admin_api PUT /rustfs/admin/v3/set-remote-target "${query}" "${replacement}")" || return 1
+  if [ "$(signed_code)" != 200 ] || ! jq -e --arg arn "${arn}" '. == $arn' <<<"${response}" >/dev/null; then
+    echo "combined credentials and TLS update failed, HTTP $(signed_code)"
+    return 1
+  fi
+
+  # Read back both the successful update and the subsequent rejected reversal.
+  local stage
+  for stage in updated rejected; do
+    if [ "${stage}" = rejected ]; then
+      response="$(node1_admin_api PUT /rustfs/admin/v3/set-remote-target "${query}" "${body}")" || return 1
+      if [[ "$(signed_code)" != 400 || "${response}" != *InvalidRequest* || "${response}" != *site-replication* ]]; then
+        echo "expected a site peer connection refusal, HTTP $(signed_code)"
+        return 1
+      fi
+    fi
+    list="$(node1_admin_api GET /rustfs/admin/v3/list-remote-targets "bucket=${src}")" || return 1
+    if [ "$(signed_code)" != 200 ] || ! jq -e --arg arn "${arn}" --arg ep "${SITE2_HOSTPORT}" \
+        --arg dst "${dst}" --arg id "${peer_id}" --arg ak "${ACCESS_KEY}" '[.[] | select(.arn == $arn)] | length == 1
+          and .[0].endpoint == $ep and .[0].targetbucket == $dst and .[0].deploymentID == $id
+          and .[0].credentials.accessKey == $ak and (.[0].credentials.secretKey // "") == ""
+          and .[0].secure == false and .[0].skipTlsVerify == false' <<<"${list}" >/dev/null; then
+      echo "peer binding changed or missing after ${stage} request"
+      return 1
+    fi
+  done
+)
+
 test_site103() {
   aws_run s3api create-bucket --bucket site103-b1
   assert_aws_ok "create-bucket site103-b1" || return 1
@@ -2048,6 +2101,7 @@ test_site103() {
   aws_wait_ep "${API_ENDPOINT}" "object from site2 on site1" \
     s3api head-object --bucket site103-b1 --key from2.bin \
     || { rm_bucket_force main site103-b1; return 1; }
+  check_combined_target_update site103-b1 || { rm_bucket_force main site103-b1; return 1; }
   rm_bucket_force main site103-b1
 }
 
