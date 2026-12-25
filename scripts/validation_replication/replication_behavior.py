@@ -19,6 +19,7 @@ import urllib.error
 import urllib.parse
 import urllib.request
 import xml.etree.ElementTree as ET
+from contextlib import closing
 from dataclasses import asdict, dataclass, field
 from datetime import datetime, timezone
 UTC = timezone.utc
@@ -93,6 +94,7 @@ class Site:
     endpoint: str
     access_key: str
     secret_key: str
+    admin_endpoint: str | None = None
 
 
 @dataclass
@@ -204,8 +206,12 @@ class ReplicationHarness:
         self.expected_rc_binary_sha256 = os.environ.get(
             "RUSTFS_EXPECTED_RC_SHA256", ""
         ).lower()
-        self.site_a = Site("site-a", args.endpoint_a.rstrip("/"), args.access_key, args.secret_key)
-        self.site_b = Site("site-b", args.endpoint_b.rstrip("/"), args.access_key, args.secret_key)
+        self.site_a = Site(
+            "site-a", args.endpoint_a.rstrip("/"), args.access_key, args.secret_key, args.admin_endpoint_a
+        )
+        self.site_b = Site(
+            "site-b", args.endpoint_b.rstrip("/"), args.access_key, args.secret_key, args.admin_endpoint_b
+        )
         self.alias_a = f"rv-a-{safe_name(args.run_id)[-12:]}"
         self.alias_b = f"rv-b-{safe_name(args.run_id)[-12:]}"
         self.client_a = self.s3_client(self.site_a)
@@ -425,8 +431,9 @@ class ReplicationHarness:
         body: bytes | None = None,
         content_type: str | None = None,
         timeout: float = 30,
+        endpoint: str | None = None,
     ) -> tuple[int, dict[str, str], bytes]:
-        url = f"{site.endpoint}{urllib.parse.quote(path, safe='/-._~')}"
+        url = f"{endpoint or site.endpoint}{urllib.parse.quote(path, safe='/-._~')}"
         if query:
             url += f"?{query}"
         payload = body or b""
@@ -465,6 +472,7 @@ class ReplicationHarness:
             query=query,
             body=body,
             content_type="application/json" if body is not None else None,
+            endpoint=site.admin_endpoint,
         )
 
     @staticmethod
@@ -3083,6 +3091,8 @@ class ReplicationHarness:
         return [self.save_json(case_id, "site-resync.json", responses)]
 
     def case_site_outage_recovery(self, case_id: str) -> list[str]:
+        if self.args.site_outage_mode == "management-only":
+            return self.site_management_outage(case_id)
         bucket = self.bucket_name(case_id, "outage")
         key = "outage/site-retry.txt"
         body = b"site-replication-outage"
@@ -3133,6 +3143,133 @@ class ReplicationHarness:
             timeout=max(self.args.timeout, 240),
         )
         evidence.append(self.save_json(case_id, "retry-cleared.json", cleared))
+        return evidence
+
+    def site_management_outage(self, case_id: str) -> list[str]:
+        bucket = self.create_site_bucket(case_id, "management-outage")
+        self.enable_versioning(self.client_a, bucket)
+        self.wait_versioning(case_id, bucket, "Enabled")
+        fixtures = (
+            ("a-to-b", self.client_a, self.client_b),
+            ("b-to-a", self.client_b, self.client_a),
+        )
+
+        def config_arns(client: Any) -> list[str]:
+            config = client.get_bucket_replication(Bucket=bucket)["ReplicationConfiguration"]
+            return sorted(rule["Destination"]["Bucket"] for rule in config["Rules"])
+
+        original_arns = {direction: config_arns(source) for direction, source, _ in fixtures}
+        if any(
+            not arns or any(not arn.startswith("arn:") for arn in arns)
+            for arns in original_arns.values()
+        ):
+            raise AssertionError(f"site replication target ARN missing: {original_arns}")
+
+        def tags(client: Any) -> list[dict[str, str]]:
+            try:
+                return client.get_bucket_tagging(Bucket=bucket)["TagSet"]
+            except ClientError as exc:
+                if exc.response["Error"]["Code"] == "NoSuchTagSet":
+                    return []
+                raise
+
+        def require_target_management_offline() -> None:
+            try:
+                self.site_info(self.site_b)
+            except (urllib.error.URLError, TimeoutError):
+                return
+            raise AssertionError("site-b management origin is still reachable")
+
+        baseline = [{"Key": "outage-retry", "Value": "before-disconnect"}]
+        expected = [{"Key": "outage-retry", "Value": "during-disconnect"}]
+        self.site_info(self.site_b)
+        self.client_a.put_bucket_tagging(Bucket=bucket, Tagging={"TagSet": baseline})
+        if tags(self.client_b) != baseline:
+            raise AssertionError("baseline bucket tags did not replicate before the management outage")
+        initial_retry = self.site_info(self.site_a).get("retryStats") or {}
+        if initial_retry.get("pending", 0):
+            raise AssertionError(f"source already has pending site retries: {initial_retry}")
+
+        evidence = []
+        try:
+            evidence.append(self.hook(
+                case_id, "management-disconnect", self.args.management_disconnect_hook,
+            ))
+            require_target_management_offline()
+            observations = []
+            for direction, source, target in fixtures:
+                key = f"outage/{direction}.txt"
+                body = f"management outage {direction}".encode()
+                version = source.put_object(Bucket=bucket, Key=key, Body=body).get("VersionId")
+                if not version or version == "null":
+                    raise AssertionError(f"{direction} did not create an object version")
+
+                def replica_probe() -> tuple[bool, Any]:
+                    try:
+                        response = target.get_object(Bucket=bucket, Key=key, VersionId=version)
+                    except ClientError as exc:
+                        code = exc.response["Error"]["Code"]
+                        if code in {"NoSuchVersion", "NoSuchKey"}:
+                            return False, {"error": code}
+                        raise
+                    with closing(response["Body"]) as stream:
+                        replica = stream.read()
+                    return response.get("VersionId") == version and replica == body, {
+                        "direction": direction,
+                        "key": key,
+                        "versionId": response.get("VersionId"),
+                        "bytes": len(replica),
+                        "sha256": hashlib.sha256(replica).hexdigest(),
+                    }
+
+                observation = self.wait_until(case_id, f"{direction} exact object version", replica_probe)
+                actual_arns = config_arns(source)
+                if actual_arns != original_arns[direction]:
+                    raise AssertionError(f"{direction} replication target ARNs changed: {actual_arns}")
+                observations.append({**observation, "targetArns": actual_arns})
+            evidence.append(self.save_json(case_id, "management-outage-objects.json", observations))
+
+            self.client_a.put_bucket_tagging(Bucket=bucket, Tagging={"TagSet": expected})
+            source_tags, target_tags = tags(self.client_a), tags(self.client_b)
+            retry = self.site_info(self.site_a).get("retryStats") or {}
+            if source_tags != expected or target_tags != baseline or retry.get("pending") != 1:
+                raise AssertionError(f"expected exactly one pending bucket-tag delivery: {retry}")
+            require_target_management_offline()
+            evidence.append(self.save_json(case_id, "management-outage-retry.json", {
+                "bucket": bucket,
+                "sourceTags": source_tags,
+                "targetTags": target_tags,
+                "retryStats": retry,
+            }))
+        finally:
+            evidence.append(self.hook(
+                case_id, "management-restore", self.args.management_restore_hook,
+            ))
+
+        recovery_timeout = 660
+        restored_at = time.monotonic()
+        self.site_info(self.site_b)
+
+        def replay_probe() -> tuple[bool, Any]:
+            target_tags = tags(self.client_b)
+            retry = self.site_info(self.site_a).get("retryStats") or {}
+            complete = (
+                target_tags == expected
+                and retry.get("pending") == 0
+                and "snapshot replayed" in retry.get("lastError", "")
+            )
+            elapsed = time.monotonic() - restored_at
+            return complete and elapsed <= recovery_timeout, {
+                "elapsedSeconds": round(elapsed, 3),
+                "targetTags": target_tags,
+                "retryStats": retry,
+            }
+
+        final = self.wait_until(
+            case_id, "bucket-tag replay and settled retry after management recovery",
+            replay_probe, timeout=max(0.001, recovery_timeout - (time.monotonic() - restored_at)),
+        )
+        evidence.append(self.save_json(case_id, "management-recovery-replay.json", final))
         return evidence
 
     def site_smoke(self, case_id: str, prefix: str) -> dict[str, Any]:
@@ -3799,6 +3936,11 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--site-b-stop-hook")
     parser.add_argument("--site-b-start-hook")
     parser.add_argument("--site-b-restart-hook")
+    parser.add_argument("--site-outage-mode", choices=("whole-site", "management-only"), default="whole-site")
+    parser.add_argument("--admin-endpoint-a", help="site A management origin")
+    parser.add_argument("--admin-endpoint-b", help="site B management origin affected by the hooks")
+    parser.add_argument("--management-disconnect-hook", help="JSON command array that disconnects site B management")
+    parser.add_argument("--management-restore-hook", help="JSON command array that restores site B management")
     parser.add_argument(
         "--case",
         action="append",
@@ -3824,6 +3966,31 @@ def parse_args() -> argparse.Namespace:
         endpoint_identities.append(identity)
     if len(set(endpoint_identities)) != 2:
         parser.error("replication endpoints must be distinct")
+    if args.site_outage_mode == "management-only":
+        if args.module != "site" or (args.case and "site-replication.outage-recovery" not in args.case):
+            parser.error("management-only mode requires the site replication outage recovery case")
+        for name in ("admin_endpoint_a", "admin_endpoint_b"):
+            origin = getattr(args, name) or ""
+            identity = _site_endpoint_identity(origin)
+            parsed = urllib.parse.urlsplit(origin) if identity is not None else None
+            if (
+                parsed is None or parsed.path not in ("", "/") or parsed.query or parsed.fragment
+                or parsed.username is not None or identity in endpoint_identities
+            ):
+                parser.error("management-only mode requires two distinct HTTP(S) management origins separate from S3")
+            endpoint_identities.append(identity)
+            setattr(args, name, origin.rstrip("/"))
+        for name in ("management_disconnect_hook", "management_restore_hook"):
+            try:
+                command = json.loads(getattr(args, name) or "null")
+            except ValueError:
+                command = None
+            if not isinstance(command, list) or not command or not all(
+                isinstance(arg, str) and arg for arg in command
+            ):
+                parser.error("management-only mode requires disconnect and restore hooks as JSON command arrays")
+    elif any((args.admin_endpoint_a, args.admin_endpoint_b, args.management_disconnect_hook, args.management_restore_hook)):
+        parser.error("management origins and hooks require management-only mode")
     if args.timeout <= 0 or args.poll_interval <= 0 or args.negative_window <= 0:
         parser.error("timing values must be positive")
     selected = set(args.case or ())

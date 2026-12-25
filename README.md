@@ -181,6 +181,22 @@ The S3 script tests run the same live case when `RUSTFS_BIN` points to a candida
 
 Run `python3 scripts/s3_mixed_replication_delete.py --rustfs-bin /absolute/path/to/rustfs` to start three disposable local sites. The source replicates to one site peer and a separate bucket target. The case checks that both receive the original version and the delete marker returned by the source.
 
+## Site replication management outage
+
+The `site-replication.outage-recovery` case stops the whole peer site by default. To test a split-listener deployment, run the same case with its registered management origins and commands that disconnect and restore the site B management route. Keep the two S3 origins reachable. The case checks bidirectional replication of exact object versions and bytes over the original destination ARNs, then waits up to 660 seconds for bucket tags to replay and the pending retry to settle.
+
+```bash
+python3 scripts/validation_replication/replication_behavior.py \
+  --module site --case site-replication.outage-recovery --site-outage-mode management-only \
+  --endpoint-a "$S3_A" --endpoint-b "$S3_B" \
+  --admin-endpoint-a "$MANAGEMENT_A" --admin-endpoint-b "$MANAGEMENT_B" \
+  --management-disconnect-hook '["./management-route", "disconnect"]' \
+  --management-restore-hook '["./management-route", "restore"]' \
+  --run-id management-outage --evidence-dir ./artifacts/management-outage
+```
+
+Set `RUSTFS_ACCESS_KEY` and `RUSTFS_SECRET_KEY` for the two sites. Use a disposable replication group with the management origins registered before running this mode.
+
 ## Site replication warp dual-write network partition
 
 Case `site-replication.warp-dual-write-partition` (`scripts/site_replication_warp_partition.py`) pairs two independent RustFS sites (for example, two single-node 4-disk hosts) in bidirectional site replication, runs `warp put` (`1KiB` objects, `--noclear`) continuously against site 1 for 10 minutes, severs inter-site connectivity after 1 minute while starting a 5-minute `warp put` against site 2, restores connectivity after 5 minutes, waits for both `warp` runs to finish, and polls until both sites converge with identical full `(key, size, ETag)` manifests and SHA-256 digests:

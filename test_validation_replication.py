@@ -28,6 +28,94 @@ def replication_behavior():
 
 
 class ReplicationContractTest(unittest.TestCase):
+    def test_site_outage_default_uses_existing_whole_site_hook(self) -> None:
+        with replication_behavior() as rb:
+            harness = rb.ReplicationHarness.__new__(rb.ReplicationHarness)
+            harness.args = types.SimpleNamespace(site_outage_mode="whole-site", site_b_stop_hook='["whole-site-stop"]')
+            harness.bucket_name = mock.Mock(return_value="test-bucket")
+            harness.hook = mock.Mock(side_effect=RuntimeError("whole-site hook invoked"))
+            with self.assertRaisesRegex(RuntimeError, "whole-site hook invoked"):
+                harness.case_site_outage_recovery("site-replication.outage-recovery")
+            harness.hook.assert_called_once_with(
+                "site-replication.outage-recovery", "site-b-stop", '["whole-site-stop"]',
+            )
+
+    def test_site_management_outage_uses_exact_versions_and_restores_on_failure(self) -> None:
+        import io
+        import urllib.error
+
+        case_id = "site-replication.outage-recovery"
+        baseline = [{"Key": "outage-retry", "Value": "before-disconnect"}]
+        updated = [{"Key": "outage-retry", "Value": "during-disconnect"}]
+        with replication_behavior() as rb:
+            for wrong_arn in (False, True):
+                with self.subTest(wrong_arn=wrong_arn):
+                    harness = rb.ReplicationHarness.__new__(rb.ReplicationHarness)
+                    harness.args = types.SimpleNamespace(
+                        site_outage_mode="management-only",
+                        management_disconnect_hook='["disconnect"]',
+                        management_restore_hook='["restore"]',
+                    )
+                    harness.site_a, harness.site_b = object(), object()
+                    harness.client_a, harness.client_b = mock.Mock(), mock.Mock()
+                    harness.create_site_bucket = mock.Mock(return_value="case-bucket")
+                    harness.enable_versioning = mock.Mock()
+                    harness.wait_versioning = mock.Mock()
+                    harness.save_json = mock.Mock(side_effect=lambda _case, name, _detail: name)
+                    harness.hook = mock.Mock(side_effect=lambda _case, name, _cmd: name)
+
+                    def wait_once(_case, label, probe, **_kwargs):
+                        complete, detail = probe()
+                        self.assertTrue(complete, f"{label}: {detail}")
+                        return detail
+
+                    harness.wait_until = wait_once
+                    pending = {"retryStats": {"pending": 1}}
+                    replayed = {"retryStats": {"pending": 0, "lastError": "snapshot replayed"}}
+                    harness.site_info = mock.Mock(side_effect=[
+                        {}, {}, urllib.error.URLError("offline"), pending,
+                        urllib.error.URLError("offline"), {}, replayed,
+                    ])
+
+                    def config(arn):
+                        return {"ReplicationConfiguration": {"Rules": [{"Destination": {"Bucket": arn}}]}}
+
+                    harness.client_a.get_bucket_replication.side_effect = [
+                        config("arn:target-b"), config("arn:changed" if wrong_arn else "arn:target-b"),
+                    ]
+                    harness.client_b.get_bucket_replication.return_value = config("arn:target-a")
+                    harness.client_a.get_bucket_tagging.return_value = {"TagSet": updated}
+                    harness.client_b.get_bucket_tagging.side_effect = [
+                        {"TagSet": baseline}, {"TagSet": baseline}, {"TagSet": updated},
+                    ]
+                    harness.client_a.put_object.return_value = {"VersionId": "version-a"}
+                    harness.client_b.put_object.return_value = {"VersionId": "version-b"}
+                    harness.client_a.get_object.return_value = {
+                        "VersionId": "version-b", "Body": io.BytesIO(b"management outage b-to-a"),
+                    }
+                    harness.client_b.get_object.return_value = {
+                        "VersionId": "version-a", "Body": io.BytesIO(b"management outage a-to-b"),
+                    }
+                    if wrong_arn:
+                        with self.assertRaisesRegex(AssertionError, "target ARNs changed"):
+                            harness.case_site_outage_recovery(case_id)
+                    else:
+                        evidence = harness.case_site_outage_recovery(case_id)
+                        self.assertIn("management-recovery-replay.json", evidence)
+                        harness.client_a.get_object.assert_called_once_with(
+                            Bucket="case-bucket", Key="outage/b-to-a.txt", VersionId="version-b",
+                        )
+                    harness.client_b.get_object.assert_called_once_with(
+                        Bucket="case-bucket", Key="outage/a-to-b.txt", VersionId="version-a",
+                    )
+                    self.assertEqual(
+                        harness.hook.call_args_list,
+                        [
+                            mock.call(case_id, "management-disconnect", '["disconnect"]'),
+                            mock.call(case_id, "management-restore", '["restore"]'),
+                        ],
+                    )
+
     def test_catalog_and_fixture_selection(self) -> None:
         self.assertEqual(18, len(BUCKET_CASE_IDS))
         self.assertEqual(20, len(SITE_CASE_IDS))
