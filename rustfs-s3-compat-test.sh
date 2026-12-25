@@ -3386,6 +3386,22 @@ test_s3c1003() {
   code="$(curl -s -o ${TEST_TMP}/s3c-presign-dl -w '%{http_code}' "${url}")"
   [ "${code}" = "200" ] || { echo "presigned GET returned ${code}"; return 1; }
   cmp -s "${TEST_TMP}/s3c-presign-dl" "${TEST_TMP}/s3c-v" || { echo "presigned download MD5 mismatch"; return 1; }
+
+  # Keep the key ASCII to isolate the UTF-8 response override (rustfs/rustfs#10940).
+  local disposition='attachment; filename=RCHY2601_３歳未満の子を養育する旨の申出書.xlsx'
+  code="$(s3_signed_curl GET "/s3c1003-b1/f?response-content-disposition=${disposition}" --presign)" || return 1
+  [ "${code}" = "200" ] || { echo "presigned GET with UTF-8 filename returned ${code}"; return 1; }
+  LC_ALL=C awk -v expected="${disposition}" '
+    tolower($0) ~ /^content-disposition:/ {
+      sub(/^[^:]+:[ \t]*/, "")
+      sub(/\r$/, "")
+      count++
+      value = $0
+    }
+    END { exit !(count == 1 && value == expected) }
+  ' "${TEST_TMP}/curl.out.hdr" || { echo "UTF-8 Content-Disposition mismatch"; return 1; }
+  cmp -s "${TEST_TMP}/curl.out" "${TEST_TMP}/s3c-v" || { echo "UTF-8 filename download body mismatch"; return 1; }
+
   # tampered param -> 403
   local tampered
   tampered="${url/&X-Amz-Expires=/&X-Amz-Expires=99999}"
