@@ -115,6 +115,10 @@ uninterrupted availability between samples and rollback need dedicated runs.
 
 Use the [upgrade and expansion matrix](docs/upgrade-expansion-validation.md) to run a version pair through hot and cold pool expansion, with and without Rebalance, on auto-testing and a separate Aliyun ECS host.
 
+## NixOS split management module
+
+Run `nix-instantiate --eval --strict --json scripts/nixos_split_management.nix --argstr rustfsSource /absolute/path/to/rustfs` with Nix and a RustFS candidate checkout. The `nixos.split-management-module` case imports the candidate module against its locked nixpkgs, including the built-in NixOS module list. It requires the rendered service to retain a loopback management address with Console disabled and an independent data bind. It also checks that an explicit IPv6 loopback address is preserved. Pass `--argstr system aarch64-linux` to check the ARM64 service definition.
+
 ## Codec streaming GET padding
 
 Run `scripts/codec_streaming_padding.sh /path/to/rustfs` with Bash, OpenSSL and curl 7.75+ on a disposable local test host. The script creates 16 temporary drive directories (EC 12+4), writes a 4 MiB + 127 byte object, then compares full GET bodies before and after enabling codec streaming on restart. It checks the legacy duplex debug marker to catch fallback and removes its temporary data on exit. Covers rustfs/rustfs#10777.
