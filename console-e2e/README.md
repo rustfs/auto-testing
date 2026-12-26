@@ -1,6 +1,6 @@
 # RustFS Console E2E Tests (Playwright)
 
-Black-box browser E2E tests against a live RustFS Console instance (port `9001`).
+Black-box browser E2E tests against a live RustFS Console.
 
 ## Covered flows
 
@@ -11,9 +11,10 @@ Black-box browser E2E tests against a live RustFS Console instance (port `9001`)
 | `CONSOLE-BKT-003` | Create a bucket with versioning enabled and verify the setting |
 | `P0-BKT-001` | Preserve bucket policy input after a failed save |
 | `CONSOLE-IAM-001` | Create an IAM user |
-| `P0-IAM-001` | Keep the user form open and report a policy-binding failure |
+| `P0-IAM-001` | Keep the dialog open and retry only the failed policy binding |
 | `CONSOLE-KMS-001` | Configure Local KMS, start the service, and create a key |
-| `CONSOLE-OIDC-001` | Configure and validate a Keycloak OIDC provider through the Console |
+| `CONSOLE-OIDC-001` | Configure and validate a Keycloak provider with its callback on the management origin |
+| `CONSOLE-OIDC-002` | Use public OIDC discovery before login and reject an invalid callback on the UI origin |
 | `CONSOLE-SITE-001` | Show the site replication setup state and validate required remote-site fields |
 | `CONSOLE-SITE-002` | Add a remote site with ILM expiry replication enabled |
 | `CONSOLE-SITE-003` | Show configured peers, health, replicated scope, and controls |
@@ -36,14 +37,7 @@ Black-box browser E2E tests against a live RustFS Console instance (port `9001`)
 | `CONSOLE-TABLE-006` | Report a table catalog configuration failure |
 | `CONSOLE-TABLE-007` | Confirm and drop a table from the detail view |
 
-All cases use the `@console` and `@environment:local` Playwright tags. Each test
-logs in through a shared fixture and uses unique test data.
-
-The Keycloak settings case mocks OIDC validation and persistence responses, so it
-checks the Console form and submitted configuration without requiring a live
-Keycloak server. It follows the documented issuer URL, confidential client,
-`openid,profile,email` scopes, callback URL, and flat `groups` claim setup; it
-does not test the external Keycloak login and callback flow.
+All cases use the `@console` and `@environment:local` Playwright tags. Authenticated cases use an STS login and unique test data. The OIDC cases intercept configuration and public provider responses, including a redirect with an invalid fragment. A live Keycloak exchange is covered by the separate OIDC validation suite.
 
 The site replication, tiered storage, and S3 Tables cases intercept the admin,
 catalog, and S3 ListBuckets responses with Playwright routes. The CI runtime is
@@ -51,6 +45,18 @@ a single-node deployment with no remote peers, external tier targets, or
 pre-created Iceberg catalog, so interception keeps multi-site, multi-tier, and
 catalog states deterministic while the real console UI, routing, validation,
 permission checks, and user feedback remain under test.
+
+## Listener configuration
+
+`CONSOLE_URL` identifies the UI. `CONSOLE_BASE_PATH` overrides the path in that URL and defaults to `/rustfs/console` when no path is supplied. Set it to `/` for a standalone export at the domain root. `ADMIN_URL` and `S3_URL` are HTTP(S) origins and default to the UI origin for older same-origin deployments.
+
+For a split deployment, set the origins to the addresses the browser should reach. The tests verify the deployed Console configuration without rewriting it. Management requests, including signed v5 discovery after login, must reach `ADMIN_URL`. STS, bucket and object traffic, and the Iceberg catalog must reach `S3_URL`. Register the UI origin on both listeners.
+
+```bash
+CONSOLE_URL=http://127.0.0.1:3000 CONSOLE_BASE_PATH=/ \
+ADMIN_URL=http://127.0.0.1:9001 S3_URL=http://127.0.0.1:9000 \
+  npm test
+```
 
 ## Local usage
 
@@ -68,7 +74,9 @@ Run the Playwright suite:
 cd console-e2e
 npm ci
 npx playwright install --with-deps chromium
+npx tsc --noEmit
 CONSOLE_URL=http://127.0.0.1:9001 \
+S3_URL=http://127.0.0.1:9000 \
 RUSTFS_ACCESS_KEY=rustfs@test \
 RUSTFS_SECRET_KEY=rustfs@test \
 RUSTFS_KMS_KEY_DIR=/data/.kms \

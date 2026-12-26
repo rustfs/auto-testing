@@ -214,6 +214,7 @@ test.describe("Tiered storage", { tag: ["@console", "@environment:local"] }, () 
     await confirmation.getByRole("button", { name: /^confirm$/i }).click();
 
     await expect.poll(() => state.deleteUrls.length).toBe(1);
+    expect(state.deletionChecks).toEqual(["ARCHIVE_A"]);
     expect(state.deleteUrls[0]).toMatch(/\/tier\/ARCHIVE_A\?force=false$/);
     await expect(consolePage.locator("body")).toContainText(/delete success/i);
   });

@@ -1,9 +1,7 @@
 import { Page, Route } from "@playwright/test";
+import { isDataTarget, mockAdmin } from "../endpoints";
 
 type Json = Record<string, unknown>;
-
-const ADMIN = "/rustfs/admin/v3";
-const ADMIN_GLOB = `**${ADMIN}`;
 
 async function fulfillJson(route: Route, status: number, body: unknown): Promise<void> {
   await route.fulfill({
@@ -112,30 +110,30 @@ export async function mockSiteReplication(
     resyncUrls: [],
   };
 
-  await page.route(`${ADMIN_GLOB}/info`, (route) =>
+  await mockAdmin(page, "GET", "/info", (route) =>
     fulfillJson(route, 200, { info: { deploymentID: options.systemDeploymentId ?? "deploy-local" } }),
   );
-  await page.route(`${ADMIN_GLOB}/site-replication/info`, (route) => fulfillJson(route, 200, state.info));
-  await page.route(`${ADMIN_GLOB}/site-replication/status**`, (route) =>
+  await mockAdmin(page, "GET", "/site-replication/info", (route) => fulfillJson(route, 200, state.info));
+  await mockAdmin(page, "GET", "/site-replication/status", (route) =>
     fulfillJson(route, 200, siteReplicationStatus()),
   );
-  await page.route(`${ADMIN_GLOB}/site-replication/add**`, async (route) => {
+  await mockAdmin(page, "PUT", "/site-replication/add", async (route) => {
     state.addPayloads.push(route.request().postDataJSON());
     state.addQueries.push(new URL(route.request().url()).search);
     await fulfillJson(route, 200, { success: true, status: "Site replication configuration saved" });
   });
-  await page.route(`${ADMIN_GLOB}/site-replication/edit**`, async (route) => {
+  await mockAdmin(page, "PUT", "/site-replication/edit", async (route) => {
     state.editPayloads.push(route.request().postDataJSON() ?? {});
     state.editQueries.push(new URL(route.request().url()).search);
     await fulfillJson(route, 200, { success: true, status: "Save Success" });
   });
-  await page.route(`${ADMIN_GLOB}/site-replication/remove`, async (route) => {
+  await mockAdmin(page, "PUT", "/site-replication/remove", async (route) => {
     state.removePayloads.push(route.request().postDataJSON());
     await fulfillJson(route, 200, { status: "Delete Success" });
   });
-  await page.route(`${ADMIN_GLOB}/site-replication/resync/op**`, async (route) => {
+  await mockAdmin(page, "PUT", "/site-replication/resync/op", async (route) => {
     state.resyncUrls.push(route.request().url());
-    await fulfillJson(route, 200, { op: "start", id: "resync-001", status: "success", buckets: [] });
+    await fulfillJson(route, 200, { op: "start", id: "resync-001", status: "success", state: "completed", buckets: [] });
   });
 
   return state;
@@ -164,6 +162,7 @@ export interface TierMockState {
   createQueries: string[];
   updatePayloads: unknown[];
   updateUrls: string[];
+  deletionChecks: string[];
   deleteUrls: string[];
 }
 
@@ -177,19 +176,47 @@ export async function mockTiers(
     createQueries: [],
     updatePayloads: [],
     updateUrls: [],
+    deletionChecks: [],
     deleteUrls: [],
   };
 
-  await page.route(/\/rustfs\/admin\/v3\/tier$/, async (route) => {
-    if (route.request().method() !== "GET") {
-      await route.fallback();
-      return;
-    }
+  await mockAdmin(page, "GET", "/tier", async (route) => {
     state.listHits += 1;
     await fulfillJson(route, 200, options.tiers);
   });
-  await page.route(/\/rustfs\/admin\/v3\/tier-stats$/, (route) => fulfillJson(route, 200, tierStats(options.tiers)));
-  await page.route(/\/rustfs\/admin\/v3\/tier\?force=false$/, async (route) => {
+  await mockAdmin(page, "GET", "/tier-stats", (route) => fulfillJson(route, 200, tierStats(options.tiers)));
+  await mockAdmin(page, "GET", "/tiers", async (route, url) => {
+    if (url.searchParams.get("view") !== "WITH_STATS") return route.fallback();
+    state.listHits += 1;
+    await route.fulfill({
+      json: {
+        tiers: options.tiers.map(({ type, s3, gcs }) => ({
+          ...((s3 ?? gcs) as Json),
+          provider: type,
+          inventory: { totalSize: "1024", numObjects: "2", numVersions: "2" },
+          transitionsLast24h: { totalSize: "512", numObjects: "1", numVersions: "1" },
+        })),
+        statsStatus: {
+          status: "accounted",
+          sampleTime: "2026-01-01T00:00:00Z",
+          activityComplete: true,
+          nodesReporting: 1,
+          nodesExpected: 1,
+        },
+      },
+    });
+  }, "v5");
+  const deletionCheck = async (route: Route, url: URL) => {
+    const tierName = decodeURIComponent(url.pathname.split("/").at(-2)!);
+    state.deletionChecks.push(tierName);
+    await route.fulfill({
+      json: { tierName, proofComplete: true, scanStatus: "complete", reasons: [], remote: { state: "not_checked" } },
+    });
+  };
+  await mockAdmin(page, "GET", /^\/tier\/[^/]+\/deletion-check$/, deletionCheck);
+  await mockAdmin(page, "GET", /^\/tiers\/[^/]+\/deletionCheck$/, deletionCheck, "v5");
+  await mockAdmin(page, "PUT", "/tier", async (route, url) => {
+    if (url.search !== "?force=false") return route.fallback();
     state.createPayloads.push(route.request().postDataJSON());
     state.createQueries.push(new URL(route.request().url()).search);
     if (options.createStatus && options.createStatus >= 400) {
@@ -198,20 +225,14 @@ export async function mockTiers(
     }
     await fulfillJson(route, 200, {});
   });
-  await page.route(/\/rustfs\/admin\/v3\/tier\/[^/?]+(?:\?.*)?$/, async (route) => {
-    const method = route.request().method();
-    if (method === "DELETE") {
-      state.deleteUrls.push(route.request().url());
-      await fulfillJson(route, 200, {});
-      return;
-    }
-    if (method === "POST") {
-      state.updatePayloads.push(route.request().postDataJSON());
-      state.updateUrls.push(route.request().url());
-      await fulfillJson(route, 200, {});
-      return;
-    }
-    await route.fallback();
+  await mockAdmin(page, "DELETE", /^\/tier\/[^/]+$/, async (route) => {
+    state.deleteUrls.push(route.request().url());
+    await fulfillJson(route, 200, {});
+  });
+  await mockAdmin(page, "POST", /^\/tier\/[^/]+$/, async (route) => {
+    state.updatePayloads.push(route.request().postDataJSON());
+    state.updateUrls.push(route.request().url());
+    await fulfillJson(route, 200, {});
   });
 
   return state;
@@ -292,8 +313,9 @@ export async function mockTableCatalog(
   };
 
   await page.route(
-    (url) => url.searchParams.get("x-id") === "ListBuckets",
+    (url) => isDataTarget(url) && url.pathname === "/" && url.searchParams.get("x-id") === "ListBuckets",
     async (route) => {
+      if (route.request().method() !== "GET") return route.fallback();
       state.bucketListCalls += 1;
       await route.fulfill({
         status: 200,
@@ -304,7 +326,7 @@ export async function mockTableCatalog(
   );
 
   await page.route(
-    (url) => url.pathname.startsWith("/iceberg/v1/") || url.pathname === "/iceberg/v1",
+    (url) => isDataTarget(url) && (url.pathname.startsWith("/iceberg/v1/") || url.pathname === "/iceberg/v1"),
     async (route) => {
       const request = route.request();
       const url = new URL(request.url());

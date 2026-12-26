@@ -8,7 +8,7 @@ import re
 import time
 import urllib.error
 import urllib.request
-from urllib.parse import urlsplit
+from urllib.parse import parse_qs, urlsplit
 
 FORBIDDEN_DECOMMISSION_TEXTS = (
     ("Zero-Downtime Maintenance & Hot-Reload", False),
@@ -169,6 +169,28 @@ def _open_login(page, base):
     media_type = response.headers.get("content-type", "").partition(";")[0].strip().lower()
     if response.status != 200 or media_type != "text/html":
         raise RuntimeError(f"Console login page returned HTTP {response.status} ({media_type or 'no content type'})")
+
+
+def _submit_login(page, data_endpoint: str | None):
+    click = _button(page, "Login").click
+    if not data_endpoint:
+        click()
+        return
+
+    expected = _origin(_target(data_endpoint))
+
+    def is_assume_role(response):
+        request = response.request
+        return (
+            request.method == "POST"
+            and urlsplit(response.url).path == "/"
+            and parse_qs(request.post_data or "").get("Action") == ["AssumeRole"]
+        )
+
+    with page.expect_response(is_assume_role) as login:
+        click()
+    if _origin(login.value.url) != expected or login.value.status != 200:
+        raise RuntimeError("Console STS login did not succeed at the configured data endpoint")
 
 
 def format_geometry_pattern(set_count: int, drives_per_set: int, parity: int) -> re.Pattern[str]:
@@ -448,6 +470,7 @@ def apply_via_console(
     invalid_volumes: str | None = None,
     abort_maintenance: Callable[[], None] | None = None,
     admin_endpoint: str | None = None,
+    data_endpoint: str | None = None,
 ) -> dict:
     """Submit the literal expansion candidate through the shipped Console and verify all 3 pool pages."""
     from playwright.sync_api import sync_playwright
@@ -465,7 +488,7 @@ def apply_via_console(
             _open_login(page, base)
             page.locator('input[name="accessKey"]').fill(access_key)
             page.locator('input[name="secretKey"]').fill(secret_key)
-            _button(page, "Login").click()
+            _submit_login(page, data_endpoint)
             page.wait_for_url(
                 lambda target: not urlsplit(target).path.rstrip("/").endswith("/auth/login")
             )

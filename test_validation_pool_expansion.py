@@ -312,7 +312,9 @@ class ExpansionGateTests(unittest.TestCase):
                 cluster = Mock(evidence=root)
                 cluster.credentials = Mock(access_key="ak")
                 cluster.secret = "sk"
-                cluster.endpoint.return_value = "http://127.0.0.1:9001"
+                cluster.admin_ports = {1: 9001}
+                cluster.endpoint.side_effect = lambda node, port=9000: f"http://127.0.0.1:{port}"
+                cluster.admin_endpoint.return_value = "http://127.0.0.1:9001"
                 cluster.state.return_value = {"Running": False}
                 cluster.processes.side_effect = lambda nodes: {n: (100 + n, "t0") for n in nodes}
                 cluster.config_state.side_effect = lambda nodes: {n: {"values": {}} for n in nodes}
@@ -420,6 +422,8 @@ class ExpansionGateTests(unittest.TestCase):
                 else:
                     self.assertEqual(staged_node1_target, [])
                     self.assertEqual(len(console_calls), 1)
+                    self.assertEqual(console_calls[0][1]["admin_endpoint"], "http://127.0.0.1:9001")
+                    self.assertEqual(console_calls[0][1]["data_endpoint"], "http://127.0.0.1:9000")
                     self.assertEqual(console_calls[0][1]["initial_pools"], ((1, 4, 2),))
                     self.assertEqual(console_calls[0][1]["expanded_pools"], ((1, 4, 2), (1, 4, 2)))
                     self.assertIn("198.51.100.99", console_calls[0][1]["invalid_volumes"])

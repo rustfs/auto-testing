@@ -150,9 +150,13 @@ test.describe("Site replication", { tag: ["@console", "@environment:local"] }, (
     await siteReplicationPage.openPeerActions("remote-site");
     await consolePage.getByRole("menuitem", { name: /start resync/i }).click();
 
+    const confirmation = consolePage.getByRole("alertdialog", { name: "Start Resync" });
+    await expect(confirmation).toBeVisible();
+    expect(state.resyncUrls).toHaveLength(0);
+    await confirmation.getByRole("button", { name: "Start Resync" }).click();
     await expect.poll(() => state.resyncUrls.length).toBe(1);
     expect(state.resyncUrls[0]).toContain("operation=start");
-    await expect(consolePage.locator("body")).toContainText(/resync request started successfully/i);
+    await expect(consolePage.getByRole("dialog", { name: "Resync Status" })).toContainText("resync-001");
   });
 
   test("CONSOLE-SITE-007 confirms before disabling group-wide ILM expiry replication", async ({ consolePage }) => {

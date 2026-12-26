@@ -4330,6 +4330,7 @@ def positive_trial(cluster, scenario: ExpansionScenario, mode: str, inspector) -
                         target_volumes,
                         prepare_console_joiners,
                         admin_endpoint=cluster.admin_endpoint(1),
+                        data_endpoint=cluster.endpoint(1) if cluster.admin_ports[1] == 9001 else None,
                         initial_pools=tuple((p.set_count, p.stripe_width, p.parity) for p in active_profiles),
                         expanded_pools=tuple((p.set_count, p.stripe_width, p.parity) for p in next_profiles),
                         invalid_volumes=_invalid_mixed_width_candidate(active_volumes, first_pool.stripe_width),

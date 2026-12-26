@@ -2,6 +2,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { test, expect } from "../fixtures";
+import { isDataTarget } from "../endpoints";
 import { BucketsPage } from "../pages/buckets-page";
 import { BucketSettingsPage } from "../pages/bucket-settings-page";
 import { createTestData } from "../test-data";
@@ -18,6 +19,10 @@ test.describe("Bucket management", { tag: ["@console", "@environment:local"] }, 
     fs.writeFileSync(tmpFile, `rustfs console e2e payload ${suffix}\n`, "utf8");
 
     try {
+      const upload = consolePage.waitForResponse((response) => {
+        const url = new URL(response.url());
+        return response.request().method() === "PUT" && isDataTarget(url) && url.pathname === `/${bucketName}/${objectFileName}`;
+      });
       const uploadButton = consolePage.getByRole("button", { name: /upload/i }).first();
       await expect(uploadButton).toBeVisible();
       await uploadButton.click();
@@ -31,6 +36,7 @@ test.describe("Bucket management", { tag: ["@console", "@environment:local"] }, 
         }
       }
 
+      expect((await upload).ok()).toBe(true);
       await expect(consolePage.getByText(objectFileName, { exact: false }).first()).toBeVisible({
         timeout: 30_000,
       });
@@ -88,11 +94,12 @@ test.describe("Bucket management", { tag: ["@console", "@environment:local"] }, 
 
     await consolePage.route("**/*", async (route) => {
       const request = route.request();
-      const url = request.url();
+      const url = new URL(request.url());
       if (
         request.method() === "PUT" &&
-        url.includes(`/${bucketName}`) &&
-        /[?&]policy(?:=|&|$)/.test(url)
+        isDataTarget(url) &&
+        url.pathname.replace(/\/$/, "") === `/${bucketName}` &&
+        url.searchParams.has("policy")
       ) {
         policySaveCount += 1;
         await route.fulfill({

@@ -101,6 +101,24 @@ class ExpansionConsoleTests(TestCase):
         with self.assertRaisesRegex(ValueError, "different preflight"):
             _submit(page, "preflight", click, sent={"mode": "expand", "volumesSpec": "wrong"})
 
+    def test_console_login_requires_assume_role_on_the_data_listener(self):
+        page = MagicMock()
+        data = "http://127.0.0.1:19000"
+        request = SimpleNamespace(method="POST", post_data="Action=AssumeRole&Version=2011-06-15")
+        reply = SimpleNamespace(url=data + "/", request=request, status=200)
+        page.expect_response.return_value.__enter__.return_value.value = reply
+        console._submit_login(page, data)
+        matches = page.expect_response.call_args.args[0]
+        self.assertTrue(matches(reply))
+        self.assertFalse(matches(SimpleNamespace(url=data + "/rustfs/admin/v3/pools", request=request)))
+        for method, body in (("GET", "Action=AssumeRole"), ("POST", "Action=Other"), ("POST", None)):
+            request = SimpleNamespace(method=method, post_data=body)
+            self.assertFalse(matches(SimpleNamespace(url=data + "/", request=request)))
+        for url, status in (("http://127.0.0.1:19001/", 200), (data + "/", 403)):
+            reply.url, reply.status = url, status
+            with self.assertRaisesRegex(RuntimeError, "STS login"):
+                console._submit_login(page, data)
+
     def test_format_geometry_pattern_matches_single_and_multi_set_ec(self):
         self.assertIsNotNone(format_geometry_pattern(1, 4, 2).search("Pool 0: 1 x 4 (EC:2+2)"))
         self.assertIsNotNone(format_geometry_pattern(1, 4, 2).search("1×4 (EC:2+2)"))

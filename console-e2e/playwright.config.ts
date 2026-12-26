@@ -1,6 +1,5 @@
 import { defineConfig, devices } from "@playwright/test";
-
-const consoleUrl = (process.env.CONSOLE_URL || "http://127.0.0.1:9001").replace(/\/+$/, "");
+import { consoleUrl } from "./tests/endpoints";
 
 export default defineConfig({
   testDir: "./tests",
@@ -18,6 +17,7 @@ export default defineConfig({
   ],
   use: {
     baseURL: consoleUrl,
+    serviceWorkers: "block",
     locale: "en-US",
     viewport: { width: 1440, height: 900 },
     trace: "retain-on-failure",

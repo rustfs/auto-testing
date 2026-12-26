@@ -1,11 +1,11 @@
 import { test, expect } from "../fixtures";
+import { adminOrigin, consoleUrl, mockAdmin } from "../endpoints";
 import { consolePath } from "../console-path";
 
 test.describe("OIDC provider configuration", { tag: ["@console", "@environment:local"] }, () => {
   test("CONSOLE-OIDC-001 configures Keycloak through the Console UI", async ({ consolePage }) => {
     const issuer = "https://keycloak.example.test/realms/rustfs";
-    const consoleOrigin = new URL(process.env.CONSOLE_URL || "http://127.0.0.1:9001").origin;
-    const redirectUri = `${consoleOrigin}/rustfs/admin/v3/oidc/callback/default`;
+    const redirectUri = `${adminOrigin}/rustfs/admin/v3/oidc/callback/default`;
     const configUrl = issuer;
     const clientId = "rustfs-console";
     const clientSecret = "test-client-secret";
@@ -21,6 +21,8 @@ test.describe("OIDC provider configuration", { tag: ["@console", "@environment:l
       client_secret_configured: true,
       scopes,
       other_audiences: [],
+      allowed_groups: [],
+      hide_from_ui: false,
       redirect_uri: redirectUri,
       redirect_uri_dynamic: false,
       claim_name: "groups",
@@ -35,38 +37,22 @@ test.describe("OIDC provider configuration", { tag: ["@console", "@environment:l
     let savedPayload: unknown;
     let validationPayload: unknown;
 
-    await consolePage.route("**/oidc/config**", async (route) => {
-      const request = route.request();
-      if (request.method() === "GET") {
-        await route.fulfill({
-          status: 200,
-          contentType: "application/json",
-          body: JSON.stringify({
-            providers: savedPayload ? [savedProvider] : [],
-            restart_required: Boolean(savedPayload),
-          }),
-        });
-        return;
-      }
-
-      if (request.method() === "PUT") {
-        savedPayload = request.postDataJSON();
-        await route.fulfill({
-          status: 200,
-          contentType: "application/json",
-          body: JSON.stringify({
-            success: true,
-            message: "OIDC provider saved",
-            restart_required: true,
-          }),
-        });
-        return;
-      }
-
-      await route.fallback();
+    await mockAdmin(consolePage, "GET", "/oidc/config", (route) =>
+      route.fulfill({
+        json: {
+          providers: savedPayload ? [savedProvider] : [],
+          restart_required: Boolean(savedPayload),
+        },
+      }),
+    );
+    await mockAdmin(consolePage, "PUT", "/oidc/config/default", async (route) => {
+      savedPayload = route.request().postDataJSON();
+      await route.fulfill({
+        json: { success: true, message: "OIDC provider saved", restart_required: true },
+      });
     });
 
-    await consolePage.route("**/oidc/validate", async (route) => {
+    await mockAdmin(consolePage, "POST", "/oidc/validate", async (route) => {
       validationPayload = route.request().postDataJSON();
       await route.fulfill({
         status: 200,
@@ -106,6 +92,8 @@ test.describe("OIDC provider configuration", { tag: ["@console", "@environment:l
       client_secret: clientSecret,
       scopes,
       other_audiences: [],
+      allowed_groups: [],
+      hide_from_ui: false,
       redirect_uri: redirectUri,
       redirect_uri_dynamic: false,
     });
@@ -121,6 +109,8 @@ test.describe("OIDC provider configuration", { tag: ["@console", "@environment:l
       client_secret: clientSecret,
       scopes,
       other_audiences: [],
+      allowed_groups: [],
+      hide_from_ui: false,
       redirect_uri: redirectUri,
       redirect_uri_dynamic: false,
       claim_name: "groups",
@@ -131,5 +121,32 @@ test.describe("OIDC provider configuration", { tag: ["@console", "@environment:l
       email_claim: "email",
       username_claim: "preferred_username",
     });
+  });
+
+  test("CONSOLE-OIDC-002 uses the public admin provider and returns an invalid callback to the UI", async ({ page }) => {
+    const callback = new URL(consolePath("auth/oidc-callback/"), consoleUrl);
+    const login = new URL(consolePath("auth/login/"), consoleUrl);
+    const discoveries: string[] = [];
+    const callbacks: string[] = [];
+    page.on("request", (request) => {
+      const url = new URL(request.url());
+      if (url.pathname === "/rustfs/admin/v5/apiCapabilities") discoveries.push(url.origin);
+      if (request.isNavigationRequest() && url.pathname === callback.pathname) callbacks.push(url.origin);
+    });
+    await mockAdmin(page, "GET", "/oidc/providers", async (route) => {
+      expect(route.request().headers().authorization).toBeUndefined();
+      await route.fulfill({ json: [{ provider_id: "default", display_name: "Keycloak" }] });
+    });
+    await mockAdmin(page, "GET", "/oidc/authorize/default", async (route) => {
+      expect(route.request().headers().authorization).toBeUndefined();
+      await route.fulfill({ status: 302, headers: { location: callback.href + "#invalid" } });
+    });
+
+    await page.goto(login.href);
+    await page.getByRole("button", { name: /login with keycloak/i }).click();
+    await expect.poll(() => callbacks).toEqual([callback.origin]);
+    await expect(page).toHaveURL(login.href);
+    await expect(page.locator("#accessKey")).toBeVisible();
+    expect(discoveries).toEqual([]);
   });
 });

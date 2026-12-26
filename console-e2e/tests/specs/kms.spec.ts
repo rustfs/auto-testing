@@ -1,4 +1,5 @@
-import { test } from "../fixtures";
+import { test, expect } from "../fixtures";
+import { adminOrigin } from "../endpoints";
 import { KmsPage } from "../pages/kms-page";
 import { createTestData, kmsKeyDir } from "../test-data";
 
@@ -9,6 +10,12 @@ test.describe("Local KMS", { tag: ["@console", "@environment:local"] }, () => {
     await kmsPage.open();
     await kmsPage.configureLocalBackend(kmsKeyDir);
     await kmsPage.startIfStopped();
-    await kmsPage.createKey(kmsKeyName);
+    const [created] = await Promise.all([
+      consolePage.waitForResponse((response) =>
+        response.request().method() === "POST" && response.url() === adminOrigin + "/rustfs/admin/v3/kms/keys",
+      ),
+      kmsPage.createKey(kmsKeyName),
+    ]);
+    expect(created.ok()).toBe(true);
   });
 });
