@@ -425,6 +425,16 @@ python3 scripts/validation_report.py \
   --output /absolute/path/new-artifacts-dir/report.md
 ```
 
+For split listeners, set `RUSTFS_ADMIN_ENDPOINT` to the management HTTP(S) origin. The KMS suite sends its signed admin calls and the `rc` management requests there. AWS CLI continues to use the topology's S3 endpoint. This also applies to `kms.sse-kms-round-trip`. An unavailable management endpoint fails the case without retrying through S3. Leave the variable unset for older single-endpoint servers.
+
+```bash
+RUSTFS_ADMIN_ENDPOINT=http://rustfs-node1:9001 ./rustfs-kms-test.sh \
+  --topology single-single --backends vault-kv2 --cases KMS-403,KMS-211 \
+  --package-url "$RUSTFS_PACKAGE_URL" --yes
+```
+
+With an explicit management origin, `KMS-403` checks both key listings against a global control and a restricted user, including pagination after an explicit deny. On rewrap-capable backends, `KMS-211` also checks that a single-key grant cannot start, inspect or cancel a cluster-wide rekey sweep.
+
 The legacy S3 topology suite also checks historical regressions: fresh bucket creation timestamps (`S3C-103`), preservation of object bytes after rejected bucket deletion (`S3C-104`), multipart completion Location and ETag agreement with HEAD/GET (`S3C-301`), and V1/V2 listing, ordering and downloads of ordinary user keys, including `xl.meta.txt` and `nested/xl.meta.txt` (`S3C-401`). Exact storage-sidecar path segments are reserved for new writes: `S3C-212` checks `InvalidArgument` with the reserved-filename reason for PUT, COPY destinations and multipart initiation, including nested and case-insensitive names, and verifies that rejected writes leave no objects or uploads and preserve the COPY source. Testing previously stored legacy keys named exactly `xl.meta` requires a separate fixture created by an older version; new PUTs cannot seed that fixture. `S3C-1407` rejects deletion of buckets containing only historical versions or only a delete marker, verifies historical bytes, and explicitly removes its versions during cleanup. These cases run through the existing topology suite; `--validation-case` does not select legacy case IDs.
 
 Run `python3 -m unittest test_rustfs_s3_regressions.py` to exercise the assertions

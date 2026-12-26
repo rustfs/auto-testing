@@ -375,6 +375,19 @@ canonical_query() {
   done | LC_ALL=C sort | paste -sd '&' -
 }
 
+kms_select_admin_endpoint() {
+  local origin="${RUSTFS_ADMIN_ENDPOINT:-${ENDPOINT}}"
+  origin="${origin%/}"
+  if [[ ! "${origin}" =~ ^https?://[^/@?#[:space:]]+$ ]]; then
+    echo "Expected an HTTP(S) management origin without credentials, path, query or fragment" >&2
+    return 1
+  fi
+  API_ENDPOINT="${origin}"
+  if [ -n "${RUSTFS_ADMIN_ENDPOINT:-}" ]; then
+    export RC_ADMIN_ENDPOINT_local="${origin}"
+  fi
+}
+
 # admin_api <method> <path> [query] [body] ; prints body, writes HTTP code file
 admin_api() {
   local method="$1" path="$2" query="${3:-}" body="${4:-}" ak="${5:-${ACCESS_KEY}}" sk="${6:-${SECRET_KEY}}"
@@ -434,7 +447,7 @@ $(sha256_hex "${canonical_request}")"
   signature="$(hmac_sha256_hex "${k_signing}" "${string_to_sign}")"
   auth="AWS4-HMAC-SHA256 Credential=${ak}/${scope}, SignedHeaders=${signed_headers}, Signature=${signature}"
 
-  url="http://${host_port}${path}${query:+?${query}}"
+  url="${API_ENDPOINT}${path}${query:+?${query}}"
   tmp="$(mktemp)"
   local curl_args=()
   [ -n "${body}" ] && curl_args+=(--data-binary "${body}" -H 'Content-Type: application/json')
@@ -637,7 +650,7 @@ env_setup() {
   read -r -a nodes <<<"$(topology_nodes "${topo}")"
   url="$(resolve_package_url)"
   log "environment setup: topology=${topo} nodes=${nodes[*]} endpoint=${ENDPOINT} kms-backend=${KMS_BACKEND}"
-  API_ENDPOINT="${ENDPOINT}"
+  kms_select_admin_endpoint || return 1
 
   for node in "${NODES[@]}"; do cleanup_node "${node}"; done
 
@@ -1681,6 +1694,79 @@ kms_admin_user_add() {
   [ "${code}" = "200" ] || { echo "add-user ${1} -> HTTP ${code}: ${out}"; return 1; }
 }
 
+# Each case owns one user and replaces its policy in place when checking Deny.
+kms_with_key_scope() {
+  local action="$1" kid="$2" check="$3" user="scope-${RANDOM}-$$" secret policy result=0
+  shift 3
+  secret="$(openssl rand -hex 16)" || return 1
+  policy="$(jq -nc --arg action "kms:${action}" --arg key "arn:aws:kms:::key/${kid}" \
+    '{Version:"2012-10-17",Statement:[{Effect:"Allow",Action:[$action],Resource:[$key]}]}')" || return 1
+  kms_admin_user_add "${user}" "${secret}" || return 1
+  if admin_api_assert PUT /rustfs/admin/v3/add-canned-policy "name=${user}" "create scoped KMS policy" "${policy}" >/dev/null &&
+    admin_api_assert PUT /rustfs/admin/v3/set-user-or-group-policy \
+      "policyName=${user}&userOrGroup=${user}&isGroup=false" "bind scoped KMS policy" >/dev/null; then
+    "${check}" "${user}" "${secret}" "${kid}" "$@" || result=1
+  else
+    echo "could not bind the key-scoped ${action} policy"
+    result=1
+  fi
+  admin_api_assert DELETE /rustfs/admin/v3/remove-user "accessKey=${user}" "remove KMS test user" >/dev/null || result=1
+  admin_api_assert DELETE /rustfs/admin/v3/remove-canned-policy "name=${user}" "remove KMS test policy" >/dev/null || result=1
+  return "${result}"
+}
+
+kms_reject_scoped_rekey() {
+  local user="$1" secret="$2" operation="/rustfs/admin/v5/operations/kms-rekey-$4" method path body
+  while read -r method path body; do
+    admin_api "${method}" "${path}" "" "${body}" "${user}" "${secret}" >/dev/null
+    [ "$(admin_api_code)" = 403 ] || { echo "expected 403 for key-scoped ${method} ${path}, got $(admin_api_code)"; return 1; }
+  done <<EOF
+GET /rustfs/admin/v3/kms/keys/rekey/status
+POST /rustfs/admin/v3/kms/keys/rekey/cancel {}
+GET /rustfs/admin/v5/kms/rekeyStatus
+GET ${operation}
+POST ${operation}:cancel {}
+POST /rustfs/admin/v3/kms/keys/rekey {"buckets":["kms211-b1"]}
+EOF
+}
+
+kms_expect_key_pages() {
+  local user="$1" secret="$2" route id marker body expected last="${!#}"
+  shift 2
+  for route in keys list-keys; do
+    marker=""
+    for id in "$@"; do
+      body="$(admin_api GET "/rustfs/admin/v3/kms/${route}" "limit=1${marker:+&marker=${marker}}" "" "${user}" "${secret}")"
+      [ "$(admin_api_code)" = 200 ] || { echo "scoped ${route} -> HTTP $(admin_api_code)"; return 1; }
+      expected=""
+      if [ "${id}" != "${last}" ]; then expected="${id}"; fi
+      jq -e --arg id "${id}" --arg next "${expected}" \
+        '([.keys[].key_id] == [$id]) and ((.unreadable_key_ids // []) == []) and
+         (.truncated == ($next != "")) and ((.next_marker // "") == $next)' <<<"${body}" >/dev/null \
+        || { echo "unexpected ${route} visibility or continuation marker"; return 1; }
+      marker="${expected}"
+    done
+  done
+}
+
+kms_check_list_scope() {
+  local user="$1" secret="$2" first="$3" hidden="$4" last="$5" policy route body
+  for route in keys list-keys; do
+    body="$(admin_api GET "/rustfs/admin/v3/kms/${route}" 'limit=1000')"
+    [ "$(admin_api_code)" = 200 ] && jq -e --arg a "${first}" --arg b "${hidden}" --arg c "${last}" \
+      '([$a,$b,$c] - [.keys[].key_id]) == []' <<<"${body}" >/dev/null \
+      || { echo "global ${route} did not include all three keys"; return 1; }
+  done
+  kms_expect_key_pages "${user}" "${secret}" "${first}" || return 1
+  policy="$(jq -nc --arg a "${first}" --arg b "${hidden}" --arg c "${last}" \
+    'def key: "arn:aws:kms:::key/" + .;
+     {Version:"2012-10-17",Statement:[
+       {Effect:"Allow",Action:["kms:ListKeys"],Resource:([$a,$b,$c] | map(key))},
+       {Effect:"Deny",Action:["kms:ListKeys"],Resource:[($b | key)]}]}')" || return 1
+  admin_api_assert PUT /rustfs/admin/v3/add-canned-policy "name=${user}" "apply explicit KMS deny" "${policy}" >/dev/null || return 1
+  kms_expect_key_pages "${user}" "${secret}" "${first}" "${last}"
+}
+
 test_kms106() {
   # GET /kms/config returns a sanitized projection
   # {backend,cache_enabled,cache_max_keys,cache_ttl_seconds,default_key_id}:
@@ -1865,57 +1951,69 @@ test_kms111() {
 
 test_kms211() {
   kms_create_key "k211" "env=ci" || return 1
-  local kid="${KMS_KEY_ID}" body code
+  local result=0
   new_bucket "kms211-b1" || return 1
+  kms_check_rekey_sweep "${KMS_KEY_ID}" || result=$?
+  aws_run s3api delete-object --bucket kms211-b1 --key f1
+  assert_aws_ok || result=1
+  rm_bucket kms211-b1
+  assert_aws_ok || result=1
+  return "${result}"
+}
+
+kms_check_rekey_sweep() {
+  local kid="$1" body code
   make_test_file ${TEST_TMP}/kms-f1 1048576
   kms_sse_put kms211-b1 f1 ${TEST_TMP}/kms-f1 "${kid}"
-  assert_aws_ok || { rm_bucket kms211-b1; return 1; }
+  assert_aws_ok || return 1
   body="$(admin_api POST /rustfs/admin/v3/kms/keys/rotate "" "{\"key_id\":\"${kid}\"}")"; code="$(admin_api_code)"
   if [ "${code}" != "200" ]; then
     if printf '%s' "${body}" | grep -qiE "UnsupportedCapability|not supported|unsupported"; then
       echo "note: rotate/rekey unsupported on ${KMS_BACKEND} (expected for this backend)"
-      rm_bucket kms211-b1
       return 2
     fi
-    echo "rotate -> HTTP ${code}: ${body}"; rm_bucket kms211-b1; return 1
+    echo "rotate -> HTTP ${code}: ${body}"; return 1
   fi
   # POST /kms/keys/rekey takes {"buckets":[...],"prefix":"..."} (empty body =
   # full sweep); there is no key_id field, and the status endpoint takes no
   # query parameters.
   if [ "${KMS_BACKEND}" = "local" ]; then
     body="$(admin_api POST /rustfs/admin/v3/kms/keys/rekey "" "{\"buckets\":[\"kms211-b1\"]}")"; code="$(admin_api_code)"
-    [ "${code}" = "200" ] && { echo "rekey unexpectedly supported on local backend"; rm_bucket kms211-b1; return 1; }
-    printf '%s' "${body}" | grep -qiE 'unsupported|not supported|rekey|rewrap' || { echo "rekey refusal unclear: HTTP ${code}: ${body}"; rm_bucket kms211-b1; return 1; }
+    [ "${code}" = "200" ] && { echo "rekey unexpectedly supported on local backend"; return 1; }
+    printf '%s' "${body}" | grep -qiE 'unsupported|not supported|rekey|rewrap' || { echo "rekey refusal unclear: HTTP ${code}: ${body}"; return 1; }
     echo "note: rekey explicitly refused on local backend (HTTP ${code})"
-    rm_bucket kms211-b1
     return 0
   fi
   body="$(admin_api POST /rustfs/admin/v3/kms/keys/rekey "" "{\"buckets\":[\"kms211-b1\"]}")"; code="$(admin_api_code)"
-  [ "${code}" = "200" ] || [ "${code}" = "202" ] || { echo "rekey -> HTTP ${code}: ${body}"; rm_bucket kms211-b1; return 1; }
+  [ "${code}" = "200" ] || [ "${code}" = "202" ] || { echo "rekey -> HTTP ${code}: ${body}"; return 1; }
   local waited=0
   while [ "${waited}" -lt 120 ]; do
     body="$(admin_api GET /rustfs/admin/v3/kms/keys/rekey/status "")"; code="$(admin_api_code)"
     if [ "${code}" = "200" ] && printf '%s' "${body}" | grep -qiE 'completed|done|finished|processed'; then break; fi
     sleep 3; waited=$((waited+3))
   done
-  [ "${waited}" -lt 120 ] || { echo "rekey sweep did not finish: ${body}"; rm_bucket kms211-b1; return 1; }
+  [ "${waited}" -lt 120 ] || { echo "rekey sweep did not finish: ${body}"; return 1; }
+  if [ -n "${RUSTFS_ADMIN_ENDPOINT:-}" ]; then
+    local job_id
+    job_id="$(jq -er '.job_id | strings | select(length > 0)' <<<"${body}")" || return 1
+    kms_with_key_scope Rekey "${kid}" kms_reject_scoped_rekey "${job_id}" || return 1
+  fi
   kms_sse_get kms211-b1 f1 ${TEST_TMP}/kms-dl1 "${kid}"
-  assert_aws_ok || { rm_bucket kms211-b1; return 1; }
-  [ "$(md5_of_file ${TEST_TMP}/kms-dl1)" = "$(md5_of_file ${TEST_TMP}/kms-f1)" ] || { echo "post-rekey MD5 mismatch"; rm_bucket kms211-b1; return 1; }
+  assert_aws_ok || return 1
+  [ "$(md5_of_file ${TEST_TMP}/kms-dl1)" = "$(md5_of_file ${TEST_TMP}/kms-f1)" ] || { echo "post-rekey MD5 mismatch"; return 1; }
   body="$(admin_api POST /rustfs/admin/v3/kms/keys/rekey "" "{\"buckets\":[\"kms211-b1\"]}")"; code="$(admin_api_code)"
-  [ "${code}" = "200" ] || [ "${code}" = "202" ] || { echo "rekey round 2 -> HTTP ${code}: ${body}"; rm_bucket kms211-b1; return 1; }
+  [ "${code}" = "200" ] || [ "${code}" = "202" ] || { echo "rekey round 2 -> HTTP ${code}: ${body}"; return 1; }
   waited=0
   while [ "${waited}" -lt 120 ]; do
     body="$(admin_api GET /rustfs/admin/v3/kms/keys/rekey/status "")"; code="$(admin_api_code)"
     if printf '%s' "${body}" | grep -qiE 'processed.?0|"0"|: ?0|completed|done|finished'; then break; fi
     sleep 3; waited=$((waited+3))
   done
-  [ "${waited}" -lt 120 ] || { echo "rekey round 2 did not converge to 0: ${body}"; rm_bucket kms211-b1; return 1; }
+  [ "${waited}" -lt 120 ] || { echo "rekey round 2 did not converge to 0: ${body}"; return 1; }
   body="$(admin_api POST /rustfs/admin/v3/kms/keys/rekey/cancel "" "{\"key_id\":\"${kid}\"}")"; code="$(admin_api_code)"
   if [ "${code}" != "200" ] && [ "${code}" != "204" ] && [ "${code}" != "409" ]; then
-    echo "rekey/cancel -> HTTP ${code}: ${body}"; rm_bucket kms211-b1; return 1
+    echo "rekey/cancel -> HTTP ${code}: ${body}"; return 1
   fi
-  rm_bucket kms211-b1
 }
 
 test_kms212() {
@@ -2366,12 +2464,23 @@ test_kms403() {
   out="$(admin_api POST /rustfs/admin/v3/kms/key/create "" "{\"key_id\":\"k403\"}" "k403u" "k403secret")"
   code="$(admin_api_code)"
   [ "${code}" = "403" ] || { echo "low-privilege key/create -> HTTP ${code}, expected 403: ${out}"; return 1; }
-  out="$(admin_api GET /rustfs/admin/v3/kms/status "" "k403u" "k403secret")"
+  out="$(admin_api GET /rustfs/admin/v3/kms/status "" "" "k403u" "k403secret")"
   code="$(admin_api_code)"
   if [ "${code}" != "200" ] && [ "${code}" != "403" ]; then
     echo "low-privilege status -> HTTP ${code}, expected 200 or 403: ${out}"; return 1
   fi
   echo "note: low-privilege status -> HTTP ${code}"
+  if [ -n "${RUSTFS_ADMIN_ENDPOINT:-}" ]; then
+    local ids=() ordered=() name
+    for name in k403-a k403-b k403-c; do
+      kms_create_key "${name}" "env=ci" || return 1
+      ids+=("${KMS_KEY_ID}")
+    done
+    # Put a denied key between the two visible keys in the backend's listing order.
+    while IFS= read -r name; do ordered+=("${name}"); done < <(printf '%s\n' "${ids[@]}" | LC_ALL=C sort -u)
+    [ "${#ordered[@]}" = 3 ] || { echo "expected three distinct KMS keys"; return 1; }
+    kms_with_key_scope ListKeys "${ordered[0]}" kms_check_list_scope "${ordered[1]}" "${ordered[2]}"
+  fi
 }
 
 test_kms404() {
@@ -2508,7 +2617,9 @@ Usage:
   --ssh-user <user>         SSH user for the test nodes (default: azureuser)
   --log-file <path>         Tee output to a log file
   --dry-run                 Preview commands without executing them
-  --cases KMS-610           Run the isolated SSE-S3 case with no KMS default key
+  --cases IDS               Comma-separated case IDs (KMS-610 must run alone)
+  RUSTFS_ADMIN_ENDPOINT     HTTP(S) management origin for signed admin calls and rc;
+                            enables the per-key checks in KMS-211 and KMS-403
   --validation-case ID      Run only kms.sse-kms-round-trip (local, single-single)
   --validation-artifacts-dir DIR  Write canonical result and evidence
   --candidate-manifest FILE  Immutable candidate manifest

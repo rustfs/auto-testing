@@ -3,6 +3,7 @@ set -Eeuo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 source "${SCRIPT_DIR}/rustfs-kms-test.sh"
+ADMIN_API_CODE_FILE="${TEST_TMP}/admin-code"
 
 # Validation cases must select their own opt-in, while the default suite and
 # explicitly disabled writer keep the operator's configuration.
@@ -28,6 +29,70 @@ source "${SCRIPT_DIR}/rustfs-kms-test.sh"
     echo "unrelated KMS case acquired an opt-in"
     exit 1
   fi
+)
+
+# Explicit management routing must preserve the scheme and never replay on S3.
+(
+  unset RUSTFS_ADMIN_ENDPOINT RC_ADMIN_ENDPOINT_local
+  ENDPOINT=http://s3.example:9000
+  kms_select_admin_endpoint
+  [ "${API_ENDPOINT}" = "${ENDPOINT}" ]
+  [ -z "${RC_ADMIN_ENDPOINT_local:-}" ]
+  for invalid in http://user@node https://node/api https://node?query http://node#fragment; do
+    RUSTFS_ADMIN_ENDPOINT="${invalid}"
+    if kms_select_admin_endpoint 2>/dev/null; then echo "invalid management origin accepted"; exit 1; fi
+  done
+  RUSTFS_ADMIN_ENDPOINT=https://management.example:9443/
+  kms_select_admin_endpoint
+  [ "${RC_ADMIN_ENDPOINT_local}" = https://management.example:9443 ]
+  curl() {
+    printf '%s\n' "${!#}" >> "${TEST_TMP}/destinations"
+    [[ " $* " == *" -H Host: management.example:9443 "* ]] || return 1
+    printf '503'
+  }
+  admin_api GET /rustfs/admin/v3/kms/keys
+  [ "$(admin_api_code)" = 503 ]
+  [ "$(cat "${TEST_TMP}/destinations")" = https://management.example:9443/rustfs/admin/v3/kms/keys ]
+)
+
+# A hidden key must not occupy a result slot, an unreadable ID or a cursor.
+(
+  admin_api() {
+    printf '200' > "${ADMIN_API_CODE_FILE}"
+    [ "$1" = GET ] && [ "$5" = actor ] && [ "$6" = password ] || return 1
+    case "$3" in
+      limit=1)
+        if [ "$2" = /rustfs/admin/v3/kms/list-keys ]; then
+          case "${scenario}" in
+            key) echo '{"keys":[{"key_id":"b"}],"truncated":true,"next_marker":"b"}'; return ;;
+            unreadable) echo '{"keys":[{"key_id":"a"}],"unreadable_key_ids":["b"],"truncated":true,"next_marker":"a"}'; return ;;
+            cursor) echo '{"keys":[{"key_id":"a"}],"truncated":true,"next_marker":"b"}'; return ;;
+            premature) echo '{"keys":[{"key_id":"a"}],"truncated":false}'; return ;;
+          esac
+        fi
+        echo '{"keys":[{"key_id":"a"}],"truncated":true,"next_marker":"a"}' ;;
+      'limit=1&marker=a') echo '{"keys":[{"key_id":"c"}],"truncated":false}' ;;
+      *) return 1 ;;
+    esac
+  }
+  scenario=valid
+  kms_expect_key_pages actor password a c
+  for scenario in key unreadable cursor premature; do
+    if kms_expect_key_pages actor password a c >/dev/null; then echo "accepted incorrect ${scenario}"; exit 1; fi
+  done
+)
+
+(
+  admin_api() {
+    [ "$5" = actor ] && [ "$6" = password ] || return 1
+    printf '%s\n' "$2" >> "${TEST_TMP}/rekey"
+    if [ "$2" = "${allowed}" ]; then printf '200'; else printf '403'; fi > "${ADMIN_API_CODE_FILE}"
+  }
+  allowed=""
+  kms_reject_scoped_rekey actor password key id
+  [ "$(sort -u "${TEST_TMP}/rekey" | wc -l)" -eq 6 ]
+  allowed=/rustfs/admin/v5/operations/kms-rekey-id:cancel
+  if kms_reject_scoped_rekey actor password key id >/dev/null; then echo "accepted key-scoped cancellation"; exit 1; fi
 )
 
 MOCK_SOURCE=""
