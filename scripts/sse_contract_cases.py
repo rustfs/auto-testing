@@ -15,7 +15,8 @@ A case states what a client must observe, exactly:
 
 The `ENC-2xx` cases need a server with `RUSTFS_SSE_S3_MASTER_KEY` and no KMS (the S3 compatibility suite). The
 `KMS-6xx` cases need a running KMS with a default key (the KMS suite); they create two more keys through the admin
-API. Nothing is deployed, restarted or reconfigured. Standard library only.
+API. Set RUSTFS_ADMIN_ENDPOINT or --admin-endpoint when management listens separately from S3.
+Nothing is deployed, restarted or reconfigured. Standard library only.
 
 Exit status: 0 the case holds, 1 it does not (an unreachable endpoint included), 64 the command line is wrong.
 Status 2 is never used: the suites read it as "unsupported".
@@ -131,25 +132,36 @@ def sign(method, host, path, query, headers, access_key, secret_key, now):
     return signed
 
 
-class Client:
-    """One endpoint and one identity. `request` returns (status, lower-cased headers, body) for every HTTP answer."""
-
-    def __init__(self, endpoint, access_key, secret_key):
+def _origin(endpoint):
+    try:
         parts = urllib.parse.urlsplit(endpoint)
-        if parts.scheme not in ("http", "https") or not parts.netloc or parts.path not in ("", "/"):
-            raise ValueError(f"endpoint must be http(s)://host[:port], got {endpoint!r}")
-        self.scheme, self.netloc = parts.scheme, parts.netloc
+        if (parts.scheme in ("http", "https") and parts.hostname and parts.port != 0 and parts.username is None
+                and parts.path in ("", "/") and "?" not in endpoint and "#" not in endpoint
+                and not any(char.isspace() for char in endpoint)):
+            return parts.scheme, parts.netloc
+    except ValueError:
+        pass
+    raise ValueError("endpoint must be http(s)://host[:port] without credentials, path, query or fragment")
+
+
+class Client:
+    """One identity. Each request signs and connects to its selected S3 or management origin."""
+
+    def __init__(self, endpoint, access_key, secret_key, admin_endpoint=None):
+        self.data_origin = _origin(endpoint)
+        self.admin_origin = self.data_origin if admin_endpoint is None else _origin(admin_endpoint)
         self.access_key, self.secret_key = access_key, secret_key
 
-    def request(self, method, path, query="", body=None, headers=None):
+    def request(self, method, path, query="", body=None, headers=None, *, admin=False):
+        scheme, netloc = self.admin_origin if admin else self.data_origin
         now = datetime.datetime.now(datetime.timezone.utc)  # noqa: UP017 - the runner may have Python 3.8
-        signed = sign(method, self.netloc, path, query, headers, self.access_key, self.secret_key, now)
+        signed = sign(method, netloc, path, query, headers, self.access_key, self.secret_key, now)
         url = urllib.parse.quote(path, safe="/-._~") + (f"?{query}" if query else "")
-        connection_type = http.client.HTTPSConnection if self.scheme == "https" else http.client.HTTPConnection
+        connection_type = http.client.HTTPSConnection if scheme == "https" else http.client.HTTPConnection
         # A direct connection: the endpoint is a cluster node, and a proxy from the environment must not answer for it.
-        connection = connection_type(self.netloc, timeout=REQUEST_TIMEOUT)
+        connection = connection_type(netloc, timeout=REQUEST_TIMEOUT)
         try:
-            connection.request(method, url, body=body, headers={k: v for k, v in signed.items() if k != "host"})
+            connection.request(method, url, body=body, headers=signed)
             response = connection.getresponse()
             response_headers = {name.lower(): value for name, value in response.getheaders()}
             try:
@@ -158,14 +170,14 @@ class Client:
                 raise CaseFailed(f"{method} {path}: HTTP {response.status}, then the body ended after {len(err.partial)} "
                                  f"of {response_headers.get('content-length')} bytes") from err
         except (OSError, http.client.HTTPException) as err:
-            raise NoResponse(f"{method} {path}: no HTTP response from {self.netloc} ({err})") from err
+            raise NoResponse(f"{method} {path}: no HTTP response from {netloc} ({err})") from err
         finally:
             connection.close()
 
     def admin(self, method, subpath, query="", payload=None):
         body = json.dumps(payload).encode() if payload is not None else None
         headers = {"content-type": "application/json"} if body is not None else None
-        status, _, raw = self.request(method, f"{ADMIN_PREFIX}/{subpath}", query, body, headers)
+        status, _, raw = self.request(method, f"{ADMIN_PREFIX}/{subpath}", query, body, headers, admin=True)
         try:
             return status, json.loads(raw) if raw else None
         except ValueError:
@@ -289,7 +301,8 @@ def put_bucket_encryption(c, bucket, algorithm, kms_key_id=None):
     payload = ('<ServerSideEncryptionConfiguration xmlns="http://s3.amazonaws.com/doc/2006-03-01/"><Rule>'
                f"<ApplyServerSideEncryptionByDefault><SSEAlgorithm>{algorithm}</SSEAlgorithm>{key_xml}"
                "</ApplyServerSideEncryptionByDefault></Rule></ServerSideEncryptionConfiguration>").encode()
-    return c.request("PUT", f"/{bucket}", query="encryption=", body=payload, headers={"content-type": "application/xml"})
+    headers = {"content-type": "application/xml", "content-md5": base64.b64encode(hashlib.md5(payload).digest()).decode()}
+    return c.request("PUT", f"/{bucket}", query="encryption=", body=payload, headers=headers)
 
 
 def get_bucket_encryption(c, bucket):
@@ -309,8 +322,11 @@ def delete_bucket_encryption(c, bucket):
 def ensure_kms_key(c, name):
     """The named KMS key exists afterwards, or the case cannot start."""
     quoted = urllib.parse.quote(name, safe="")
-    if c.admin("GET", f"kms/keys/{quoted}")[0] == 200:
+    status, _ = c.admin("GET", f"kms/keys/{quoted}")
+    if status == 200:
         return
+    if status != 404:
+        raise CaseFailed(f"KMS key {name} lookup failed: HTTP {status}")
     created, response = c.admin("POST", "kms/keys", payload={"tags": {"name": name}})
     if c.admin("GET", f"kms/keys/{quoted}")[0] != 200:
         raise CaseFailed(f"KMS key {name} could not be created: HTTP {created} {str(response)[:200]}")
@@ -840,7 +856,9 @@ class _Parser(argparse.ArgumentParser):
 
 def main(argv=None):
     parser = _Parser(description=__doc__.split("\n\n")[0])
-    parser.add_argument("--endpoint", help="http(s)://host[:port] of one node")
+    parser.add_argument("--endpoint", help="S3 origin, http(s)://host[:port]")
+    parser.add_argument("--admin-endpoint", default=os.environ.get("RUSTFS_ADMIN_ENDPOINT") or None,
+                        help="KMS management origin (defaults to RUSTFS_ADMIN_ENDPOINT, then --endpoint)")
     parser.add_argument("--case", choices=sorted(CASES), help="the case to run")
     parser.add_argument("--kms-default-key", default="", help="the KMS default key id of the server; required by KMS-6xx")
     parser.add_argument("--list", action="store_true", help="print the case ids and names, then exit")
@@ -858,7 +876,7 @@ def main(argv=None):
     if not access_key or not secret_key:
         parser.error("RUSTFS_ACCESS_KEY and RUSTFS_SECRET_KEY must be set")
     try:
-        client = Client(args.endpoint, access_key, secret_key)
+        client = Client(args.endpoint, access_key, secret_key, args.admin_endpoint if needs_kms else None)
     except ValueError as err:
         parser.error(str(err))
     failures, evaluated = run_case(client, args.case, args.kms_default_key)

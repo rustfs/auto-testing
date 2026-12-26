@@ -16,6 +16,7 @@ import unittest
 import urllib.parse
 from contextlib import redirect_stderr, redirect_stdout
 from pathlib import Path
+from unittest import mock
 
 ROOT = Path(__file__).resolve().parent
 _spec = importlib.util.spec_from_file_location("sse_contract_cases", ROOT / "scripts" / "sse_contract_cases.py")
@@ -145,10 +146,11 @@ class FakeS3:
 
     # -- the endpoint --------------------------------------------------------
 
-    def request(self, method, path, query="", body=None, headers=None):
+    def request(self, method, path, query="", body=None, headers=None, *, admin=False):
         headers = {name.lower(): value for name, value in (headers or {}).items()}
         params = dict(urllib.parse.parse_qsl(query, keep_blank_values=True))
-        if path.startswith(cc.ADMIN_PREFIX + "/"):
+        if admin:
+            assert path.startswith(cc.ADMIN_PREFIX + "/")
             return self._admin(method, path[len(cc.ADMIN_PREFIX) + 1:], body)
         bucket, _, key = path.lstrip("/").partition("/")
         if not key:
@@ -350,12 +352,53 @@ class OracleTest(unittest.TestCase):
 
     def test_no_response_ends_the_case_as_a_failure(self):
         class Down(FakeS3):
-            def request(self, method, path, query="", body=None, headers=None):
+            def request(self, method, path, query="", body=None, headers=None, *, admin=False):
                 raise cc.NoResponse(f"{method} {path}: no HTTP response")
 
         failures, _ = cc.run_case(Down(master_key=True), "ENC-205")
         self.assertEqual(len(failures), 1)
         self.assertIn("no HTTP response", failures[0])
+
+
+class RoutingTest(unittest.TestCase):
+    def test_data_and_admin_each_sign_their_own_host(self):
+        with mock.patch.object(cc.http.client, "HTTPConnection") as data, mock.patch.object(cc.http.client, "HTTPSConnection") as admin:
+            for connection in (data, admin):
+                response = connection.return_value.getresponse.return_value
+                response.status = 200
+                response.read.return_value = b"{}"
+            client = cc.Client("http://data:9000", "ak", "sk", admin_endpoint="https://admin:443/")
+            client.request("PUT", "/rustfs/admin/v3/object")
+            client.admin("GET", "kms/status")
+            for connection, host, path in ((data, "data:9000", "/rustfs/admin/v3/object"),
+                                           (admin, "admin:443", "/rustfs/admin/v3/kms/status")):
+                connection.assert_called_once_with(host, timeout=cc.REQUEST_TIMEOUT)
+                call = connection.return_value.request.call_args
+                self.assertEqual(call.args[1], path)
+                self.assertEqual(call.kwargs["headers"]["host"], host)
+                self.assertIn("AWS4-HMAC-SHA256", call.kwargs["headers"]["authorization"])
+
+    def test_unavailable_key_lookup_does_not_trigger_creation(self):
+        client = mock.Mock()
+        client.admin.return_value = (503, None)
+        with self.assertRaisesRegex(cc.CaseFailed, "HTTP 503"):
+            cc.ensure_kms_key(client, cc.KEY_1)
+        client.admin.assert_called_once_with("GET", f"kms/keys/{cc.KEY_1}")
+
+    def test_bucket_encryption_checksums_the_actual_xml(self):
+        client = mock.Mock()
+        for algorithm, key in (("AES256", None), ("aws:kms", None), ("aws:kms", cc.KEY_1)):
+            with self.subTest(algorithm=algorithm, key=key):
+                cc.put_bucket_encryption(client, "bucket", algorithm, key)
+                request = client.request.call_args.kwargs
+                expected = base64.b64encode(hashlib.md5(request["body"]).digest()).decode()
+                self.assertEqual(request["headers"].get("content-md5"), expected)
+
+    def test_legacy_admin_uses_the_data_origin(self):
+        with mock.patch.object(cc.http.client, "HTTPConnection") as data:
+            data.return_value.getresponse.return_value.read.return_value = b"{}"
+            cc.Client("http://data:9000", "ak", "sk").admin("GET", "kms/status")
+            data.assert_called_once_with("data:9000", timeout=cc.REQUEST_TIMEOUT)
 
 
 class CommandLineTest(unittest.TestCase):
@@ -385,6 +428,27 @@ class CommandLineTest(unittest.TestCase):
             with self.subTest(argv=argv):
                 status, _, err = self.invoke(*argv)
                 self.assertEqual(status, cc.EXIT_USAGE, err)
+
+    def test_explicit_unavailable_admin_never_falls_back_to_data(self):
+        for options, host in (([], "admin:9443"), (["--admin-endpoint", "https://override:9444"], "override:9444")):
+            with self.subTest(host=host), mock.patch.dict(cc.os.environ, RUSTFS_ADMIN_ENDPOINT="https://admin:9443"), \
+                    mock.patch.object(cc.http.client, "HTTPConnection") as data, mock.patch.object(cc.http.client, "HTTPSConnection") as admin:
+                admin.return_value.request.side_effect = ConnectionRefusedError()
+                status, out, _ = self.invoke("--endpoint", "http://data:9000", "--case", "KMS-602",
+                                             "--kms-default-key", DEFAULT_KEY, *options)
+                self.assertEqual(status, 1)
+                self.assertIn("no HTTP response", out)
+                admin.assert_called_once_with(host, timeout=cc.REQUEST_TIMEOUT)
+                data.assert_not_called()
+
+    def test_reject_invalid_management_origins_without_echoing_them(self):
+        for origin in ("", "ftp://node", "http://user:private@node", "http://node/api",
+                       "http://node?private", "http://node#private", "http://node:private", "http://node:65536"):
+            with self.subTest(origin=origin):
+                status, _, err = self.invoke("--endpoint", "http://data:9000", "--case", "KMS-602",
+                                             "--kms-default-key", DEFAULT_KEY, "--admin-endpoint", origin)
+                self.assertEqual(status, cc.EXIT_USAGE)
+                self.assertNotIn("private", err)
 
     def test_missing_credentials_are_a_usage_error(self):
         saved = {name: cc.os.environ.pop(name, None) for name in ("RUSTFS_ACCESS_KEY", "RUSTFS_SECRET_KEY")}

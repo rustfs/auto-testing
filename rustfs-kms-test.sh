@@ -970,8 +970,8 @@ run_all_tests() {
 }
 
 # Strict SSE contract: exact SSE response headers, exact refusal codes, and no
-# object left behind by a refused write. The helper talks to the endpoint only
-# and creates the keys sse-contract-key-1/2 through the admin API. The cases run
+# object left behind by a refused write. The helper creates sse-contract-key-1/2
+# through RUSTFS_ADMIN_ENDPOINT when configured. The cases run
 # before the per-key authorization and fault cases, while the default key and
 # the KMS service are as the environment setup left them.
 sse_contract_case() {

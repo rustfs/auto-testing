@@ -325,11 +325,14 @@ Run `python3 scripts/scanner_prefix_usage_invalidation.py --rustfs-bin /absolute
 
 `ENC-201` to `ENC-210` in `rustfs-s3-compat-test.sh` and `KMS-601` to `KMS-609` in `rustfs-kms-test.sh` state what a client must observe from server-side encryption, exactly: a response carries the SSE headers of its scheme and no other SSE header, a refusal has the expected HTTP status and S3 error code, and a HEAD after a refused write answers 404. The older `S3C-90x`, `ENC-1xx` and `KMS-3xx` cases mostly accept a successful command with matching bytes and match a refusal against a loose pattern; they stay as they are.
 
-Both suites run the cases through `scripts/sse_contract_cases.py`, which needs Python 3.8 or newer and no third-party package, talks only to the suite's endpoint, and deploys nothing. The `ENC-2xx` cases rely on the S3 compatibility suite's server having `RUSTFS_SSE_S3_MASTER_KEY` and no KMS; the `KMS-6xx` cases rely on the KMS suite's default key and create the keys `sse-contract-key-1` and `sse-contract-key-2` through the admin API. The helper can also be pointed at any existing endpoint:
+Both suites run the cases through `scripts/sse_contract_cases.py`, which needs Python 3.8 or newer and no third-party package. It deploys nothing. S3 requests always use `--endpoint`. For KMS cases, `--admin-endpoint` overrides `RUSTFS_ADMIN_ENDPOINT`. With neither set, the helper signs management requests for the same origin as S3. If a configured management origin fails, the case fails without retrying through S3. The `ENC-2xx` cases rely on the S3 compatibility suite's server having `RUSTFS_SSE_S3_MASTER_KEY` and no KMS; the `KMS-6xx` cases rely on the KMS suite's default key and create the keys `sse-contract-key-1` and `sse-contract-key-2` through the admin API. The helper can also be pointed at any existing endpoint:
 
 ```bash
 RUSTFS_ACCESS_KEY=... RUSTFS_SECRET_KEY=... \
   python3 scripts/sse_contract_cases.py --endpoint http://node:9000 --case ENC-204
+RUSTFS_ACCESS_KEY=... RUSTFS_SECRET_KEY=... \
+  python3 scripts/sse_contract_cases.py --endpoint https://node:9000 --admin-endpoint https://node:9001 \
+    --case KMS-602 --kms-default-key kms-default
 ```
 
 It exits 0 when the case holds and 1 when it does not, an unreachable endpoint included; a wrong command line exits 64, never 2, which the suites read as UNSUPPORTED. See [the case contracts](docs/sse-contract-cases.md) ([中文](docs/sse-contract-cases.zh-CN.md)).
