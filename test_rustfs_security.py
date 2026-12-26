@@ -737,5 +737,10 @@ aws_run() {{
                 self.assertIn("delete-bucket", bad_steps)
 
 
+# Re-export Bucket Settings batch permission contract tests (#10673) so `Security Script Tests`
+# executes `AccountPermissions10673Tests` alongside `SecurityHarnessTests` and `StsPostObjectFormTokenTest`.
+from test_account_permissions_10673 import AccountPermissions10673Tests  # noqa: E402,F401
+
+
 if __name__ == "__main__":
     unittest.main()
