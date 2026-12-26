@@ -340,7 +340,7 @@ SERVICE_TIMEOUT=300
 TIER_NAME="WARM"
 TIER_BUCKET="tier-warm"
 
-API_ENDPOINT="${SOURCE_ENDPOINT_SINGLE_SINGLE}"
+API_ENDPOINT="${RUSTFS_ADMIN_ENDPOINT:-${SOURCE_ENDPOINT_SINGLE_SINGLE}}"
 SIGV4_REGION="${REGION}"
 SIGV4_SERVICE="s3"
 API_REQUEST_TIMEOUT=120
@@ -875,15 +875,29 @@ canonical_query() {
   done | LC_ALL=C sort | paste -sd '&' -
 }
 
+admin_origin() {
+  local origin="${1%/}"
+  if [[ ! "${origin}" =~ ^https?://[^/@?#[:space:]]+$ ]]; then
+    echo "Expected an HTTP(S) admin origin without credentials, path, query or fragment" >&2
+    return 1
+  fi
+  printf '%s' "${origin}"
+}
+
+target_admin_api() {
+  API_ENDPOINT="${RUSTFS_TARGET_ADMIN_ENDPOINT:-${TARGET_ENDPOINT}}" admin_api "$@"
+}
+
 admin_api() {
   local method="$1" path="$2" query="${3:-}" body="${4:-}"
   local amz_date date_stamp host_port
   local canonical_headers signed_headers canonical_request string_to_sign
   local scope k_date k_region k_service k_signing signature auth
-  local url tmp code
+  local url tmp code origin
+  origin="$(admin_origin "${API_ENDPOINT}")" || { printf '000' > "${ADMIN_API_CODE_FILE}"; return 1; }
 
   if [ "${DRY_RUN}" -eq 1 ]; then
-    log "DRY-RUN: admin API ${method} ${API_ENDPOINT}${path}${query:+?${query}}${body:+ body=${body}}"
+    log "DRY-RUN: admin API ${method} ${origin}${path}"
     printf '200' > "${ADMIN_API_CODE_FILE}"
     return 0
   fi
@@ -893,8 +907,7 @@ admin_api() {
     payload_hash="$(sha256_hex "${body}")"
   fi
 
-  host_port="${API_ENDPOINT#*://}"
-  host_port="${host_port%%/*}"
+  host_port="${origin#*://}"
   amz_date="$(date -u +%Y%m%dT%H%M%SZ)"
   date_stamp="${amz_date:0:8}"
   query="$(canonical_query "${query}")"
@@ -924,7 +937,7 @@ $(sha256_hex "${canonical_request}")"
   signature="$(hmac_sha256_hex "${k_signing}" "${string_to_sign}")"
   auth="AWS4-HMAC-SHA256 Credential=${ACCESS_KEY}/${scope}, SignedHeaders=${signed_headers}, Signature=${signature}"
 
-  url="http://${host_port}${path}${query:+?${query}}"
+  url="${origin}${path}${query:+?${query}}"
   tmp="$(mktemp)"
   local curl_args=()
   [ -n "${body}" ] && curl_args+=(--data-binary "${body}")
@@ -1276,19 +1289,26 @@ wait_targets_ready() {
 
 resolve_topology() {
   case "$1" in
-    "${TOPO_SINGLE_SINGLE}") ENDPOINT="${SOURCE_ENDPOINT_SINGLE_SINGLE}"; VOLUMES="${VOLUMES_SINGLE_SINGLE}"; return 0 ;;
-    "${TOPO_SINGLE_MULTI}")  ENDPOINT="${SOURCE_ENDPOINT_SINGLE_MULTI}";  VOLUMES="${VOLUMES_SINGLE_MULTI}";  return 0 ;;
+    "${TOPO_SINGLE_SINGLE}") ENDPOINT="${SOURCE_ENDPOINT_SINGLE_SINGLE}"; VOLUMES="${VOLUMES_SINGLE_SINGLE}" ;;
+    "${TOPO_SINGLE_MULTI}")  ENDPOINT="${SOURCE_ENDPOINT_SINGLE_MULTI}";  VOLUMES="${VOLUMES_SINGLE_MULTI}" ;;
     *) die "unknown topology: $1 (single-single|single-multi)" ;;
   esac
+  API_ENDPOINT="$(admin_origin "${RUSTFS_ADMIN_ENDPOINT:-${ENDPOINT}}")" || return 1
+  if [ -n "${RUSTFS_ADMIN_ENDPOINT:-}" ]; then
+    export RC_ADMIN_ENDPOINT_local="${API_ENDPOINT}"
+  fi
+  if [ -n "${RUSTFS_TARGET_ADMIN_ENDPOINT:-}" ]; then
+    RC_ADMIN_ENDPOINT_target="$(admin_origin "${RUSTFS_TARGET_ADMIN_ENDPOINT}")" || return 1
+    export RC_ADMIN_ENDPOINT_target
+  fi
 }
 
 env_setup() {
   local topo="$1" url script
-  resolve_topology "${topo}"
+  resolve_topology "${topo}" || die "invalid topology or management origin"
   if case_uses_mqtt; then mqtt_check_node_access "${SOURCE_NODE}" "${TARGET_NODE}"; fi
   url="$(resolve_package_url)"
   log "environment setup: topology=${topo} source=${SOURCE_NODE} target=${TARGET_NODE} endpoint=${ENDPOINT}"
-  API_ENDPOINT="${ENDPOINT}"
 
   for node in "${NODES[@]}"; do cleanup_node "${node}"; done
 
@@ -2511,7 +2531,7 @@ test_tier103() {
   # Rotate to a genuinely distinct service account on the target cluster, verify
   # the rotated credentials work for a real transition, then restore root creds.
   local sa_body sa_code sa_ak sa_sk tier_body tier_code health_code status=0
-  sa_body="$(API_ENDPOINT="${TARGET_ENDPOINT}" admin_api PUT /rustfs/admin/v3/add-service-accounts "" "{\"targetUser\":\"${ACCESS_KEY}\"}")"
+  sa_body="$(target_admin_api PUT /rustfs/admin/v3/add-service-accounts "" "{\"targetUser\":\"${ACCESS_KEY}\"}")"
   sa_code="$(admin_api_code)"
   [ "${sa_code}" = "200" ] || { echo "create rotated target service account failed (HTTP ${sa_code})"; return 1; }
   sa_ak="$(printf '%s' "${sa_body}" | jq -r '.credentials.accessKey // empty')"
@@ -2523,7 +2543,7 @@ test_tier103() {
 
   rc_run ilm tier edit "${TIER_NAME}" local --access-key "${sa_ak}" --secret-key "${sa_sk}"
   if ! assert_rc_ok; then
-    API_ENDPOINT="${TARGET_ENDPOINT}" admin_api DELETE "/rustfs/admin/v3/delete-service-account" "accessKey=${sa_ak}" >/dev/null || true
+    target_admin_api DELETE "/rustfs/admin/v3/delete-service-account" "accessKey=${sa_ak}" >/dev/null || true
     return 1
   fi
   admin_api GET "/rustfs/admin/v3/tier/${TIER_NAME}" "" >/dev/null; health_code="$(admin_api_code)"
@@ -2535,7 +2555,7 @@ test_tier103() {
       ' >/dev/null 2>&1; then
     echo "rotated tier failed verification (health HTTP ${health_code}, configuration HTTP ${tier_code})"
     rc_run ilm tier edit "${TIER_NAME}" local --access-key "${ACCESS_KEY}" --secret-key "${SECRET_KEY}" || true
-    API_ENDPOINT="${TARGET_ENDPOINT}" admin_api DELETE "/rustfs/admin/v3/delete-service-account" "accessKey=${sa_ak}" >/dev/null || true
+    target_admin_api DELETE "/rustfs/admin/v3/delete-service-account" "accessKey=${sa_ak}" >/dev/null || true
     return 1
   fi
 
@@ -2574,7 +2594,7 @@ test_tier103() {
   # Restore root credentials on the shared tier and remove temporary target SA.
   rc_run ilm tier edit "${TIER_NAME}" local --access-key "${ACCESS_KEY}" --secret-key "${SECRET_KEY}"
   assert_rc_ok || status=1
-  API_ENDPOINT="${TARGET_ENDPOINT}" admin_api DELETE "/rustfs/admin/v3/delete-service-account" "accessKey=${sa_ak}" >/dev/null || true
+  target_admin_api DELETE "/rustfs/admin/v3/delete-service-account" "accessKey=${sa_ak}" >/dev/null || true
   return "${status}"
 }
 

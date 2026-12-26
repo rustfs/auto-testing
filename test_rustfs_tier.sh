@@ -339,6 +339,52 @@ test_admin_api_empty_payload_is_safe_under_nounset() (
   assert_not_contains --data-binary "$(cat "${args_file}")" "empty payload has no body argument"
 )
 
+test_tier_admin_origins() (
+  reset_harness
+  local calls="${TEST_ROOT}/tier-admin-origins" topology origin
+  SOURCE_ENDPOINT_SINGLE_SINGLE=http://single.test:9000
+  SOURCE_ENDPOINT_SINGLE_MULTI=http://multi.test:9000
+  unset RUSTFS_ADMIN_ENDPOINT RUSTFS_TARGET_ADMIN_ENDPOINT RC_ADMIN_ENDPOINT_local RC_ADMIN_ENDPOINT_target
+  curl() {
+    local host="" arg
+    for arg in "$@"; do
+      if [[ "${arg}" == 'Host: '* ]]; then host="${arg#Host: }"; fi
+    done
+    printf '%s %s\n' "${host}" "${!#}" >> "${calls}"
+    printf 503
+  }
+
+  resolve_topology single-single
+  admin_api GET /rustfs/admin/v3/target/arns
+  target_admin_api PUT /rustfs/admin/v3/add-service-accounts
+  assert_eq $'single.test:9000 http://single.test:9000/rustfs/admin/v3/target/arns\ntarget.test:9000 http://target.test:9000/rustfs/admin/v3/add-service-accounts' "$(cat "${calls}")" "legacy origins"
+
+  RUSTFS_ADMIN_ENDPOINT=https://admin.test:9443/
+  RUSTFS_TARGET_ADMIN_ENDPOINT=https://other.test:8443/
+  for topology in single-single single-multi; do
+    : > "${calls}"
+    resolve_topology "${topology}"
+    assert_eq "http://${topology#single-}.test:9000" "${ENDPOINT}" "source S3"
+    assert_eq http://target.test:9000 "${TARGET_ENDPOINT}" "target S3"
+    assert_eq https://admin.test:9443 "${RC_ADMIN_ENDPOINT_local}" "source alias"
+    assert_eq https://other.test:8443 "${RC_ADMIN_ENDPOINT_target}" "target alias"
+    target_admin_api DELETE /rustfs/admin/v3/delete-service-account
+    assert_eq 503 "$(admin_api_code)" "target admin error"
+    admin_api PUT /rustfs/admin/v3/module-switches
+    assert_eq 503 "$(admin_api_code)" "source admin error"
+    assert_eq $'other.test:8443 https://other.test:8443/rustfs/admin/v3/delete-service-account\nadmin.test:9443 https://admin.test:9443/rustfs/admin/v3/module-switches' "$(cat "${calls}")" "signed hosts, no retries"
+  done
+
+  : > "${calls}"
+  for origin in 'http://user@host' 'https://host/path' 'https://host?q' 'http://host#frag' 'ftp://host'; do
+    if RUSTFS_ADMIN_ENDPOINT="${origin}" resolve_topology single-single 2>/dev/null; then fail "invalid source origin"; fi
+    if RUSTFS_TARGET_ADMIN_ENDPOINT="${origin}" resolve_topology single-single 2>/dev/null; then fail "invalid target origin"; fi
+    if API_ENDPOINT="${origin}" admin_api GET /test 2>/dev/null; then fail "invalid admin request"; fi
+    assert_eq 000 "$(admin_api_code)" "invalid origin status"
+  done
+  [ ! -s "${calls}" ] || fail "invalid origins reached curl"
+)
+
 test_versioned_inventory_requires_complete_exact_lists() (
   reset_harness
   local versions='[{"Key":"key","VersionId":"v1"},{"Key":"key","VersionId":"v2"}]'
@@ -1420,6 +1466,7 @@ PY
 
 run_versioned_cleanup_contract_tests() {
   test_admin_api_empty_payload_is_safe_under_nounset
+  test_tier_admin_origins
   test_versioned_inventory_requires_complete_exact_lists
   test_version_delete_checks_individual_results
   test_remote_tier_inventory_requires_complete_unique_keys
