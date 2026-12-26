@@ -115,6 +115,12 @@ uninterrupted availability between samples and rollback need dedicated runs.
 
 Use the [upgrade and expansion matrix](docs/upgrade-expansion-validation.md) to run a version pair through hot and cold pool expansion, with and without Rebalance, on auto-testing and a separate Aliyun ECS host.
 
+## Compose readiness and bucket bootstrap
+
+Run `scripts/compose_readiness.sh /absolute/path/to/rustfs [IMAGE]` from a Docker-shared directory with a trusted RustFS checkout, Bash, jq, OpenSSL and Docker Compose with `!reset` and `--wait` support. Cache `rustfs/rustfs:1.1.0` (or a compatible Alpine-based image with BusyBox nc, curl, jq and rc) and the checkout's volume helper image (`alpine:3.24`) locally first. The case never pulls images or publishes host ports.
+
+`compose.readiness-bootstrap` runs the checkout's Compose healthcheck and entrypoint against loopback HTTP fixtures. A login redirect, HTML, `Age: 42`, or `ready: false` must prevent both readiness and bootstrap writes. It then starts an isolated Compose project with Console disabled and checks all four public access blocks on a new bucket with the bundled rc. The case removes its project and volumes on exit.
+
 ## NixOS split management module
 
 Run `nix-instantiate --eval --strict --json scripts/nixos_split_management.nix --argstr rustfsSource /absolute/path/to/rustfs` with Nix and a RustFS candidate checkout. The `nixos.split-management-module` case imports the candidate module against its locked nixpkgs, including the built-in NixOS module list. It requires the rendered service to retain a loopback management address with Console disabled and an independent data bind. It also checks that an explicit IPv6 loopback address is preserved. Pass `--argstr system aarch64-linux` to check the ARM64 service definition.
