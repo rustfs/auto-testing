@@ -15,6 +15,7 @@ from .contracts import assertion_id
 NATIVE_ASSERTION_TESTS = {
     "USAGE-11-A03": "data_usage::tests::persisted_bucket_usage_rejects_stale_bucket_incarnation",
     "USAGE-11-A04": "prefix_usage::tests::bucket_prefix_usage_reads_live_disk_incarnation_and_fails_closed",
+    "USAGE-11-A05": "data_usage::tests::companion_projection::post_baseline_observation_only_companion_retains_certified_buckets_and_full_source_observations",
 }
 
 NATIVE_TEST_BINDINGS = {
@@ -116,6 +117,24 @@ def evaluate_native_assertion(case, identifier: str, evidence: dict) -> None:
             and all(type(evidence.get(key)) is int and evidence[key] == 0 for key in ("sets_reporting", "objects", "bytes"))
         ):
             raise ProbeError("USAGE-11 prefix usage did not isolate the recreated bucket", "FAIL", cleanup_status="FAIL")
+    if identifier == "USAGE-11-A05":
+        # The fixture certifies four objects and 400 bytes before observing the
+        # 5,000-byte hot bucket on two sets. Only the admin view may add it.
+        expected = {"sets": 2, "incomplete_sources": 1, "complete_sources": 2,
+                    "observed_bytes": 5000, "display_bytes": 5400, "quota_bytes": 400}
+        if (evidence.get("incarnation_changed") is not True or evidence.get("observed") is not True
+                or any(type(evidence.get(k)) is not int or evidence[k] != v for k, v in expected.items())):
+            raise ProbeError("USAGE-11 missing full-source projection or quota isolation", "FAIL", cleanup_status="FAIL")
+        for scenario in ("missing_set", "stale_identity", "recreated"):
+            snapshot = evidence.get(scenario)
+            if not (
+                isinstance(snapshot, dict)
+                and type(snapshot.get("objects")) is int and snapshot["objects"] == 4
+                and type(snapshot.get("bytes")) is int and snapshot["bytes"] == 400
+                and all(snapshot.get(k) is True for k in ("timestamp_preserved", "converged", "complete", "certified"))
+                and snapshot.get("hot_visible") is False and snapshot.get("partial_visible") is False
+            ):
+                raise ProbeError(f"USAGE-11 changed certified baseline for {scenario}", "FAIL", cleanup_status="FAIL")
     if case.design_id == "USAGE-24" and identifier == "USAGE-24-A01":
         hard_failures = evidence.get("hard_failures")
         if (
