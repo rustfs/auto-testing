@@ -25,6 +25,7 @@ from datetime import datetime, timezone
 UTC = timezone.utc
 from pathlib import Path
 from typing import Any, Callable
+from uuid import UUID
 
 from case_plan import (
     BUCKET_CASE_IDS,
@@ -361,6 +362,7 @@ class ReplicationHarness:
                 "resolved rc binary SHA-256 differs from RUSTFS_EXPECTED_RC_SHA256"
             )
         for alias, site in ((self.alias_a, self.site_a), (self.alias_b, self.site_b)):
+            management = site.admin_endpoint if self.args.site_outage_mode == "whole-site" else None
             result = subprocess.run(
                 [
                     self.rc_bin,
@@ -373,6 +375,7 @@ class ReplicationHarness:
                     site.secret_key,
                     "--bucket-lookup",
                     "path",
+                    *(["--admin-endpoint", management] if management else []),
                 ],
                 env=self.rc_env,
                 stdout=subprocess.PIPE,
@@ -2222,7 +2225,55 @@ class ReplicationHarness:
             )
         return [self.save_json(case_id, "unconfigured-info.json", info)]
 
+    def register_site_endpoints(self) -> None:
+        """Verify all local and peer origins before the legacy add request."""
+        sites = self.site_a, self.site_b
+        if self.site_a.admin_endpoint is None or self.args.site_outage_mode != "whole-site":
+            return
+        deployments = {}
+        for site in sites:
+            status, _, raw = self.admin_request(
+                site, "GET", "site-replication/metainfo", query="peer-state=true"
+            )
+            if status != 200:
+                raise AssertionError(f"{site.id} identity returned HTTP {status}")
+            deployment = UUID(self.required_json_object(raw, "site identity")["deploymentID"])
+            if not deployment.int or deployment in deployments:
+                raise AssertionError("expected distinct nonzero deployment IDs")
+            deployments[deployment] = site
+
+        for owner in sites:
+            for deployment, target in deployments.items():
+                path = "site-replication/admin-endpoint"
+                origins = {"dataEndpoint": target.endpoint, "adminEndpoint": target.admin_endpoint}
+                status, _, raw = self.admin_request(
+                    owner, "GET", path, query=f"deploymentId={deployment}"
+                )
+                if status == 200:
+                    binding = self.required_json_object(raw, "site binding")
+                    if (
+                        binding.get("deploymentId") != str(deployment)
+                        or any(binding.get(key) != value for key, value in origins.items())
+                        or binding.get("revision", 0) < 1
+                    ):
+                        raise AssertionError(f"{owner.id} has a different binding for {target.id}")
+                    continue
+                if status != 404:
+                    raise AssertionError(f"{owner.id} binding lookup returned HTTP {status}")
+                status, _, raw = self.admin_request(
+                    owner, "PUT", path, payload={
+                        **origins,
+                        "expectedDeploymentId": str(deployment), "expectedRevision": 0,
+                        "accessKey": target.access_key, "secretKey": target.secret_key,
+                    },
+                )
+                if status != 200 or self.required_json_object(raw, "site registration") != {
+                    "deploymentId": str(deployment), "revision": 1,
+                }:
+                    raise AssertionError(f"{owner.id} could not register {target.id}")
+
     def case_site_invalid_credentials(self, case_id: str) -> list[str]:
+        self.register_site_endpoints()
         payload = [
             {
                 "name": "site-b-invalid",
@@ -2284,6 +2335,7 @@ class ReplicationHarness:
         *,
         require_clean_initial_sync: bool,
     ) -> tuple[dict[str, Any], str]:
+        self.register_site_endpoints()
         self.site_group_mutation_attempted = True
         peers = [
             {
@@ -4013,7 +4065,7 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--site-outage-mode", choices=("whole-site", "management-only", *LOCAL_OUTAGE_MODES), default="whole-site")
     parser.add_argument("--rustfs-bin", type=Path, help="local server executable for isolated outage modes")
     parser.add_argument("--admin-endpoint-a", help="site A management origin")
-    parser.add_argument("--admin-endpoint-b", help="site B management origin affected by the hooks")
+    parser.add_argument("--admin-endpoint-b", help="site B management origin")
     parser.add_argument("--management-disconnect-hook", help="JSON command array that disconnects site B management")
     parser.add_argument("--management-restore-hook", help="JSON command array that restores site B management")
     parser.add_argument("--management-rotation-check-hook", help="Verify old and new route traffic after a mid-replay switch")
@@ -4051,6 +4103,9 @@ def parse_args() -> argparse.Namespace:
     if args.site_outage_mode == "management-only":
         if args.module != "site" or (args.case and "site-replication.outage-recovery" not in args.case):
             parser.error("management-only mode requires the site replication outage recovery case")
+    if args.site_outage_mode == "management-only" or (
+        args.site_outage_mode == "whole-site" and (args.admin_endpoint_a is not None or args.admin_endpoint_b is not None)
+    ):
         for name in ("admin_endpoint_a", "admin_endpoint_b"):
             origin = getattr(args, name) or ""
             identity = _site_endpoint_identity(origin)
@@ -4059,9 +4114,10 @@ def parse_args() -> argparse.Namespace:
                 parsed is None or parsed.path not in ("", "/") or parsed.query or parsed.fragment
                 or parsed.username is not None or identity in endpoint_identities
             ):
-                parser.error("management-only mode requires two distinct HTTP(S) management origins separate from S3")
+                parser.error("provide two distinct HTTP(S) management origins separate from S3")
             endpoint_identities.append(identity)
             setattr(args, name, origin.rstrip("/"))
+    if args.site_outage_mode == "management-only":
         hooks = ["management_disconnect_hook", "management_restore_hook"]
         if args.management_rotation_check_hook is not None:
             hooks.append("management_rotation_check_hook")
@@ -4074,9 +4130,10 @@ def parse_args() -> argparse.Namespace:
                 isinstance(arg, str) and arg for arg in command
             ):
                 parser.error("management-only mode requires hooks as JSON command arrays")
-    elif args.site_outage_mode not in LOCAL_OUTAGE_MODES and any((args.admin_endpoint_a, args.admin_endpoint_b, args.management_disconnect_hook, args.management_restore_hook,
-              args.management_rotation_check_hook)):
-        parser.error("management origins and hooks require management-only mode")
+    elif args.site_outage_mode not in LOCAL_OUTAGE_MODES and any((
+        args.management_disconnect_hook, args.management_restore_hook, args.management_rotation_check_hook,
+    )):
+        parser.error("management hooks require management-only mode")
     if args.timeout <= 0 or args.poll_interval <= 0 or args.negative_window <= 0:
         parser.error("timing values must be positive")
     selected = set(args.case or ())

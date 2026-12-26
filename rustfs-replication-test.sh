@@ -24,6 +24,11 @@
 #   ./rustfs-replication-test.sh --dry-run
 #
 # Notes:
+#   - Configure the runner with RUSTFS_API_ENDPOINT and RUSTFS_ADMIN_ENDPOINT.
+#     RUSTFS_NODE1_ENDPOINT and RUSTFS_NODE1_ADMIN_ENDPOINT must reach the
+#     same source node directly. RUSTFS_NODE2_ADMIN_ENDPOINT selects its peer.
+#     RUSTFS_SITE2_ENDPOINT and RUSTFS_SITE2_ADMIN_ENDPOINT point at site 2.
+#     On a single-address release, explicitly set both origins to the data URL.
 #   - Requires ssh to the test nodes, and aws/jq/curl/openssl on the runner
 #     (the S3 and admin channels are driven over HTTP from the runner).
 #
@@ -86,8 +91,11 @@ VOLUMES_PATH="/data/rustfs{1...4}/mnmd"
 SITE2_SERVICE="rustfs-rep2"
 SITE2_ADDRESS=":19000"
 SITE2_CONSOLE_ADDRESS=":19001"
-SITE2_HOSTPORT="${RUSTFS_SITE2_HOST:-$(endpoint_host_prefix)1}:19000"
-SITE2_ENDPOINT="${RUSTFS_SITE2_ENDPOINT:-http://${SITE2_HOSTPORT}}"
+SITE2_HOST="${RUSTFS_SITE2_HOST:-$(endpoint_host_prefix)1}"
+SITE2_ENDPOINT="${RUSTFS_SITE2_ENDPOINT:-http://${SITE2_HOST}${SITE2_ADDRESS}}"
+SITE2_ADMIN_ENDPOINT="${RUSTFS_SITE2_ADMIN_ENDPOINT:-http://${SITE2_HOST}${SITE2_CONSOLE_ADDRESS}}"
+SITE2_ENDPOINT="${SITE2_ENDPOINT%/}"
+SITE2_ADMIN_ENDPOINT="${SITE2_ADMIN_ENDPOINT%/}"
 SITE2_VOLUMES="/data/rustfs-rep2/mnmd"
 SITE1_NAME="site1"
 SITE2_NAME="site2"
@@ -101,6 +109,11 @@ RUSTFS_USER="rustfs"
 RUSTFS_BIN="${RUSTFS_BIN:-/usr/bin/rustfs}"
 RUSTFS_ADDRESS=":9000"
 RUSTFS_CONSOLE_ADDRESS=":9001"
+NODE1_ENDPOINT="${RUSTFS_NODE1_ENDPOINT:-http://$(endpoint_host_prefix)1${RUSTFS_ADDRESS}}"
+NODE1_ADMIN_ENDPOINT="${RUSTFS_NODE1_ADMIN_ENDPOINT:-http://$(endpoint_host_prefix)1${RUSTFS_CONSOLE_ADDRESS}}"
+NODE2_ADMIN_ENDPOINT="${RUSTFS_NODE2_ADMIN_ENDPOINT:-http://$(endpoint_host_prefix)2${RUSTFS_CONSOLE_ADDRESS}}"
+NODE1_ADMIN_ENDPOINT="${NODE1_ADMIN_ENDPOINT%/}"
+ADMIN_ENDPOINT="${RUSTFS_ADMIN_ENDPOINT:-${NODE1_ADMIN_ENDPOINT}}"
 RUSTFS_CONSOLE_ENABLE=true
 RUSTFS_OBS_LOGGER_LEVEL=error
 RUSTFS_OBS_LOG_DIRECTORY="/var/log/rustfs/"
@@ -489,6 +502,14 @@ x-amz-content-sha256:UNSIGNED-PAYLOAD
 x-amz-date:${amz_date}
 "
   signed_headers="content-type;host;x-amz-content-sha256;x-amz-date"
+  if [ "${method}" = PUT ] && [ "${raw_query}" = replication ]; then
+    local digest
+    digest="$(printf '%s' "${body}" | openssl dgst -md5 -binary | openssl base64 -A)" || return 1
+    canonical_headers="content-md5:${digest}
+${canonical_headers}"
+    signed_headers="content-md5;${signed_headers}"
+    curl_body+=(-H "Content-MD5: ${digest}")
+  fi
   canonical_request="${method}
 ${path}
 ${query}
@@ -510,10 +531,10 @@ $(sha256_hex "${canonical_request}")"
   signature="$(hmac_sha256_hexkey "${k_signing}" "${string_to_sign}")"
   auth="AWS4-HMAC-SHA256 Credential=${ACCESS_KEY}/${scope}, SignedHeaders=${signed_headers}, Signature=${signature}"
 
-  url="http://${host_port}${path}${raw_query:+?${raw_query}}"
+  url="${endpoint%/}${path}${raw_query:+?${raw_query}}"
   tmp="$(mktemp)"
   if [ -n "${body}" ]; then
-    curl_body=(-d "${body}")
+    curl_body+=(--data-binary "${body}")
   fi
   # Keep whatever -w printed even when curl exits non-zero (e.g. a reset
   # keep-alive connection after the response arrived): the body below is
@@ -525,7 +546,7 @@ $(sha256_hex "${canonical_request}")"
     -H "x-amz-content-sha256: UNSIGNED-PAYLOAD" \
     -H "x-amz-date: ${amz_date}" \
     -H "Authorization: ${auth}" \
-    "${curl_body[@]}" -X "${method}" "${url}")"
+    ${curl_body[@]+"${curl_body[@]}"} -X "${method}" "${url}")"
   [ -n "${code}" ] || code="000"
   # Publish via a file, not a variable: callers invoke signed_request inside
   # $(...) command substitution, and a variable set in that subshell can never
@@ -614,7 +635,7 @@ $(sha256_hex "${canonical_request}")"
     *) echo "unknown framing: ${framing}" >&2; return 1 ;;
   esac
 
-  url="http://${host_port}${path}${query:+?${query}}"
+  url="${endpoint%/}${path}${query:+?${query}}"
   tmp="$(mktemp "${TEST_TMP}/signed-empty.XXXXXX")" || return 1
   # A curl failure must not abort the caller under errexit before the body
   # file is removed; keep whatever code -w printed, as signed_request does.
@@ -634,12 +655,12 @@ $(sha256_hex "${canonical_request}")"
 # node1_endpoint — the first node of the source cluster. Target admin calls
 # and replication-rule writes go here (see node1_admin_api).
 node1_endpoint() {
-  printf 'http://%s1:9000' "$(endpoint_host_prefix)"
+  printf '%s' "${NODE1_ENDPOINT%/}"
 }
 
 # admin_api <method> <path> [query] [body] — signed_request on the main site.
 admin_api() {
-  signed_request "${API_ENDPOINT}" "$1" "$2" "${3:-}" "${4:-}" "application/json"
+  signed_request "${ADMIN_ENDPOINT}" "$1" "$2" "${3:-}" "${4:-}" "application/json"
 }
 
 # node1_admin_api <method> <path> [query] [body] — signed_request straight to
@@ -649,12 +670,12 @@ admin_api() {
 # target admin calls and replication-rule writes must stick to one node or
 # they race that refresh window ("replication config has a stale target").
 node1_admin_api() {
-  signed_request "$(node1_endpoint)" "$1" "$2" "${3:-}" "${4:-}" "application/json"
+  signed_request "${NODE1_ADMIN_ENDPOINT}" "$1" "$2" "${3:-}" "${4:-}" "application/json"
 }
 
 # site2_admin_api <method> <path> [query] [body] — signed_request on site2.
 site2_admin_api() {
-  signed_request "${SITE2_ENDPOINT}" "$1" "$2" "${3:-}" "${4:-}" "application/json"
+  signed_request "${SITE2_ADMIN_ENDPOINT}" "$1" "$2" "${3:-}" "${4:-}" "application/json"
 }
 
 # ==================== Test harness ====================
@@ -701,7 +722,7 @@ aws_run_node1() {
 # the 15-minute bucket-metadata refresh loop. REP-109 asserts the fixed
 # read-your-writes contract instead of pinning calls to node 1.
 node2_admin_api() {
-  signed_request "http://$(endpoint_host_prefix)2:9000" "$1" "$2" "${3:-}" "${4:-}" "application/json"
+  signed_request "${NODE2_ADMIN_ENDPOINT}" "$1" "$2" "${3:-}" "${4:-}" "application/json"
 }
 
 # aws_run_node2 <aws args...> — same as aws_run but straight at the second
@@ -809,11 +830,15 @@ rm_bucket_force() {
   return 0
 }
 
+replication_target_payload() {
+  jq -nc --arg url "${SITE2_ENDPOINT}" --arg tb "$1" --arg ak "$2" --arg sk "$3" \
+    '{endpoint:($url | sub("^https?://"; "")), credentials:{accessKey:$ak, secretKey:$sk},
+      targetbucket:$tb, secure:($url | startswith("https://")), skipTlsVerify:false, type:"replication"}'
+}
+
 register_replication_target() {
   local src="$1" dst="$2" ak="${3:-${ACCESS_KEY}}" sk="${4:-${SECRET_KEY}}" body arn
-  body="$(jq -nc --arg ep "${SITE2_HOSTPORT}" \
-    --arg ak "${ak}" --arg sk "${sk}" --arg tb "${dst}" \
-    '{endpoint:$ep, credentials:{accessKey:$ak, secretKey:$sk}, targetbucket:$tb, secure:false, skipTlsVerify:false, type:"replication"}')"
+  body="$(replication_target_payload "${dst}" "${ak}" "${sk}")"
   arn="$(node1_admin_api PUT "/rustfs/admin/v3/set-remote-target" "bucket=${src}" "${body}")"
   if [ "$(signed_code)" != "200" ]; then
     echo "set-remote-target HTTP $(signed_code): ${arn}" >&2
@@ -878,11 +903,56 @@ rm_locked_bucket_force() {
 
 # ==================== Site replication helpers ====================
 
+site_deployment_id() {
+  local body
+  body="$("$1" GET /rustfs/admin/v3/site-replication/metainfo peer-state=true)" || return 1
+  [ "$(signed_code)" = 200 ] || return 1
+  jq -er '.deploymentID | strings | select(test("^[0-9a-fA-F-]{36}$"))' <<<"${body}"
+}
+
+register_site_endpoint() {
+  local owner="$1" deployment="$2" data="$3" admin="$4" body
+  local path=/rustfs/admin/v3/site-replication/admin-endpoint
+  body="$("${owner}" GET "${path}" "deploymentId=${deployment}")" || return 1
+  case "$(signed_code)" in
+    200)
+      jq -e --arg id "${deployment}" --arg data "${data}" --arg admin "${admin}" \
+        '.deploymentId == $id and .dataEndpoint == $data and .adminEndpoint == $admin and .revision >= 1' \
+        <<<"${body}" >/dev/null
+      return
+      ;;
+    404) ;;
+    *) return 1 ;;
+  esac
+  body="$(jq -nc --arg id "${deployment}" --arg data "${data}" --arg admin "${admin}" \
+    --arg ak "${ACCESS_KEY}" --arg sk "${SECRET_KEY}" \
+    '{expectedDeploymentId:$id, expectedRevision:0, dataEndpoint:$data, adminEndpoint:$admin, accessKey:$ak, secretKey:$sk}')" || return 1
+  body="$("${owner}" PUT "${path}" "" "${body}")" || return 1
+  [ "$(signed_code)" = 200 ] && jq -e --arg id "${deployment}" \
+    '.deploymentId == $id and .revision == 1' <<<"${body}" >/dev/null
+}
+
+# The legacy join exchanges data URLs only. Register each deployment locally
+# and remotely, never overwriting a different binding or retrying a failed PUT.
+register_site_origins() {
+  local first second owner
+  if [ "$(node1_endpoint)" = "${NODE1_ADMIN_ENDPOINT}" ] && [ "${SITE2_ENDPOINT}" = "${SITE2_ADMIN_ENDPOINT}" ]; then
+    return 0
+  fi
+  first="$(site_deployment_id node1_admin_api)" || return 1
+  second="$(site_deployment_id site2_admin_api)" || return 1
+  [ "${first}" != "${second}" ] || return 1
+  for owner in node1_admin_api site2_admin_api; do
+    register_site_endpoint "${owner}" "${first}" "$(node1_endpoint)" "${NODE1_ADMIN_ENDPOINT}" || return 1
+    register_site_endpoint "${owner}" "${second}" "${SITE2_ENDPOINT}" "${SITE2_ADMIN_ENDPOINT}" || return 1
+  done
+}
+
 site_add_payload() {
   # Peers must reach each other by a routable address: the site1 endpoint as
   # seen from site2 (running on NODES[0]), not the runner-local API endpoint.
   local site1_peer
-  site1_peer="http://$(endpoint_host_prefix)1:9000"
+  site1_peer="$(node1_endpoint)"
   jq -nc \
     --arg n1 "${SITE1_NAME}" --arg e1 "${site1_peer}" \
     --arg n2 "${SITE2_NAME}" --arg e2 "${SITE2_ENDPOINT}" \
@@ -1791,8 +1861,7 @@ test_rep120() (
   new_versioned_bucket site2 "${plain}" || return 1
   aws_run_site2 s3api create-bucket --bucket "${locked}" --object-lock-enabled-for-bucket
   assert_aws_ok "create Object Lock target" || return 1
-  body="$(jq -nc --arg ep "${SITE2_HOSTPORT}" --arg ak "${ACCESS_KEY}" --arg sk "${SECRET_KEY}" --arg tb "${plain}" \
-    '{endpoint:$ep, credentials:{accessKey:$ak, secretKey:$sk}, targetbucket:$tb, secure:false, skipTlsVerify:false, type:"replication"}')"
+  body="$(replication_target_payload "${plain}" "${ACCESS_KEY}" "${SECRET_KEY}")"
   body="$(node1_admin_api PUT "/rustfs/admin/v3/set-remote-target" "bucket=${src}" "${body}")"
   [ "$(signed_code)" = "400" ] && [[ "${body}" == *ReplicationDestinationMissingLockError* ]] \
     || { echo "target without Object Lock: expected 400 ReplicationDestinationMissingLockError, got HTTP $(signed_code): ${body}"; return 1; }
@@ -1874,7 +1943,7 @@ test_rep122() (
   assert_aws_ok "put unreplicable object" || return 1
   for path in /rustfs/admin/v3/replication/diff /minio/admin/v3/replication/diff; do
     for framing in chunked length; do
-      body="$(signed_empty_request "$(node1_endpoint)" POST "${path}" "bucket=${src}" "${framing}")"
+      body="$(signed_empty_request "${NODE1_ADMIN_ENDPOINT}" POST "${path}" "bucket=${src}" "${framing}")"
       [ "$(signed_code)" = "200" ] && jq -se 'length > 0 and all(type == "object")
           and any(.object == "pending.bin" and (.rStatus == "PENDING" or .rStatus == "FAILED"))' \
           <<<"${body}" >/dev/null 2>&1 \
@@ -1979,14 +2048,8 @@ test_site101() {
   # inferred from its endpoint host, so the configured name addressed nothing.
   local named_sites='.name == $own and ([.sites[].name] | sort) == ([$n1, $n2] | sort)'
   [ "${API_ENDPOINT%/}" != "${SITE2_ENDPOINT%/}" ] || { echo "site replication requires different endpoints"; return 1; }
-  # The add request must reach a node directly (not the LB): the server
-  # derives the local site's endpoint from the request Host header, and with
-  # the LB host it no longer matches the payload's site1 endpoint — the local
-  # site is then probed as a remote peer and its own deploymentID comes back
-  # twice ("duplicate deploymentID" InvalidRequest).
-  local add_endpoint
-  add_endpoint="http://$(endpoint_host_prefix)1:9000"
-  body="$(signed_request "${add_endpoint}" PUT "/rustfs/admin/v3/site-replication/add" "replicateILMExpiry=false" "$(site_add_payload)")"
+  register_site_origins || { echo "site endpoint registration failed"; return 1; }
+  body="$(node1_admin_api PUT "/rustfs/admin/v3/site-replication/add" "replicateILMExpiry=false" "$(site_add_payload)")"
   [ "$(signed_code)" = "200" ] || { echo "site-replication/add HTTP $(signed_code): ${body}"; return 1; }
   printf '%s' "${body}" | jq -e '.success == true' >/dev/null 2>&1 \
     || { echo "site add not successful: ${body}"; return 1; }

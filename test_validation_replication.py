@@ -1,6 +1,8 @@
 #!/usr/bin/env python3
 
+import contextlib
 import importlib
+import io
 import json
 import sys
 import tempfile
@@ -26,6 +28,86 @@ def replication_behavior():
                      "scripts.validation_replication.replication_behavior"):
             sys.modules.pop(name, None)
         yield importlib.import_module("scripts.validation_replication.replication_behavior")
+
+
+class SplitOriginTests(unittest.TestCase):
+    def parse(self, *options):
+        argv = [
+            "replication_behavior.py", "--module", "bucket", "--endpoint-a", "http://site-a:9100",
+            "--endpoint-b", "http://site-b:9100", "--access-key", "access", "--secret-key", "secret",
+            "--run-id", "parse-test", "--evidence-dir", "artifacts", *options,
+        ]
+        with replication_behavior() as rb, mock.patch.object(sys, "argv", argv):
+            return rb.parse_args()
+
+    def assert_parse_error(self, *options):
+        with contextlib.redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):
+            self.parse(*options)
+
+    def test_split_management_origins_route_admin_only(self) -> None:
+        with replication_behavior() as rb:
+            options = ("--admin-endpoint-a", "https://admin-a:9417/", "--admin-endpoint-b", "http://admin-b:9162")
+            args = self.parse(*options)
+            self.assertEqual(args.admin_endpoint_a, "https://admin-a:9417")
+            for invalid in (options[:2], options[:3] + (args.endpoint_a,), options[:3] + ("https://admin-a:9417",),
+                            options[:3] + ("https://admin-b/path",), options[:3] + ("https://user@admin-b",)):
+                self.assert_parse_error(*invalid)
+            harness = rb.ReplicationHarness.__new__(rb.ReplicationHarness)
+            harness.args = args
+            site = rb.Site("a", args.endpoint_a, args.access_key, args.secret_key, args.admin_endpoint_a)
+            single = rb.Site("b", args.endpoint_b, args.access_key, args.secret_key)
+            with mock.patch.object(rb.urllib.request, "build_opener") as opener:
+                response = opener.return_value.open.return_value.__enter__.return_value
+                response.headers = {}
+                harness.admin_request(site, "GET", "site-replication/info")
+                harness.signed_request(site, "PUT", "/bucket", query="replication-reset")
+                harness.admin_request(single, "GET", "site-replication/info")
+                self.assertEqual([call.args[0].full_url for call in opener.return_value.open.call_args_list], [
+                    args.admin_endpoint_a + "/rustfs/admin/v3/site-replication/info",
+                    args.endpoint_a + "/bucket?replication-reset",
+                    args.endpoint_b + "/rustfs/admin/v3/site-replication/info",
+                ])
+
+    def test_split_join_checks_each_binding_without_replacing_existing_origins(self) -> None:
+        with replication_behavior() as rb:
+            args = self.parse("--admin-endpoint-a", "https://admin-a", "--admin-endpoint-b", "https://admin-b")
+            harness = rb.ReplicationHarness.__new__(rb.ReplicationHarness)
+            harness.args = args
+            harness.site_a = rb.Site("a", args.endpoint_a, args.access_key, args.secret_key, args.admin_endpoint_a)
+            harness.site_b = rb.Site("b", args.endpoint_b, args.access_key, args.secret_key, args.admin_endpoint_b)
+            sites = (harness.site_a, harness.site_b)
+            ids = {site.id: str(rb.UUID(int=index)) for index, site in enumerate(sites, 1)}
+            bindings = {}
+            writes = []
+
+            def request(owner, method, path, *, query="", payload=None):
+                if path == "site-replication/metainfo":
+                    result = {"deploymentID": ids[owner.id]}
+                elif method == "GET":
+                    result = bindings.get((owner.id, query.removeprefix("deploymentId=")))
+                    if result is None:
+                        return 404, {}, b""
+                else:
+                    deployment = payload["expectedDeploymentId"]
+                    target = next(site for site in sites if ids[site.id] == deployment)
+                    self.assertEqual(payload["dataEndpoint"], target.endpoint)
+                    self.assertEqual(payload["adminEndpoint"], target.admin_endpoint)
+                    self.assertEqual(payload["expectedRevision"], 0)
+                    writes.append((owner.id, deployment))
+                    result = {"deploymentId": deployment, "revision": 1}
+                    bindings[owner.id, deployment] = {
+                        **result, "dataEndpoint": target.endpoint, "adminEndpoint": target.admin_endpoint,
+                    }
+                return 200, {}, json.dumps(result).encode()
+
+            harness.admin_request = request
+            harness.register_site_endpoints()
+            harness.register_site_endpoints()
+            self.assertCountEqual(writes, [(site.id, deployment) for site in sites for deployment in ids.values()])
+            bindings["a", ids["b"]]["adminEndpoint"] = "https://unexpected"
+            with self.assertRaisesRegex(AssertionError, "different binding"):
+                harness.register_site_endpoints()
+            self.assertEqual(len(writes), 4)
 
 
 class ReplicationContractTest(unittest.TestCase):

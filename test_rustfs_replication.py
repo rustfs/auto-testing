@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Run the real replicated-delete case without a cluster."""
 
+import base64
 import hashlib
 import hmac
 import json
@@ -287,15 +288,69 @@ python3() { printf '%s %s\n' "${RUSTFS_ACCESS_KEY}:${RUSTFS_SECRET_KEY}" "$*"; r
         self.assertIn('run_test REP-114 "ReplicaDeleteMarkerRedelivery"', suite)
 
 
+class SplitListenerTests(unittest.TestCase):
+    def run_script(self, commands):
+        environment = dict(
+            os.environ, RUSTFS_NODE1_ENDPOINT="http://first:9200", RUSTFS_API_ENDPOINT="http://lb:9200",
+            RUSTFS_ADMIN_ENDPOINT="https://m:9443", RUSTFS_NODE1_ADMIN_ENDPOINT="https://m1:9443",
+            RUSTFS_NODE2_ADMIN_ENDPOINT="https://m2:9443", RUSTFS_SITE2_ENDPOINT="https://second:9100",
+            RUSTFS_SITE2_ADMIN_ENDPOINT="https://m3:9443",
+        )
+        return subprocess.run(
+            ["bash", "-c", 'source "$1/rustfs-replication-test.sh"\n' + commands, "_", str(ROOT)],
+            env=environment, capture_output=True, text=True, check=True, timeout=15,
+        ).stdout.splitlines()
+
+    def test_admin_origins_are_distinct_from_the_advertised_data_addresses(self):
+        lines = self.run_script(r'''
+signed_request() { printf '%s\n' "$1"; }
+admin_api GET /rustfs/admin/v3/list-users
+node1_admin_api GET /rustfs/admin/v3/list-remote-targets
+node2_admin_api GET /rustfs/admin/v3/list-remote-targets
+site2_admin_api GET /rustfs/admin/v3/list-users
+put_replication_xml bucket body
+site_add_payload | jq -c 'map(.endpoints)'
+replication_target_payload bucket key value | jq -c '[.endpoint,.secure]'
+''')
+        self.assertEqual(lines[:5], [
+            "https://m:9443", "https://m1:9443", "https://m2:9443", "https://m3:9443", "http://first:9200",
+        ])
+        self.assertEqual(json.loads(lines[5]), ["http://first:9200", "https://second:9100"])
+        self.assertEqual(json.loads(lines[6]), ["second:9100", True])
+
+    def test_signed_rule_has_an_integrity_header_and_stays_on_s3(self):
+        lines = self.run_script(r'''
+curl() {
+  printf '%s\n' "$@" > "${TEST_TMP}/args"
+  printf '200'
+}
+put_replication_xml bucket '<ReplicationConfiguration/>'
+cat "${TEST_TMP}/args"
+''')
+        digest = base64.b64encode(hashlib.md5(b"<ReplicationConfiguration/>").digest()).decode()
+        self.assertIn(f"Content-MD5: {digest}", lines)
+        self.assertTrue(any("SignedHeaders=content-md5;content-type;host;" in line for line in lines))
+        self.assertEqual(lines[-1], "http://first:9200/bucket?replication")
+
+    def test_site_join_stops_if_a_registry_has_a_different_binding(self):
+        lines = self.run_script(r'''
+site_deployment_id() { printf '%s' "$1"; }
+node1_admin_api() { echo '{"revision":1,"dataEndpoint":"http://unexpected"}'; }
+signed_code() { echo 200; }
+if test_site101; then exit 1; fi
+''')
+        self.assertEqual(lines, ["site endpoint registration failed"])
+
+
 class SiteReplicationTests(unittest.TestCase):
     SITE101_HARNESS = r"""
 API_ENDPOINT=http://first
 SITE2_ENDPOINT=http://second
 SITE1_NAME=site1
 SITE2_NAME=site2
-endpoint_host_prefix() { echo site; }
+register_site_origins() { return 0; }
 site_add_payload() { echo '{}'; }
-signed_request() { echo '{"success":true}'; }
+node1_admin_api() { echo '{"success":true}'; }
 signed_code() { echo 200; }
 admin_api() { echo "$FIRST"; }
 site2_admin_api() { echo "$SECOND"; }
