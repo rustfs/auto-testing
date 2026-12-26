@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
 """Exercise security case contracts without shared test VMs."""
+import json
 import os
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -51,6 +52,78 @@ aws_run s3api list-buckets
                     origin + "/rustfs/admin/v3/add-user?accessKey=fixture%40example.test",
                     "Host: " + origin.split("://")[1], data + " sts", data + " s3api",
                 ])
+
+
+class IamAttachDetachTest(unittest.TestCase):
+    steps = [
+        "add-user", "add-canned-policy", "create-bucket", "attach", "list-buckets",
+        "allowed-list", "detach", "denied-list", "detach-again", "delete-bucket", "remove-user",
+    ]
+
+    def run_case(self, stop_at=""):
+        harness = r'''
+RUSTFS_SECURITY_SCRIPT_SOURCE_ONLY=1 source "$1"
+step() {
+    echo "$1" >> "$TRACE"
+    [ "$1" != "$STOP_AT" ]
+}
+admin_api() {
+    local name="${2%%\?*}"
+    name="${name##*/}"
+    if [ "$name" = detach ] && grep -qx detach "$TRACE"; then name=detach-again; fi
+    if step "$name"; then echo 200; else echo 503; fi > "$ADMIN_API_CODE_FILE"
+}
+aws_run() {
+    AWS_OUT=""
+    if step "$2"; then AWS_CODE=0; else AWS_CODE=1; fi
+}
+aws_run_as() {
+    [ "$1" = 'sec107+qa&reader' ] || exit 2
+    local name
+    case "$4 $5" in
+        "s3api list-buckets") name=list-buckets ;;
+        "s3 ls") if grep -qx detach "$TRACE"; then name=denied-list; else name=allowed-list; fi ;;
+        *) exit 2 ;;
+    esac
+    AWS_OUT=sec107-bucket
+    AWS_CODE=0
+    if ! step "$name"; then
+        AWS_OUT="Connection failed"
+        AWS_CODE=1
+    elif [ "$name" = list-buckets ] && [ "$STOP_AT" = missing-bucket ]; then
+        AWS_OUT=""
+    elif [ "$name" = denied-list ]; then
+        AWS_OUT="An error occurred (AccessDenied) when calling the ListObjectsV2 operation"
+        AWS_CODE=1
+    fi
+}
+if case_iam_107_attach_detach; then exit 0; else exit 1; fi
+'''
+        with tempfile.TemporaryDirectory() as directory:
+            trace = Path(directory) / "steps"
+            result = subprocess.run(
+                ["bash", "-c", harness, "test", str(Path(__file__).with_name("rustfs-security-test.sh"))],
+                env={**os.environ, "TRACE": str(trace), "STOP_AT": stop_at, "TMPDIR": directory},
+                capture_output=True, text=True, timeout=10,
+            )
+            return result, trace.read_text().splitlines()
+
+    def test_requires_the_grant_denial_and_idempotent_detach(self):
+        result, steps = self.run_case()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(steps, self.steps)
+
+    def test_stops_at_each_failed_step_without_replay(self):
+        for index, step in enumerate(self.steps):
+            with self.subTest(step=step):
+                result, steps = self.run_case(step)
+                self.assertEqual(result.returncode, 1, result.stderr)
+                self.assertEqual(steps, self.steps[:index + 1])
+
+    def test_list_buckets_must_include_the_fixture_bucket(self):
+        result, steps = self.run_case("missing-bucket")
+        self.assertEqual(result.returncode, 1, result.stderr)
+        self.assertEqual(steps, self.steps[:self.steps.index("list-buckets") + 1])
 
 
 class StsRevocationTest(unittest.TestCase):
@@ -433,13 +506,19 @@ class CanonicalQueryEncodingTest(unittest.TestCase):
     def test_signed_request_carries_the_encoded_query(self):
         with tempfile.TemporaryDirectory() as directory:
             requests = []
+            policy_users = []
 
             class Handler(BaseHTTPRequestHandler):
                 def do_POST(self):
                     requests.append(self.path)
+                    body = self.rfile.read(int(self.headers.get("Content-Length", "0")))
+                    if self.path.endswith(("/attach", "/detach")):
+                        policy_users.append(json.loads(body)["user"])
                     self.send_response(200)
                     self.end_headers()
                     self.wfile.write(b'{"revoked":1}')
+
+                do_PUT = do_DELETE = do_POST
 
                 def log_message(self, *_args):
                     pass
@@ -450,10 +529,16 @@ class CanonicalQueryEncodingTest(unittest.TestCase):
             try:
                 functions = "\n".join(shell_function(name) for name in ("sigv4_uri_encode", "canonical_query", "admin_api"))
                 functions += "\n" + "\n".join(line for line in SCRIPT.splitlines()
-                                               if line.startswith(("sha256_hex()", "hmac_sha256_hex()", "hex_of_ascii()")))
+                                               if line.startswith(("sha256_hex()", "hmac_sha256_hex()", "hex_of_ascii()",
+                                                                   "admin_user_add()", "admin_user_remove()",
+                                                                   "admin_policy_attach()", "admin_policy_detach()")))
                 result = subprocess.run(
                     ["bash", "-Eeu", "-o", "pipefail", "-c", functions +
-                     '\nadmin_api POST "/rustfs/admin/v3/revoke-tokens/builtin?user=${ACCESS_KEY}&fullRevoke=true"'],
+                     '\nadmin_api POST "/rustfs/admin/v3/revoke-tokens/builtin?user=${ACCESS_KEY}&fullRevoke=true"'
+                     '\nadmin_user_add "sec107+qa&reader" fixture'
+                     '\nadmin_policy_attach "sec107+qa&reader" sec107p'
+                     '\nadmin_policy_detach "sec107+qa&reader" sec107p'
+                     '\nadmin_user_remove "sec107+qa&reader"'],
                     env={**os.environ, "DRY_RUN": "0", "API_REQUEST_TIMEOUT": "3", "ACCESS_KEY": "rustfs@test",
                          "SECRET_KEY": "fixture-secret", "SIGV4_REGION": "us-east-1", "SIGV4_SERVICE": "s3",
                          "API_ENDPOINT": f"http://127.0.0.1:{server.server_port}",
@@ -463,7 +548,14 @@ class CanonicalQueryEncodingTest(unittest.TestCase):
                     capture_output=True, text=True, timeout=10,
                 )
                 self.assertEqual(result.returncode, 0, result.stderr)
-                self.assertEqual(requests, ["/rustfs/admin/v3/revoke-tokens/builtin?fullRevoke=true&user=rustfs%40test"])
+                self.assertEqual(requests, [
+                    "/rustfs/admin/v3/revoke-tokens/builtin?fullRevoke=true&user=rustfs%40test",
+                    "/rustfs/admin/v3/add-user?accessKey=sec107%2Bqa%26reader",
+                    "/rustfs/admin/v3/idp/builtin/policy/attach",
+                    "/rustfs/admin/v3/idp/builtin/policy/detach",
+                    "/rustfs/admin/v3/remove-user?accessKey=sec107%2Bqa%26reader",
+                ])
+                self.assertEqual(policy_users, ["sec107+qa&reader", "sec107+qa&reader"])
             finally:
                 server.shutdown()
                 server.server_close()

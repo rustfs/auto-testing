@@ -392,7 +392,7 @@ sigv4_uri_encode() {
 
 canonical_query() {
   local q="$1"
-  [ -z "${q}" ] && return 0
+  [ -n "${q}" ] || [ "$#" -gt 1 ] || return 0
   # The server percent-decodes the raw query and re-encodes every pair for
   # the canonical request (name and value, RFC 3986 unreserved only), and a
   # valueless param (?flag) comes back as "flag=". Callers pass raw values,
@@ -401,6 +401,8 @@ canonical_query() {
   # SignatureDoesNotMatch.
   local pairs=() pair name value
   IFS='&' read -r -a pairs <<< "${q}"
+  # Additional arguments are individual raw pairs, so an & in a value is data.
+  if [ "$#" -gt 1 ]; then pairs+=("${@:2}"); fi
   for pair in "${pairs[@]}"; do
     [ -n "${pair}" ] || continue
     name="${pair%%=*}"
@@ -442,7 +444,7 @@ admin_api() {
   host_port="${origin#*://}"
   amz_date="$(date -u +%Y%m%dT%H%M%SZ)"
   date_stamp="${amz_date:0:8}"
-  query="$(canonical_query "${query}")"
+  query="$(canonical_query "${query}" "${@:5}")" || return 1
 
   canonical_headers="host:${host_port}
 x-amz-content-sha256:${payload_hash}
@@ -683,8 +685,8 @@ skip_test() {
 
 # ==================== IAM: users / groups / policies ====================
 
-admin_user_add() { admin_api PUT "/rustfs/admin/v3/add-user?accessKey=${1}" "" "{\"secretKey\":\"${2}\",\"status\":\"enabled\"}"; }
-admin_user_remove() { admin_api DELETE "/rustfs/admin/v3/remove-user?accessKey=${1}"; }
+admin_user_add() { admin_api PUT /rustfs/admin/v3/add-user "" "{\"secretKey\":\"${2}\",\"status\":\"enabled\"}" "accessKey=${1}"; }
+admin_user_remove() { admin_api DELETE /rustfs/admin/v3/remove-user "" "" "accessKey=${1}"; }
 admin_policy_add() { admin_api PUT "/rustfs/admin/v3/add-canned-policy?name=${1}" "" "${2}"; }
 admin_policy_attach() { admin_api POST "/rustfs/admin/v3/idp/builtin/policy/attach" "" "{\"policies\":[\"${2}\"],\"user\":\"${1}\"}"; }
 admin_policy_detach() { admin_api POST "/rustfs/admin/v3/idp/builtin/policy/detach" "" "{\"policies\":[\"${2}\"],\"user\":\"${1}\"}"; }
@@ -780,19 +782,26 @@ case_iam_106_custom_policy_crud() {
 }
 
 case_iam_107_attach_detach() {
-  local user="sec107u" secret="sec107secret"
-  local policy='{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Action":["s3:ListBucket"],"Resource":["arn:aws:s3:::sec107-bucket"]}]}'
-  local out
-  out="$(admin_user_add "${user}" "${secret}")"; assert_admin_ok 200 "add-user"
-  out="$(admin_policy_add sec107p "${policy}")"; assert_admin_ok 200 "add policy"
+  local user="sec107+qa&reader" secret
+  local -x AWS_MAX_ATTEMPTS=1
+  local policy='{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Action":["s3:ListBucket"],"Resource":["arn:aws:s3:::sec107-bucket"]},{"Effect":"Allow","Action":["s3:ListAllMyBuckets"],"Resource":["arn:aws:s3:::*"]}]}'
+  secret="$(openssl rand -hex 20)" || return 1
+  admin_user_add "${user}" "${secret}" >/dev/null && assert_admin_ok 200 "add-user" || return 1
+  admin_policy_add sec107p "${policy}" >/dev/null && assert_admin_ok 200 "add policy" || return 1
   new_bucket sec107-bucket || return 1
-  out="$(admin_policy_attach "${user}" sec107p)"; assert_admin_ok 200 "attach"
-  aws_run_as "${user}" "${secret}" -- s3 ls s3://sec107-bucket; assert_aws_ok "policy grants list"
-  out="$(admin_policy_detach "${user}" sec107p)"; assert_admin_ok 200 "detach"
-  aws_run_as "${user}" "${secret}" -- s3 ls s3://sec107-bucket; assert_aws_denied "detached user denied" AccessDenied
-  out="$(admin_policy_detach "${user}" sec107p)"; assert_admin_ok 200 "detach idempotent"
-  rm_bucket sec107-bucket
-  admin_user_remove "${user}" >/dev/null
+  admin_policy_attach "${user}" sec107p >/dev/null && assert_admin_ok 200 "attach" || return 1
+  aws_run_as "${user}" "${secret}" -- s3api list-buckets --query "Buckets[?Name=='sec107-bucket'].Name" --output text
+  assert_aws_ok "policy grants ListBuckets" || return 1
+  [ "${AWS_OUT}" = sec107-bucket ] || { echo "ListBuckets did not return the test bucket"; return 1; }
+  aws_run_as "${user}" "${secret}" -- s3 ls s3://sec107-bucket
+  assert_aws_ok "policy grants list" || return 1
+  admin_policy_detach "${user}" sec107p >/dev/null && assert_admin_ok 200 "detach" || return 1
+  aws_run_as "${user}" "${secret}" -- s3 ls s3://sec107-bucket
+  assert_aws_denied "detached user denied" AccessDenied || return 1
+  admin_policy_detach "${user}" sec107p >/dev/null && assert_admin_ok 200 "detach idempotent" || return 1
+  aws_run s3api delete-bucket --bucket sec107-bucket
+  assert_aws_ok "cleanup bucket" || return 1
+  admin_user_remove "${user}" >/dev/null && assert_admin_ok 200 "cleanup user" || return 1
 }
 
 case_iam_108_list_buckets_explicit_deny() {
