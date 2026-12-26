@@ -107,10 +107,11 @@ The [seed archive](../testdata/scanner-usage/paged-checkpoint-1.0.7.tgz) was wri
 
 ## Same-name bucket recreation (USAGE-11)
 
-Keep the public S3 recreation check (A01) and the existing carry, overlay, certificate and ACK check (A02). Add two separate entries to the same candidate's `cases.USAGE-11.tests` native manifest. Each test uses its own temporary disks and emits its assertion and cleanup milestones. No fault is injected into the configured endpoint.
+Keep the public S3 recreation check (A01) and the existing carry, overlay, certificate and ACK check (A02). Add separate entries for A03 through A05 to the same candidate's `cases.USAGE-11.tests` native manifest. Each test uses its own temporary disks and emits its assertion and cleanup milestones. No fault is injected into the configured endpoint.
 
 - Bind `USAGE-11-A03` to `data_usage::tests::persisted_bucket_usage_rejects_stale_bucket_incarnation` in `rustfs-ecstore`. The matching snapshot must yield positive bytes. Both the stale snapshot and the lookup after corrupting the sidecar with the matching identity cached must yield explicit JSON null. An independent disk lookup must fail.
 - Bind `USAGE-11-A04` to `prefix_usage::tests::bucket_prefix_usage_reads_live_disk_incarnation_and_fails_closed` in `rustfs-scanner`. After deletion and recreation, the UUID must change and an identity-less set cache must contribute zero sets, objects and bytes. Require positive controls for the previous incarnation and for a live legacy bucket without a sidecar.
+- Bind `USAGE-11-A05` to `data_usage::tests::companion_projection::post_baseline_observation_only_companion_retains_certified_buckets_and_full_source_observations` in `rustfs-ecstore`. Missing one of two set sources, a stale identity on cold load, or bucket recreation on a cache hit must preserve the complete, converged four-object, 400-byte certificate and its timestamp. A valid observation from both sets adds 5,000 bytes to the admin view while quota remains at 400 bytes.
 
 Run `--cases USAGE-11` with the candidate and native manifests. A single PR build may expose just one of these hooks. Preserve partial evidence and leave missing coverage unsupported. Never combine binaries built from different source revisions into a single candidate report.
 
@@ -212,7 +213,7 @@ The public-probe column identifies executable probes in this repository. USAGE-0
 | USAGE-08 | Unique absent bucket and eventual exactness | Cold cluster, no LKG, legacy primary/quota isolation |
 | USAGE-09 | Carried/observed metadata sampling | Multi-round timestamps, source mixing and certificate provenance |
 | USAGE-10 | None | Crash before/after EOF CAS and successor fencing |
-| USAGE-11 | Same-name owned bucket recreation and exact successor | Old-incarnation carry/overlay/ACK rejection, stamped quota and prefix cache isolation |
+| USAGE-11 | Same-name owned bucket recreation and exact successor | Old-incarnation carry/overlay/ACK rejection, stamped quota, prefix cache isolation and multi-set admin observations |
 | USAGE-12 | None | Watch gaps, install race, expiry, restart, overflow and ABA |
 | USAGE-13 | None | Lease/CAS/companion failure and budget/terminal/drain races |
 | USAGE-14 | None | Lost/reordered/duplicate ACK and post-walk mutation |

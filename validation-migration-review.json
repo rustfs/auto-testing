@@ -138,8 +138,8 @@
     "test_validation_pool.py": "7af8f2d92de0ea2832cf5909afc379892b8889b6378806e6ee5f5ee8327a899e",
     "test_validation_replication.py": "7b748e0a6260e44a44d041cce59535659a7f16f3ad943dcfc4d6cd2f0e0658f9",
     "test_validation_s3_compatibility.py": "c9de9fd4108eb19f424b6dcf8d50231099a04904f6c9b7877ff6e4bb9749de06",
-    "test_validation_scanner_usage.py": "7ef9bca76aa2f7b6396b5bc2ffc28f3b7340fc793652ffd8507bc6ca21148a27",
-    "validation-cases.json": "7d278adfa79e42e39bee611855422ba01110cc7f09d76956135152edb6200b90",
+    "test_validation_scanner_usage.py": "401a5681ea2e4dbab2abe1fa33fa8068d3a97335b43c814abc279b16551c8391",
+    "validation-cases.json": "b2598b38d0be04366dfb0f5a93baa41a698e8388b94a78eaae6312fbeae081c9",
     "scripts/s3_sigv2_delete.py": "480ad47aa65f26eaad9322426bd743618ba0bb5a287294c2123091e31dd6ba03"
   },
   "cases": [
