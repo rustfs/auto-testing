@@ -5022,6 +5022,32 @@
             ],
             "case_ids": []
           }
+        },
+        {
+          "id": "scanner.usage-26-unmeasured-snapshot-estimate",
+          "source_status": "procedure-ready",
+          "priority": "P1",
+          "channels": [
+            "admin-api",
+            "s3-api",
+            "native-test"
+          ],
+          "assertions": [
+            "An initially uncertified bucket under continuous writes retains its full-source estimate across a later distinct partial cycle with matching bucket identity, advances to an independently observed new completion, and exposes error-free server info once namespace coverage completes."
+          ],
+          "probes": {
+            "designCode": "USAGE-26",
+            "procedure": "docs/scanner-usage-validation.md",
+            "executionMode": "configured-endpoint",
+            "runner": "scripts/validation_scanner_usage/run_case.sh",
+            "publicScenario": "unmeasured-freshness"
+          },
+          "reuse_candidates": {
+            "suites": [
+              "rustfs-scanner-usage-test.sh"
+            ],
+            "case_ids": []
+          }
         }
       ]
     },

@@ -362,39 +362,64 @@ class PublicProbe:
         self.check(0, {"before": before, "oracle": oracle, "convergence": convergence,
                        "limits": "A new bucket is not proof of cluster cold startup or missing internal LKG."})
 
-    def snapshot_estimate(self, bucket):
-        """Validate a separate verified estimate beside a measured snapshot row."""
-        snapshot = self.client.admin("/rustfs/admin/v3/datausageinfo?view=snapshot")
-        if "snapshot_view" not in snapshot:
-            raise ProbeError("Candidate lacks the strict usage snapshot view", "UNSUPPORTED")
-        require(snapshot.get("snapshot_view") is True, "Strict usage snapshot view is not enabled", "FAIL")
-        observed = snapshot.get("observed_buckets", {})
-        require(isinstance(observed, dict), "Strict usage snapshot observed_buckets must be an object", "FAIL")
-        view = bucket_view(snapshot, bucket)
-        if not view["present"]:
-            return None
-        require(view["state"] in {"certified", "carried"} and view["certificate"] is not None,
-                "Strict usage snapshot returned an uncertified measured row", "FAIL")
-        estimate = observed.get(bucket)
-        if estimate is None:
-            return None
+    @staticmethod
+    def _validate_observed_estimate(estimate):
         require(isinstance(estimate, dict), "Strict usage snapshot observed bucket entry is malformed", "FAIL")
         objects, size = estimate.get("objects"), estimate.get("size")
-        require(integer(objects) and integer(size), "Strict usage snapshot observed counters must be non-negative integers", "FAIL")
+        require(integer(objects) and integer(size),
+                "Strict usage snapshot observed counters must be non-negative integers", "FAIL")
         completed = estimate.get("completed_at")
         require(isinstance(completed, dict) and integer(completed.get("secs_since_epoch"))
                 and integer(completed.get("nanos_since_epoch")) and completed["nanos_since_epoch"] < 10**9,
                 "Strict usage snapshot observed completion time is malformed", "FAIL")
         completed_ms = completed["secs_since_epoch"] * 1000 + completed["nanos_since_epoch"] // 1_000_000
         require(completed_ms > 0, "Strict usage snapshot observed completion time is zero", "FAIL")
-        cert_ms = (view["certificate"]["certified_at"]["secs_since_epoch"] * 1000
-                   + view["certificate"]["certified_at"]["nanos_since_epoch"] // 1_000_000)
+        return objects, size, completed_ms
+
+    @staticmethod
+    def _validate_completed_scan_progress(progress, completed_ms, label):
+        require(isinstance(progress, dict), "Account snapshot estimate is malformed", "FAIL")
+        require(progress.get("stage") == "completed" and progress.get("partial") is False
+                and progress.get("converged") is True,
+                f"{label} bucket estimate is not a completed traversal", "FAIL")
+        require(integer(progress.get("sources_observed")) and progress["sources_observed"] > 0
+                and progress.get("sources_observed") == progress.get("sources_total"),
+                f"{label} bucket estimate source counts are incomplete", "FAIL")
+        require(integer(progress.get("objects")) and integer(progress.get("size")),
+                "Account snapshot estimate counters must be non-negative integers", "FAIL")
+        progress_updated_at = progress.get("updated_at")
+        require(integer(progress_updated_at) and progress_updated_at > 0,
+                "Account snapshot estimate timestamp is malformed", "FAIL")
+        require(progress_updated_at >= completed_ms,
+                "Account snapshot estimate timestamp moved backwards across admin reads", "FAIL")
+
+    def _snapshot_observed_entry(self, bucket):
+        snapshot = self.client.admin("/rustfs/admin/v3/datausageinfo?view=snapshot")
+        if "snapshot_view" not in snapshot:
+            raise ProbeError("Candidate lacks the strict usage snapshot view", "UNSUPPORTED")
+        require(snapshot.get("snapshot_view") is True, "Strict usage snapshot view is not enabled", "FAIL")
+        observed = snapshot.get("observed_buckets", {})
+        require(isinstance(observed, dict), "Strict usage snapshot observed_buckets must be an object", "FAIL")
+        return snapshot, observed, bucket_view(snapshot, bucket)
+
+    def _account_snapshot_entry(self, bucket):
         account = self.client.admin("/rustfs/admin/v3/accountinfo?view=snapshot")
         buckets = account.get("buckets")
         require(isinstance(buckets, list), "Account snapshot response has no buckets list", "FAIL")
         entries = [item for item in buckets if isinstance(item, dict) and item.get("name") == bucket]
         require(len(entries) == 1, "Account snapshot did not return one bucket entry", "FAIL")
-        info = entries[0]
+        return account, entries[0]
+
+    def _validate_measured_account_snapshot(self, bucket, view):
+        require(integer(view["count"]) and integer(view["size"]),
+                "Strict usage snapshot certified counters must be non-negative integers", "FAIL")
+        cert_ms = (view["certificate"]["certified_at"]["secs_since_epoch"] * 1000
+                   + view["certificate"]["certified_at"]["nanos_since_epoch"] // 1_000_000)
+        _account, info = self._account_snapshot_entry(bucket)
+        info_incarnation = self._optional_incarnation(info.get("bucket_incarnation"), "Account snapshot")
+        if view.get("incarnation") is not None and info_incarnation is not None:
+            require(info_incarnation == view["incarnation"],
+                    "Bucket incarnation mismatched between usage snapshot and account snapshot", "FAIL")
         require(info.get("initial_scan") is False, "Measured bucket was marked as an initial scan", "FAIL")
         row_objects, row_size = info.get("objects"), info.get("size")
         require(integer(row_objects) and integer(row_size), "Account snapshot measured counters must be non-negative integers", "FAIL")
@@ -403,11 +428,26 @@ class PublicProbe:
         require(integer(usage_updated_at) and usage_updated_at > 0, "Account snapshot measured row lost its certificate time", "FAIL")
         require(usage_updated_at >= cert_ms,
                 "Account snapshot certificate timestamp moved backwards across admin reads", "FAIL")
-        if usage_updated_at == cert_ms:
+        matched = usage_updated_at == cert_ms
+        if matched:
             # The two reads can straddle a publication; compare only when both describe the same certificate.
             # Certified and carried are both certified values: mark_carried preserves the certificate and totals.
             require((row_objects, row_size) == (view["count"], view["size"]),
                     "Account snapshot changed certified bucket totals", "FAIL")
+        return info, matched, cert_ms
+
+    def snapshot_estimate(self, bucket):
+        """Validate a separate verified estimate beside a measured snapshot row."""
+        _snapshot, observed, view = self._snapshot_observed_entry(bucket)
+        if not view["present"]:
+            return None
+        require(view["state"] in {"certified", "carried"} and view["certificate"] is not None,
+                "Strict usage snapshot returned an uncertified measured row", "FAIL")
+        estimate = observed.get(bucket)
+        if estimate is None:
+            return None
+        objects, size, completed_ms = self._validate_observed_estimate(estimate)
+        info, _matched, _cert_ms = self._validate_measured_account_snapshot(bucket, view)
         progress = info.get("scan_progress")
         if progress is None:
             # Between the two Admin reads, a baseline publication, a companion
@@ -416,25 +456,360 @@ class PublicProbe:
             # evidence; freshness still requires at least one validated sample.
             return None
         else:
-            require(isinstance(progress, dict), "Account snapshot estimate is malformed", "FAIL")
-            require(progress.get("stage") == "completed" and progress.get("partial") is False
-                    and progress.get("converged") is True,
-                    "Carried bucket estimate is not a completed traversal", "FAIL")
-            require(integer(progress.get("sources_observed")) and progress["sources_observed"] > 0
-                    and progress.get("sources_observed") == progress.get("sources_total"),
-                    "Carried bucket estimate source counts are incomplete", "FAIL")
-            require(integer(progress.get("objects")) and integer(progress.get("size")),
-                    "Account snapshot estimate counters must be non-negative integers", "FAIL")
-            progress_updated_at = progress.get("updated_at")
-            require(integer(progress_updated_at) and progress_updated_at > 0,
-                    "Account snapshot estimate timestamp is malformed", "FAIL")
-            require(progress_updated_at >= completed_ms,
-                    "Account snapshot estimate timestamp moved backwards across admin reads", "FAIL")
+            self._validate_completed_scan_progress(progress, completed_ms, "Carried")
             # completed_at is the minimum across erasure sets, so it can stay
             # frozen across cycles while a newer observation changes counters.
         return {"bucket": bucket, "row": view, "observed": {
             "objects": objects, "size": size, "completed_at_ms": completed_ms},
             "account_progress": progress}
+
+    @staticmethod
+    def _optional_incarnation(value, label):
+        if value is None:
+            return None
+        require(isinstance(value, str), f"{label} bucket_incarnation is not a UUID", "FAIL")
+        try:
+            valid = UUID(value).int != 0
+        except ValueError:
+            valid = False
+        require(valid, f"{label} bucket_incarnation is not a non-nil UUID", "FAIL")
+        return value
+
+    @staticmethod
+    def _is_distinct_later_cycle(current, earlier):
+        cur_cycle, prev_cycle = current.get("scanner_cycle"), earlier.get("scanner_cycle")
+        if integer(cur_cycle) and integer(prev_cycle):
+            if cur_cycle > prev_cycle:
+                return True
+            if cur_cycle < prev_cycle:
+                return False
+        cur_progress, prev_progress = current.get("account_progress"), earlier.get("account_progress")
+        cur_ts = (cur_progress["updated_at"] if isinstance(cur_progress, dict)
+                  else current["observed"]["completed_at_ms"])
+        prev_ts = (prev_progress["updated_at"] if isinstance(prev_progress, dict)
+                   else earlier["account_observed"]["completed_at"])
+        return cur_ts > prev_ts
+
+    @staticmethod
+    def _namespace_complete(snapshot):
+        return (snapshot.get("usage_snapshot_complete") is True
+                and snapshot.get("usage_snapshot_partial") is not True
+                and snapshot.get("usage_snapshot_admin_projection") is not True
+                and not snapshot.get("unmeasured_buckets")
+                and not snapshot.get("usage_snapshot_pending_buckets"))
+
+    def _validate_server_info(self, min_objects, min_size):
+        server_info = self.client.admin("/rustfs/admin/v3/info")
+        info_body = server_info.get("info") if isinstance(server_info.get("info"), dict) else server_info
+        obj_entry = info_body.get("objects")
+        usg_entry = info_body.get("usage")
+        require(isinstance(obj_entry, dict) and isinstance(usg_entry, dict),
+                "Server info objects/usage sections are malformed", "FAIL")
+        obj_err, usg_err = obj_entry.get("error"), usg_entry.get("error")
+        # /rustfs/admin/v3/info has two legal states while a bucket is uncertified:
+        # (1) fail-closed ("data usage snapshot unavailable") on partial / admin-projected snapshots;
+        # (2) full-set non-partial observed totals >= observed bucket counts (admin_server_info.rs).
+        if obj_err is not None or usg_err is not None:
+            for section, err in (("objects", obj_err), ("usage", usg_err)):
+                require(isinstance(err, str) and "data usage snapshot unavailable" in err,
+                        f"Server info {section} reported unexpected error state: {err!r}", "FAIL")
+            return server_info, False
+        info_objects, info_size = obj_entry.get("count"), usg_entry.get("size")
+        require(integer(info_objects) and integer(info_size),
+                "Server info objects/usage totals are malformed", "FAIL")
+        require(info_objects >= min_objects and info_size >= min_size,
+                f"Server info totals ({info_objects}, {info_size}) regressed below observed ({min_objects}, {min_size})",
+                "FAIL")
+        return server_info, True
+
+    def _inspect_unmeasured_snapshot(self, bucket, *, check_server_info=False, prior=None, allow_decrease=True):
+        snapshot, observed, view = self._snapshot_observed_entry(bucket)
+        if view["present"]:
+            require(view["state"] in {"certified", "carried"} and view["certificate"] is not None,
+                    "Strict usage snapshot returned an uncertified measured row", "FAIL")
+            return None, snapshot, view
+        estimate = observed.get(bucket)
+        if estimate is None:
+            if prior is not None:
+                raise ProbeError("Uncertified bucket dropped its retained snapshot estimate before certification", "FAIL")
+            return None, snapshot, view
+        objects, size, completed_ms = self._validate_observed_estimate(estimate)
+        scanner_cycle = snapshot.get("scanner_cycle")
+        scanner_epoch = snapshot.get("scanner_epoch")
+        if scanner_cycle is not None:
+            require(integer(scanner_cycle), "Strict usage snapshot scanner_cycle is malformed", "FAIL")
+        if scanner_epoch is not None:
+            require(integer(scanner_epoch), "Strict usage snapshot scanner_epoch is malformed", "FAIL")
+        _account, info = self._account_snapshot_entry(bucket)
+        est_incarnation = self._optional_incarnation(estimate.get("bucket_incarnation"), "Observed snapshot")
+        info_incarnation = self._optional_incarnation(info.get("bucket_incarnation"), "Account snapshot")
+        if est_incarnation is not None and info_incarnation is not None:
+            require(est_incarnation == info_incarnation,
+                    "Bucket incarnation mismatched between usage snapshot and account snapshot", "FAIL")
+        incarnation = est_incarnation if est_incarnation is not None else info_incarnation
+        for field in ("objects", "size", "usage_value_state", "usage_updated_at"):
+            require(info.get(field) is None,
+                    f"Uncertified bucket exposed top-level {field} in account snapshot", "FAIL")
+        account_observed = info.get("observed_usage")
+        require(isinstance(account_observed, dict),
+                "Account snapshot dropped observed_usage for an uncertified observed bucket", "FAIL")
+        require(integer(account_observed.get("objects")) and integer(account_observed.get("size")),
+                "Account snapshot observed_usage counters must be non-negative integers", "FAIL")
+        require(integer(account_observed.get("completed_at")) and account_observed["completed_at"] >= completed_ms,
+                "Account snapshot observed_usage timestamp is malformed or moved backwards", "FAIL")
+        progress = info.get("scan_progress")
+        if progress is not None:
+            require(isinstance(progress, dict), "Account snapshot scan_progress is malformed", "FAIL")
+            require(progress.get("stage") in {"enumerating", "scanning", "awaiting_sources", "completed"},
+                    f"Account snapshot scan_progress has invalid stage {progress.get('stage')!r}", "FAIL")
+            require(integer(progress.get("objects")) and integer(progress.get("size")),
+                    "Account snapshot scan_progress counters must be non-negative integers", "FAIL")
+            require(integer(progress.get("updated_at")) and progress["updated_at"] > 0,
+                    "Account snapshot scan_progress timestamp is malformed", "FAIL")
+            if progress.get("stage") == "completed":
+                self._validate_completed_scan_progress(progress, completed_ms, "Observed")
+        if info.get("initial_scan") is not None:
+            require(isinstance(info.get("initial_scan"), bool),
+                    "Account snapshot initial_scan must be a boolean", "FAIL")
+            if progress is None:
+                require(info.get("initial_scan") is False,
+                        "Account snapshot marked initial_scan without active scan_progress", "FAIL")
+        namespace_complete = self._namespace_complete(snapshot)
+        is_partial = (snapshot.get("usage_snapshot_partial") is True
+                      or (progress is not None and (progress.get("partial") is True
+                          or progress.get("stage") in {"enumerating", "scanning", "awaiting_sources"})))
+        if prior is not None:
+            require(bucket == prior["bucket"],
+                    "Uncertified snapshot comparison crossed bucket names", "FAIL")
+            if prior.get("incarnation") is not None or incarnation is not None:
+                require(incarnation == prior.get("incarnation"),
+                        "Uncertified bucket incarnation changed or disappeared across polls", "FAIL")
+            if integer(prior.get("scanner_epoch")) and integer(scanner_epoch):
+                require(scanner_epoch == prior["scanner_epoch"],
+                        "Strict usage snapshot scanner_epoch changed across polls", "FAIL")
+            if integer(prior.get("scanner_cycle")) and integer(scanner_cycle):
+                require(scanner_cycle >= prior["scanner_cycle"],
+                        "Strict usage snapshot scanner_cycle regressed across polls", "FAIL")
+            prior_obs = prior["observed"]
+            prior_acct = prior["account_observed"]
+            require(completed_ms >= prior_obs["completed_at_ms"],
+                    "Strict usage snapshot observed completion time moved backwards across polls", "FAIL")
+            require(account_observed["completed_at"] >= prior_acct["completed_at"],
+                    "Account snapshot observed_usage timestamp moved backwards across polls", "FAIL")
+            if is_partial:
+                if completed_ms == prior_obs["completed_at_ms"] or not allow_decrease:
+                    require(objects >= prior_obs["objects"] and size >= prior_obs["size"],
+                            "Observed bucket estimate regressed during a partial cycle", "FAIL")
+                if account_observed["completed_at"] == prior_acct["completed_at"] or not allow_decrease:
+                    require(account_observed["objects"] >= prior_acct["objects"]
+                            and account_observed["size"] >= prior_acct["size"],
+                            "Account snapshot observed_usage regressed during a partial cycle", "FAIL")
+        server_info = None
+        server_info_available = None
+        if check_server_info:
+            server_info, server_info_available = self._validate_server_info(objects, size)
+        result = {"bucket": bucket,
+                  "incarnation": incarnation,
+                  "scanner_cycle": scanner_cycle,
+                  "scanner_epoch": scanner_epoch,
+                  "namespace_complete": namespace_complete,
+                  "is_partial": is_partial,
+                  "observed": {"objects": objects, "size": size, "completed_at_ms": completed_ms},
+                  "account_observed": account_observed,
+                  "account_progress": progress}
+        if server_info is not None:
+            result["server_info"] = server_info
+            result["server_info_available"] = server_info_available
+        return result, snapshot, view
+
+    def unmeasured_snapshot_estimate(self, bucket, check_server_info=False, prior=None, allow_decrease=True):
+        """Validate the user-facing API contract for an uncertified completed observation."""
+        result, _snapshot, _view = self._inspect_unmeasured_snapshot(
+            bucket, check_server_info=check_server_info, prior=prior, allow_decrease=allow_decrease)
+        return result
+
+    def unmeasured_freshness(self):
+        """Verify an initially uncertified bucket's estimate across partial reset and completion."""
+        bucket = self.fixture.create("unmeasured-freshness")
+        self.seed(bucket)
+        initial = None
+        retained_partial = None
+        next_completed = None
+        complete_info_sample = None
+        complete_namespace_seen = False
+        certified_tail_seen = False
+        certified_tail_sample = None
+        certified_account_mismatch_seen = False
+        certified_inventory_mismatch_seen = False
+        last_certified_totals = None
+        final_values = None
+        final_oracle = None
+        writes = 0
+        deadline = time.monotonic() + self.options.convergence_timeout
+
+        def done():
+            return bool(
+                initial and retained_partial and next_completed
+                and certified_tail_sample is not None and complete_info_sample is not None
+            )
+
+        while time.monotonic() < deadline and not done():
+            if not (initial and retained_partial and next_completed):
+                self.fixture.put(bucket, "range-0/nested/key-000000", 8291 + writes % 2,
+                                 endpoint_index=writes % len(self.client.endpoints))
+                writes += 1
+            prior = retained_partial or initial
+            allow_decrease = retained_partial is not None
+            sample, snapshot, view = self._inspect_unmeasured_snapshot(
+                bucket, check_server_info=True, prior=prior, allow_decrease=allow_decrease)
+            namespace_complete = self._namespace_complete(snapshot)
+            snap_cycle = snapshot.get("scanner_cycle")
+            if view["present"]:
+                if initial is not None and initial.get("incarnation") is not None:
+                    require(view.get("incarnation") == initial["incarnation"],
+                            "Bucket incarnation changed when transitioning from uncertified estimate to certified row",
+                            "FAIL")
+                if initial is None:
+                    self.observed.append({"collected_at": utc_now(), "bucket": bucket, "view": view,
+                                          "scanner_cycle": snap_cycle, "scanner_epoch": snapshot.get("scanner_epoch"),
+                                          "namespace_complete": namespace_complete})
+                    break
+                acct_info, acct_matched, cert_ms = self._validate_measured_account_snapshot(bucket, view)
+                if retained_partial is not None:
+                    certified_tail_seen = True
+                    if next_completed is None:
+                        cert = view["certificate"]
+                        if integer(cert.get("cycle")) and integer(retained_partial.get("scanner_cycle")):
+                            require(cert["cycle"] >= retained_partial["scanner_cycle"],
+                                    "Certified completion used a cycle older than the retained partial cycle", "FAIL")
+                        else:
+                            require(cert_ms >= initial["observed"]["completed_at_ms"],
+                                    "Certified completion timestamp moved backwards relative to initial estimate", "FAIL")
+                        next_completed = {"kind": "certified", "row": view, "scanner_cycle": snap_cycle,
+                                          "namespace_complete": namespace_complete}
+                    if final_values is None:
+                        final_values, final_oracle = self.fixture.oracle(bucket)
+                    last_certified_totals = {"count": view["count"], "size": view["size"]}
+                    inventory_matched = (view["count"], view["size"]) == (final_values["count"], final_values["size"])
+                    if not acct_matched:
+                        certified_account_mismatch_seen = True
+                    if not inventory_matched:
+                        certified_inventory_mismatch_seen = True
+                    if acct_matched and inventory_matched:
+                        certified_tail_sample = {
+                            "bucket": bucket,
+                            "scanner_cycle": snap_cycle,
+                            "certificate_ms": cert_ms,
+                            "row": view,
+                            "account": {
+                                "objects": acct_info["objects"],
+                                "size": acct_info["size"],
+                                "usage_value_state": acct_info["usage_value_state"],
+                                "usage_updated_at": acct_info["usage_updated_at"],
+                                "initial_scan": acct_info["initial_scan"],
+                            },
+                            "expected_inventory": final_values,
+                        }
+                    else:
+                        certified_tail_sample = None
+                        complete_info_sample = None
+                info_available = None
+                if namespace_complete:
+                    complete_namespace_seen = True
+                    server_info, info_available = self._validate_server_info(view["count"], view["size"])
+                    if info_available and certified_tail_sample is not None:
+                        complete_info_sample = {"kind": "certified", "scanner_cycle": snap_cycle,
+                                                "server_info": server_info, "row": view}
+                    elif not info_available:
+                        complete_info_sample = None
+                else:
+                    complete_info_sample = None
+                self.observed.append({"collected_at": utc_now(), "bucket": bucket, "view": view,
+                                      "scanner_cycle": snap_cycle, "scanner_epoch": snapshot.get("scanner_epoch"),
+                                      "namespace_complete": namespace_complete,
+                                      "account_certificate_matched": acct_matched,
+                                      "server_info_available": info_available})
+                if retained_partial is None and not (namespace_complete and complete_info_sample is None):
+                    break
+            elif sample is not None:
+                if certified_tail_seen:
+                    certified_tail_sample = None
+                    complete_info_sample = None
+                if sample["namespace_complete"]:
+                    complete_namespace_seen = True
+                    if not certified_tail_seen and sample["server_info_available"] and complete_info_sample is None:
+                        complete_info_sample = {"kind": "unmeasured", "scanner_cycle": sample["scanner_cycle"],
+                                                "server_info": sample["server_info"],
+                                                "observed": sample["observed"]}
+                if initial is None:
+                    if not sample["is_partial"]:
+                        initial = sample
+                elif retained_partial is None:
+                    if sample["is_partial"] and self._is_distinct_later_cycle(sample, initial):
+                        retained_partial = sample
+                elif next_completed is None:
+                    if not sample["is_partial"] and (
+                            self._is_distinct_later_cycle(sample, retained_partial)
+                            or sample["observed"]["completed_at_ms"] > retained_partial["observed"]["completed_at_ms"]
+                            or sample["account_observed"]["completed_at"] > retained_partial["account_observed"]["completed_at"]):
+                        next_completed = {"kind": "unmeasured", **sample}
+                        if final_values is None:
+                            final_values, final_oracle = self.fixture.oracle(bucket)
+                self.observed.append({"collected_at": utc_now(), "bucket": bucket, "view": view,
+                                      "scanner_cycle": sample["scanner_cycle"],
+                                      "scanner_epoch": sample["scanner_epoch"],
+                                      "namespace_complete": sample["namespace_complete"],
+                                      "is_partial": sample["is_partial"],
+                                      "observed": sample["observed"],
+                                      "account_observed": sample["account_observed"],
+                                      "server_info_available": sample["server_info_available"]})
+            else:
+                if certified_tail_seen:
+                    certified_tail_sample = None
+                    complete_info_sample = None
+                if namespace_complete:
+                    complete_namespace_seen = True
+                self.observed.append({"collected_at": utc_now(), "bucket": bucket, "view": view,
+                                      "scanner_cycle": snap_cycle, "scanner_epoch": snapshot.get("scanner_epoch"),
+                                      "namespace_complete": namespace_complete, "observed": None})
+            if not done():
+                time.sleep(min(self.options.poll_interval, max(0, deadline - time.monotonic())))
+        if certified_tail_seen and certified_tail_sample is None:
+            if certified_account_mismatch_seen and not certified_inventory_mismatch_seen:
+                raise ProbeError("Account snapshot certificate never matched datausageinfo before deadline", "FAIL")
+            if certified_inventory_mismatch_seen:
+                raise ProbeError(
+                    f"Certified bucket totals {last_certified_totals} did not match independent S3 inventory "
+                    f"{final_values} within the configured deadline",
+                    "FAIL")
+            raise ProbeError("Certified tail did not converge to matching account snapshot and inventory", "FAIL")
+        if complete_namespace_seen and complete_info_sample is None:
+            raise ProbeError("Server info remained unavailable after namespace coverage became complete", "FAIL")
+        require(initial is not None,
+                "No uncertified full-source snapshot estimate was observed during this sampling window", "BLOCKED")
+        require(retained_partial is not None,
+                "No later distinct partial cycle retaining the initial uncertified estimate was observed", "BLOCKED")
+        require(next_completed is not None,
+                "No independently observed new completion followed the retained partial cycle", "BLOCKED")
+        require(certified_tail_sample is not None,
+                "No quiet certified measured row matching account snapshot and inventory was observed during this sampling window",
+                "BLOCKED")
+        require(complete_info_sample is not None,
+                "No error-free server info sample was observed with complete namespace coverage", "BLOCKED")
+        if final_oracle is None:
+            final_values, final_oracle = self.fixture.oracle(bucket)
+        self.check(0, {
+            "bucket": bucket,
+            "writes": writes,
+            "initial_estimate": initial,
+            "retained_partial": retained_partial,
+            "next_completed": next_completed,
+            "certified_tail": certified_tail_sample,
+            "complete_info_sample": complete_info_sample,
+            "final_inventory": final_oracle,
+            "expected_inventory": final_values,
+            "limits": "Cross-request admin reads are not atomic snapshots; longitudinal checks compare stable identities, cycles, and monotonic completion timestamps.",
+        })
 
     def reset_recovery(self):
         bucket = self.fixture.create("reset-recovery")
