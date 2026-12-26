@@ -229,6 +229,19 @@ python3 scripts/validation_replication/replication_behavior.py \
 
 The case launches two single-disk sites on separate loopback data and management ports with temporary credentials. With the processes stopped, it moves the source registry aside inside its own temporary directory and leaves the required revisions intact. It checks a missing registry, a missing local entry and a restored but stale registry. Rename, sync, ILM and both removal APIs must return HTTP 412 without changing topology, revision floors or replication rules. A removal preview remains read-only. The case re-registers both sites, verifies that a rename reaches the peer, then cleans up the bucket and completes a removal. Temporary processes and disks are removed on exit.
 
+### Recover a queued bucket creation in order
+
+Use the same local-only setup as above. The `retry-order` mode adds an empty replacement site and a loopback relay on the management path. Allow about 11 minutes for a real retry cycle and an extra 30-second check for duplicates.
+
+```bash
+python3 scripts/validation_replication/replication_behavior.py \
+  --module site --case site-replication.outage-recovery \
+  --site-outage-mode retry-order --rustfs-bin ./rustfs \
+  --run-id retry-order --evidence-dir ./artifacts/retry-order
+```
+
+The case creates a bucket through S3 while site B's management path is down. After B answers a reachability probe, the relay sends the next request to the replacement. Only a signed identity check may reach it. Both bucket operations must stay pending with a warning. Once the original route returns, the source must automatically create the versioned bucket before configuring replication exactly once. The case checks that the queue clears, both sites have versioning enabled and the original site receives the exact object version and bytes. The request order and result are recorded in `cases/site-replication.outage-recovery/retry-order.json`.
+
 ## Site replication warp dual-write network partition
 
 Case `site-replication.warp-dual-write-partition` (`scripts/site_replication_warp_partition.py`) pairs two independent RustFS sites (for example, two single-node 4-disk hosts) in bidirectional site replication, runs `warp put` (`1KiB` objects, `--noclear`) continuously against site 1 for 10 minutes, severs inter-site connectivity after 1 minute while starting a 5-minute `warp put` against site 2, restores connectivity after 5 minutes, waits for both `warp` runs to finish, and polls until both sites converge with identical full `(key, size, ETag)` manifests and SHA-256 digests:

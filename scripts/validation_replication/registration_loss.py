@@ -1,4 +1,4 @@
-"""Exercise management registry loss on two disposable, loopback-only sites."""
+"""Provide disposable loopback sites and exercise management registry loss."""
 
 from contextlib import ExitStack
 from hashlib import sha256
@@ -21,16 +21,19 @@ else:
 
 def configure(args, parser):
     if args.module != "site" or args.case != ["site-replication.outage-recovery"]:
-        parser.error("missing-registration requires only the site replication outage recovery case")
+        parser.error(f"{args.site_outage_mode} requires only the site replication outage recovery case")
     if any((args.endpoint_a, args.endpoint_b, args.admin_endpoint_a, args.admin_endpoint_b,
             args.access_key, args.secret_key)) or any(
         value is not None for name, value in vars(args).items() if name.endswith("_hook")
     ):
-        parser.error("missing-registration does not accept endpoints, credentials or hooks")
+        parser.error(f"{args.site_outage_mode} does not accept endpoints, credentials or hooks")
     if not args.rustfs_bin or not args.rustfs_bin.is_file() or not os.access(args.rustfs_bin, os.X_OK):
-        parser.error("missing-registration requires an executable --rustfs-bin")
+        parser.error(f"{args.site_outage_mode} requires an executable --rustfs-bin")
+    fields = ["endpoint_a", "endpoint_b", "admin_endpoint_a", "admin_endpoint_b"]
+    if args.site_outage_mode == "retry-order":
+        fields.extend(("endpoint_c", "admin_endpoint_c"))
     with ExitStack() as reservations:
-        for field in ("endpoint_a", "endpoint_b", "admin_endpoint_a", "admin_endpoint_b"):
+        for field in fields:
             listener = reservations.enter_context(socket.socket())
             listener.bind((HOST, 0))
             setattr(args, field, f"http://{HOST}:{listener.getsockname()[1]}")
@@ -38,11 +41,11 @@ def configure(args, parser):
     args.secret_key = secrets.token_hex(24)
 
 
-class RegistrationLoss:
+class LocalSites:
     def __init__(self, harness):
         self.harness = harness
         self.sites = (harness.site_a, harness.site_b)
-        self.temp = tempfile.TemporaryDirectory(prefix="rustfs-registration-loss-")
+        self.temp = tempfile.TemporaryDirectory(prefix="rustfs-site-outage-")
         self.root = Path(self.temp.name).resolve()
         self.instances = ExitStack()
         self.deployments = {}
@@ -53,8 +56,8 @@ class RegistrationLoss:
         finally:
             self.temp.cleanup()
 
-    def start(self):
-        for site in self.sites:
+    def start(self, sites=None):
+        for site in sites or self.sites:
             data = urlsplit(site.endpoint)
             admin = urlsplit(site.admin_endpoint)
             if data.hostname != HOST or admin.hostname != HOST:
@@ -73,12 +76,14 @@ class RegistrationLoss:
                 port=data.port,
             ))
 
+    def deployment_id(self, site):
+        status, _, raw = self.harness.admin_request(site, "GET", "info")
+        if status != 200:
+            raise RuntimeError(f"{site.id} discovery returned HTTP {status}")
+        return str(UUID(json.loads(raw)["info"]["deploymentID"]))
+
     def prepare(self):
-        for site in self.sites:
-            status, _, raw = self.harness.admin_request(site, "GET", "info")
-            if status != 200:
-                raise RuntimeError(f"{site.id} discovery returned HTTP {status}")
-            self.deployments[site.id] = str(UUID(json.loads(raw)["info"]["deploymentID"]))
+        self.deployments = {site.id: self.deployment_id(site) for site in self.sites}
         if len(set(self.deployments.values())) != 2:
             raise RuntimeError("local sites must have distinct deployment IDs")
         for source in self.sites:
@@ -98,6 +103,8 @@ class RegistrationLoss:
         if status != 200 or json.loads(raw) != {"deploymentId": deployment, "revision": revision + 1}:
             raise AssertionError(f"failed to register {source.id} to {target.id} at revision {revision + 1}")
 
+
+class RegistrationLoss(LocalSites):
     def config(self, site):
         return self.root / site.id / "data/.rustfs.sys/config/site-replication"
 

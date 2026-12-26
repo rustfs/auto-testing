@@ -42,16 +42,24 @@ class ReplicationContractTest(unittest.TestCase):
             )
 
     def test_registration_loss_only_accepts_a_self_managed_local_pair(self) -> None:
+        self.check_local_outage_arguments("missing-registration")
+
+    def test_retry_order_requires_a_local_pair_and_a_replacement(self) -> None:
+        self.check_local_outage_arguments("retry-order")
+
+    def check_local_outage_arguments(self, mode) -> None:
         argv = [
             "replication_behavior.py", "--module", "site", "--case", "site-replication.outage-recovery",
-            "--site-outage-mode", "missing-registration", "--rustfs-bin", sys.executable,
+            "--site-outage-mode", mode, "--rustfs-bin", sys.executable,
             "--run-id", "isolated", "--evidence-dir", "artifacts",
         ]
         with replication_behavior() as rb, mock.patch.dict(rb.os.environ, {}, clear=True):
             with mock.patch.object(sys, "argv", argv):
                 args = rb.parse_args()
             endpoints = {args.endpoint_a, args.endpoint_b, args.admin_endpoint_a, args.admin_endpoint_b}
-            self.assertEqual(len(endpoints), 4)
+            if mode == "retry-order":
+                endpoints.update((args.endpoint_c, args.admin_endpoint_c))
+            self.assertEqual(len(endpoints), 6 if mode == "retry-order" else 4)
             for endpoint in endpoints:
                 self.assertRegex(endpoint, r"^http://127\.0\.0\.1:[0-9]+$")
             self.assertTrue(args.access_key and args.secret_key)
@@ -67,6 +75,51 @@ class ReplicationContractTest(unittest.TestCase):
             with mock.patch.dict(rb.os.environ, {"RUSTFS_ACCESS_KEY": "external"}), \
                     mock.patch.object(sys, "argv", argv), mock.patch.object(sys, "stderr"), self.assertRaises(SystemExit):
                 rb.parse_args()
+
+    def test_retry_order_requires_exactly_one_ordered_configuration(self) -> None:
+        from scripts.validation_replication.retry_order import check_requests
+
+        def event(method, operation, status, phase="restored"):
+            return dict(method=method, operation=operation, status=status, phase=phase, signed=True)
+
+        probe = event("POST", "devnull", 204, "probe")
+        blocked = event("GET", "metainfo", 403, "replacement")
+        check = event("GET", "metainfo", 200)
+        make = event("PUT", "make-with-versioning", 200)
+        configure = event("PUT", "configure-replication", 200)
+        metadata = event("PUT", "bucket-meta", 200)
+        prefix = [probe, blocked]
+        check_requests(prefix)
+        check_requests([*prefix, check, make])
+        check_requests([*prefix, dict(probe, phase="restored"), check, make, metadata, configure], complete=True)
+        for events in (
+            [probe, dict(make, phase="replacement")],
+            [*prefix, dict(configure, phase="replacement"), check, make, configure],
+            [*prefix, make, configure],
+            [*prefix, dict(check, signed=False), make, configure],
+            [*prefix, check, dict(configure, status=404), make, configure],
+            [*prefix, check, configure, make],
+            [*prefix, check, make, configure, check, configure],
+            [*prefix, check, make, metadata, dict(configure, status=503)],
+            [*prefix, check, make, configure, {"phase": "restored", "error": "relay failed"}],
+        ):
+            with self.subTest(events=events), self.assertRaises(AssertionError):
+                check_requests(events)
+        for incomplete in (prefix, [*prefix, check], [*prefix, check, make]):
+            with self.subTest(incomplete=incomplete), self.assertRaises(AssertionError):
+                check_requests(incomplete, complete=True)
+
+    def test_retry_order_releases_listener_on_failure(self) -> None:
+        import socket
+        from scripts.validation_replication.retry_order import relay
+
+        site = types.SimpleNamespace(admin_endpoint="http://127.0.0.1:9001")
+        with self.assertRaisesRegex(RuntimeError, "interrupted"):
+            with relay(site, site, "bucket") as server:
+                port = server.server_port
+                raise RuntimeError("interrupted")
+        with socket.socket() as listener:
+            listener.bind(("127.0.0.1", port))
 
     def test_registration_loss_only_moves_a_stopped_private_registry(self) -> None:
         from scripts.validation_replication.registration_loss import RegistrationLoss

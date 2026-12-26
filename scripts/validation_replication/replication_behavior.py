@@ -56,6 +56,7 @@ except ImportError as exc:  # pragma: no cover - dependency guidance
 
 
 ADMIN_PREFIX = "/rustfs/admin/v3"
+LOCAL_OUTAGE_MODES = ("missing-registration", "retry-order")
 EXTRA_BUCKET_CASE_IDS = ("bucket-replication.delete-cancel-retry-convergence",)
 ALL_BUCKET_CASE_IDS = BUCKET_CASE_IDS + EXTRA_BUCKET_CASE_IDS
 INFRA_EXCEPTIONS = (ConnectTimeoutError, EndpointConnectionError, ReadTimeoutError)
@@ -3101,7 +3102,7 @@ class ReplicationHarness:
         return [self.save_json(case_id, "site-resync.json", responses)]
 
     def case_site_outage_recovery(self, case_id: str) -> list[str]:
-        if self.args.site_outage_mode == "missing-registration":
+        if self.args.site_outage_mode in LOCAL_OUTAGE_MODES:
             return self.local_registration.run(case_id)
         if self.args.site_outage_mode == "management-only":
             return self.site_management_outage(case_id)
@@ -3941,10 +3942,15 @@ class ReplicationHarness:
             fixtures=sorted(self.requested_fixtures),
         )
         try:
-            if self.args.site_outage_mode == "missing-registration":
-                from registration_loss import RegistrationLoss
+            if self.args.site_outage_mode in LOCAL_OUTAGE_MODES:
+                if self.args.site_outage_mode == "retry-order":
+                    from retry_order import RetryOrder
 
-                self.local_registration = RegistrationLoss(self)
+                    self.local_registration = RetryOrder(self)
+                else:
+                    from registration_loss import RegistrationLoss
+
+                    self.local_registration = RegistrationLoss(self)
                 self.local_registration.start()
             self.wait_api("preflight.connectivity", self.client_a, "site-a")
             self.wait_api("preflight.connectivity", self.client_b, "site-b")
@@ -4004,8 +4010,8 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--site-b-stop-hook")
     parser.add_argument("--site-b-start-hook")
     parser.add_argument("--site-b-restart-hook")
-    parser.add_argument("--site-outage-mode", choices=("whole-site", "management-only", "missing-registration"), default="whole-site")
-    parser.add_argument("--rustfs-bin", type=Path, help="local server executable for missing-registration only")
+    parser.add_argument("--site-outage-mode", choices=("whole-site", "management-only", *LOCAL_OUTAGE_MODES), default="whole-site")
+    parser.add_argument("--rustfs-bin", type=Path, help="local server executable for isolated outage modes")
     parser.add_argument("--admin-endpoint-a", help="site A management origin")
     parser.add_argument("--admin-endpoint-b", help="site B management origin affected by the hooks")
     parser.add_argument("--management-disconnect-hook", help="JSON command array that disconnects site B management")
@@ -4026,12 +4032,12 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--cleanup-on-failure", action="store_true")
     args = parser.parse_args()
     selection_mode_was_explicit = args.selection_mode is not None
-    if args.site_outage_mode == "missing-registration":
+    if args.site_outage_mode in LOCAL_OUTAGE_MODES:
         from registration_loss import configure
 
         configure(args, parser)
     elif args.rustfs_bin is not None:
-        parser.error("--rustfs-bin requires missing-registration mode")
+        parser.error("--rustfs-bin requires missing-registration or retry-order mode")
     if not args.endpoint_a or not args.endpoint_b or not args.access_key or not args.secret_key:
         parser.error("both endpoints and the administrator access/secret keys are required")
     endpoint_identities: list[tuple[str, int]] = []
@@ -4068,7 +4074,7 @@ def parse_args() -> argparse.Namespace:
                 isinstance(arg, str) and arg for arg in command
             ):
                 parser.error("management-only mode requires hooks as JSON command arrays")
-    elif args.site_outage_mode != "missing-registration" and any((args.admin_endpoint_a, args.admin_endpoint_b, args.management_disconnect_hook, args.management_restore_hook,
+    elif args.site_outage_mode not in LOCAL_OUTAGE_MODES and any((args.admin_endpoint_a, args.admin_endpoint_b, args.management_disconnect_hook, args.management_restore_hook,
               args.management_rotation_check_hook)):
         parser.error("management origins and hooks require management-only mode")
     if args.timeout <= 0 or args.poll_interval <= 0 or args.negative_window <= 0:
