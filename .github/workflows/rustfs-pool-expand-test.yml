@@ -114,8 +114,9 @@ jobs:
     timeout-minutes: 360
     if: ${{ inputs.chain_manifest != '' || (github.event_name == 'workflow_dispatch' && inputs.package_sha256 == '' && inputs.source_sha == '') }}
     env:
-      RUSTFS_POOL_ADMIN_ENDPOINT: ${{ secrets.RUSTFS_POOL_ADMIN_ENDPOINT || vars.RUSTFS_POOL_ADMIN_ENDPOINT || 'http://rustfs-node1:9000' }}
-      RUSTFS_POOL_PROXY_ENDPOINT: http://127.0.0.1:19000
+      RUSTFS_POOL_ADMIN_ENDPOINT: ${{ secrets.RUSTFS_POOL_ADMIN_ENDPOINT || vars.RUSTFS_POOL_ADMIN_ENDPOINT }}
+      RUSTFS_POOL_ADMIN_ENDPOINTS: ${{ secrets.RUSTFS_POOL_ADMIN_ENDPOINTS || vars.RUSTFS_POOL_ADMIN_ENDPOINTS }}
+      RUSTFS_POOL_PROXY_ENDPOINT: ${{ (secrets.RUSTFS_POOL_ADMIN_ENDPOINTS || vars.RUSTFS_POOL_ADMIN_ENDPOINTS) && 'http://127.0.0.1:19017' || 'http://127.0.0.1:19000' }}
       RUSTFS_POOL_WARP_ENDPOINT: http://127.0.0.1:19000
       RUSTFS_SHARED_PROXY_ENDPOINT: ${{ secrets.RUSTFS_API_ENDPOINT || vars.RUSTFS_API_ENDPOINT || vars.RUSTFS_RC_ENDPOINT }}
       RUSTFS_POOL_NODE_ENDPOINTS: ${{ secrets.RUSTFS_POOL_NODE_ENDPOINTS || vars.RUSTFS_POOL_NODE_ENDPOINTS || 'http://rustfs-node1:9000 http://rustfs-node2:9000 http://rustfs-node3:9000 http://rustfs-node4:9000' }}
@@ -192,6 +193,7 @@ jobs:
         timeout-minutes: 5
         run: |
           ARGS=(--steps "1,2,3" -y \
+            --endpoint "${RUSTFS_POOL_NODE_ENDPOINTS%% *}" \
             --admin-endpoint "${RUSTFS_POOL_ADMIN_ENDPOINT}" \
             --warp-endpoint "${RUSTFS_POOL_WARP_ENDPOINT}" \
             --node-endpoints "${RUSTFS_POOL_NODE_ENDPOINTS}" \
@@ -209,6 +211,7 @@ jobs:
         timeout-minutes: 5
         run: |
           ARGS=(--preflight \
+            --endpoint "${RUSTFS_POOL_NODE_ENDPOINTS%% *}" \
             --admin-endpoint "${RUSTFS_POOL_ADMIN_ENDPOINT}" \
             --warp-endpoint "${RUSTFS_POOL_WARP_ENDPOINT}" \
             --node-endpoints "${RUSTFS_POOL_NODE_ENDPOINTS}" \
@@ -227,7 +230,7 @@ jobs:
         run: |
           set -euo pipefail
           RUSTFS_POOL_NGINX_CONFIG_PATH=/etc/nginx/conf.d/rustfs-pool-test.conf \
-          RUSTFS_POOL_NGINX_LISTEN="${RUSTFS_POOL_PROXY_ENDPOINT#http://}" \
+          RUSTFS_POOL_NGINX_LISTEN="${RUSTFS_POOL_WARP_ENDPOINT#http://}" \
           RUSTFS_POOL_NGINX_ACCESS_LOG=/var/log/nginx/rustfs-pool-test-access.log \
           RUSTFS_POOL_NGINX_ERROR_LOG=/var/log/nginx/rustfs-pool-test-error.log \
             ./rustfs_pool_nginx_stage.sh cleanup
@@ -303,6 +306,7 @@ jobs:
             fi
           fi
           ARGS=(--steps "$STEPS" --with-warp -y \
+            --endpoint "${RUSTFS_POOL_NODE_ENDPOINTS%% *}" \
             --admin-endpoint "${RUSTFS_POOL_ADMIN_ENDPOINT}" \
             --warp-endpoint "${RUSTFS_POOL_WARP_ENDPOINT}" \
             --node-endpoints "${RUSTFS_POOL_NODE_ENDPOINTS}" \
@@ -330,7 +334,7 @@ jobs:
           RUSTFS_WARP_LOG_FILE="${POOL_ARTIFACT_DIR}/warp.log" \
           RUSTFS_PROXY_STAGE_HOOK=./rustfs_pool_nginx_stage.sh \
           RUSTFS_POOL_NGINX_CONFIG_PATH=/etc/nginx/conf.d/rustfs-pool-test.conf \
-          RUSTFS_POOL_NGINX_LISTEN="${RUSTFS_POOL_PROXY_ENDPOINT#http://}" \
+          RUSTFS_POOL_NGINX_LISTEN="${RUSTFS_POOL_WARP_ENDPOINT#http://}" \
           RUSTFS_POOL_NGINX_ACCESS_LOG=/var/log/nginx/rustfs-pool-test-access.log \
           RUSTFS_POOL_NGINX_ERROR_LOG=/var/log/nginx/rustfs-pool-test-error.log \
             ./rustfs_pool_expand.sh "${ARGS[@]}"
@@ -425,10 +429,10 @@ jobs:
               -w "direct[${probe_index}]=${endpoint} http=%{http_code} connect=%{time_connect} ttfb=%{time_starttransfer} total=%{time_total}\n" \
               "${endpoint%/}/health/ready" >> "${ARTIFACT_DIR}/endpoint-ready-probes.log" 2>&1 || true
           done
-          if [ -n "${RUSTFS_POOL_PROXY_ENDPOINT}" ]; then
+          if [ -n "${RUSTFS_POOL_WARP_ENDPOINT}" ]; then
             curl -sS --connect-timeout 5 --max-time 15 -o "${ARTIFACT_DIR}/ready-proxy.body" \
-              -w "proxy=${RUSTFS_POOL_PROXY_ENDPOINT} http=%{http_code} connect=%{time_connect} ttfb=%{time_starttransfer} total=%{time_total}\n" \
-              "${RUSTFS_POOL_PROXY_ENDPOINT%/}/health/ready" >> "${ARTIFACT_DIR}/endpoint-ready-probes.log" 2>&1 || true
+              -w "proxy=${RUSTFS_POOL_WARP_ENDPOINT} http=%{http_code} connect=%{time_connect} ttfb=%{time_starttransfer} total=%{time_total}\n" \
+              "${RUSTFS_POOL_WARP_ENDPOINT%/}/health/ready" >> "${ARTIFACT_DIR}/endpoint-ready-probes.log" 2>&1 || true
           fi
           if [ -n "${RUSTFS_SHARED_PROXY_ENDPOINT}" ]; then
             curl -sS --connect-timeout 5 --max-time 15 -o "${ARTIFACT_DIR}/ready-shared-proxy.body" \
@@ -691,7 +695,7 @@ jobs:
         run: |
           set -euo pipefail
           RUSTFS_POOL_NGINX_CONFIG_PATH=/etc/nginx/conf.d/rustfs-pool-test.conf \
-          RUSTFS_POOL_NGINX_LISTEN="${RUSTFS_POOL_PROXY_ENDPOINT#http://}" \
+          RUSTFS_POOL_NGINX_LISTEN="${RUSTFS_POOL_WARP_ENDPOINT#http://}" \
           RUSTFS_POOL_NGINX_ACCESS_LOG=/var/log/nginx/rustfs-pool-test-access.log \
           RUSTFS_POOL_NGINX_ERROR_LOG=/var/log/nginx/rustfs-pool-test-error.log \
             ./rustfs_pool_nginx_stage.sh cleanup

@@ -3,6 +3,7 @@ set -Eeuo pipefail
 
 CONFIG_PATH="${RUSTFS_POOL_NGINX_CONFIG_PATH:-/etc/nginx/conf.d/rustfs-pool-test.conf}"
 LISTEN_ADDRESS="${RUSTFS_POOL_NGINX_LISTEN:-127.0.0.1:19000}"
+ADMIN_LISTEN_ADDRESS="${RUSTFS_POOL_NGINX_ADMIN_LISTEN:-}"
 ACCESS_LOG="${RUSTFS_POOL_NGINX_ACCESS_LOG:-/var/log/nginx/rustfs-pool-test-access.log}"
 ERROR_LOG="${RUSTFS_POOL_NGINX_ERROR_LOG:-/var/log/nginx/rustfs-pool-test-error.log}"
 SUDO=()
@@ -25,8 +26,8 @@ die() {
 usage() {
   printf '%s\n' \
     'Usage:' \
-    '  rustfs_pool_nginx_stage.sh render ACTIVE_COUNT ENDPOINT...' \
-    '  rustfs_pool_nginx_stage.sh apply ACTIVE_COUNT ENDPOINT...' \
+    '  rustfs_pool_nginx_stage.sh render ACTIVE_COUNT ENDPOINT... [--admin-endpoints URL...]' \
+    '  rustfs_pool_nginx_stage.sh apply ACTIVE_COUNT ENDPOINT... [--admin-endpoints URL...]' \
     '  rustfs_pool_nginx_stage.sh cleanup'
 }
 
@@ -41,6 +42,12 @@ validate_paths() {
     || die "unsafe Nginx error log path: ${ERROR_LOG}"
   local port="${LISTEN_ADDRESS##*:}"
   [ "${port}" -le 65535 ] || die "invalid Nginx listener port: ${port}"
+  if [ -n "${ADMIN_LISTEN_ADDRESS}" ]; then
+    [[ "${ADMIN_LISTEN_ADDRESS}" =~ ^127\.0\.0\.1:[1-9][0-9]{0,4}$ ]] \
+      && [ "${ADMIN_LISTEN_ADDRESS##*:}" -le 65535 ] \
+      && [ "${ADMIN_LISTEN_ADDRESS}" != "${LISTEN_ADDRESS}" ] \
+      || die "management proxy requires a separate loopback listener"
+  fi
 }
 
 endpoint_authority() {
@@ -52,43 +59,19 @@ endpoint_authority() {
   printf '%s' "${authority}"
 }
 
-render_config() {
-  local active_count="$1"
-  shift
-  [[ "${active_count}" =~ ^[1-9][0-9]*$ ]] || die "active count must be a positive integer"
-  [ "$#" -eq "${active_count}" ] \
-    || die "active count ${active_count} does not match the $# supplied endpoints"
-
-  local endpoint authority
-  local -a authorities=()
-  for endpoint in "$@"; do
-    if ! authority="$(endpoint_authority "${endpoint}")"; then
-      return 1
-    fi
-    authorities+=("${authority}")
-  done
-
-  printf '%s\n' "${MANAGED_MARKER}" 'upstream rustfs_pool_test_backend {'
-  for authority in "${authorities[@]}"; do
-    printf '    server %s;\n' "${authority}"
-  done
-  printf '%s\n' '}'
-  printf '\n'
-  printf '%s%s%s%s\n' \
-    "log_format rustfs_pool_test '\$time_iso8601 request_id=\$request_id request=\"\$request\" status=\$status " \
-    "upstream_addr=\"\$upstream_addr\" upstream_status=\"\$upstream_status\" " \
-    "upstream_connect_time=\"\$upstream_connect_time\" upstream_header_time=\"\$upstream_header_time\" " \
-    "upstream_response_time=\"\$upstream_response_time\" request_time=\"\$request_time\"';"
+render_server() {
+  local listen="$1" upstream="$2" location="$3" restriction="$4"
   printf '%s\n' \
     '' \
     'server {' \
-    "    listen ${LISTEN_ADDRESS};" \
+    "    listen ${listen};" \
     '    client_max_body_size 0;' \
     "    access_log ${ACCESS_LOG} rustfs_pool_test;" \
     "    error_log ${ERROR_LOG} info;" \
     '' \
-    '    location / {' \
-    '        proxy_pass http://rustfs_pool_test_backend;' \
+    "${restriction}" \
+    "    location ${location} {" \
+    "        proxy_pass http://${upstream};" \
     '        proxy_http_version 1.1;' \
     '        proxy_set_header Host $http_host;' \
     '        proxy_set_header X-Request-ID $request_id;' \
@@ -101,6 +84,52 @@ render_config() {
     '        proxy_read_timeout 1h;' \
     '    }' \
     '}'
+}
+
+render_config() {
+  local active_count="$1"
+  shift
+  [[ "${active_count}" =~ ^[1-9][0-9]*$ ]] || die "active count must be a positive integer"
+  [ "$#" -ge "${active_count}" ] || die "not enough S3 endpoints"
+  local endpoint authority existing
+  local -a data=() admin=()
+  for endpoint in "${@:1:active_count}"; do
+    data+=("$(endpoint_authority "${endpoint}")") || return 1
+  done
+  shift "${active_count}"
+  if [ -n "${ADMIN_LISTEN_ADDRESS}" ]; then
+    [ "${1:-}" = --admin-endpoints ] || die "management endpoints are required with a split listener"
+    shift
+    [ "$#" -eq "${active_count}" ] || die "management endpoint count does not match active nodes"
+    for endpoint in "$@"; do
+      authority="$(endpoint_authority "${endpoint}")" || return 1
+      for existing in "${data[@]}"; do
+        [ "${existing}" != "${authority}" ] || die "management upstream overlaps S3"
+      done
+      admin+=("${authority}")
+    done
+  elif [ "$#" -ne 0 ]; then
+    die "unexpected endpoints without a separate management listener"
+  fi
+
+  printf '%s\n' "${MANAGED_MARKER}" 'upstream rustfs_pool_test_backend {'
+  printf '    server %s;\n' "${data[@]}"
+  printf '%s\n' '}'
+  printf '\n'
+  printf '%s%s%s%s\n' \
+    "log_format rustfs_pool_test '\$time_iso8601 request_id=\$request_id request=\"\$request\" status=\$status " \
+    "upstream_addr=\"\$upstream_addr\" upstream_status=\"\$upstream_status\" " \
+    "upstream_connect_time=\"\$upstream_connect_time\" upstream_header_time=\"\$upstream_header_time\" " \
+    "upstream_response_time=\"\$upstream_response_time\" request_time=\"\$request_time\"';"
+  if [ -n "${ADMIN_LISTEN_ADDRESS}" ]; then
+    printf '%s\n' 'upstream rustfs_pool_test_management {'
+    printf '    server %s;\n' "${admin[@]}"
+    printf '%s\n' '}'
+    render_server "${LISTEN_ADDRESS}" rustfs_pool_test_backend / '    location ^~ /rustfs/admin/ { return 404; }'
+    render_server "${ADMIN_LISTEN_ADDRESS}" rustfs_pool_test_management '= /rustfs/admin/v3/storageinfo' '    location / { return 404; }'
+  else
+    render_server "${LISTEN_ADDRESS}" rustfs_pool_test_backend / ''
+  fi
 }
 
 ensure_privilege() {

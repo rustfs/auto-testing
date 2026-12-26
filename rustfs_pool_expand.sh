@@ -1049,12 +1049,19 @@ configure_proxy_stage() {
   local active_count="$1"
   [ -n "${PROXY_STAGE_HOOK}" ] || return 0
   local -a active_endpoints=("${NODE_ENDPOINTS[@]:0:active_count}")
+  local admin_listen=""
+  if [ -n "${POOL_ADMIN_ENDPOINTS}" ]; then
+    admin_listen="${PROXY_ENDPOINT#http://}"
+    active_endpoints+=(--admin-endpoints "${NODE_ADMIN_ENDPOINTS[@]:0:active_count}")
+  elif [ "${ADMIN_ENDPOINT}" != "${S3_ENDPOINT}" ] && [ "${ADMIN_ENDPOINT}" != "${NODE_ENDPOINTS[0]}" ]; then
+    die "a split stage proxy requires RUSTFS_POOL_ADMIN_ENDPOINTS for every node"
+  fi
   if [ "${DRY_RUN}" -eq 1 ]; then
     log "DRY-RUN: ${PROXY_STAGE_HOOK} apply ${active_count} ${active_endpoints[*]}"
     return 0
   fi
   log "configuring the dedicated proxy for ${active_count} active node(s): ${active_endpoints[*]}"
-  "${PROXY_STAGE_HOOK}" apply "${active_count}" "${active_endpoints[@]}"
+  RUSTFS_POOL_NGINX_ADMIN_LISTEN="${admin_listen}" "${PROXY_STAGE_HOOK}" apply "${active_count}" "${active_endpoints[@]}"
 }
 
 record_endpoint_anomaly() {
@@ -1974,7 +1981,8 @@ step9_decommission() {
     fi
     local retired="${NODES[0]}" retired_endpoint="${NODE_ENDPOINTS[0]}" node
     local -a NODES=("${NODES[@]:1}") NODE_ENDPOINTS=("${NODE_ENDPOINTS[@]:1}")
-    local S3_ENDPOINT="${NODE_ENDPOINTS[0]}" ADMIN_ENDPOINT="${NODE_ADMIN_ENDPOINTS[1]:-${ADMIN_ENDPOINT}}"
+    local -a NODE_ADMIN_ENDPOINTS=("${NODE_ADMIN_ENDPOINTS[@]:1}")
+    local S3_ENDPOINT="${NODE_ENDPOINTS[0]}" ADMIN_ENDPOINT="${NODE_ADMIN_ENDPOINTS[0]:-${ADMIN_ENDPOINT}}"
     if [ "${HOT_RELOAD}" -eq 1 ]; then
       log "decommission done; removing pool ${DECOMMISSION_POOL_ID} through hot-reload on the surviving nodes"
       confirm "About to enter decommission maintenance mode and hot-reload surviving nodes. Continue?"

@@ -379,6 +379,64 @@ test_nginx_stage_rendering() {
   fi
 }
 
+test_split_nginx_stage() (
+  reset_endpoint_state
+  LEGACY_ENDPOINT="${NODE_ENDPOINTS[0]}"
+  POOL_ADMIN_ENDPOINTS="node3=http://three.test:9803 node1=http://one.test:9711 node2=http://two.test:9117"
+  WARP_ENDPOINT="http://127.0.0.1:19000"
+  PROXY_ENDPOINT="http://127.0.0.1:19017"
+  PROXY_STAGE_HOOK="${TEST_TMP}/render-hook"
+  export STAGE_RENDER="${SCRIPT_DIR}/rustfs_pool_nginx_stage.sh" STAGE_RENDERED="${TEST_TMP}/rendered.conf"
+  cat > "${PROXY_STAGE_HOOK}" <<'HOOK'
+#!/usr/bin/env bash
+set -eu
+[ "$1" = apply ]
+shift
+"$STAGE_RENDER" render "$@" > "$STAGE_RENDERED"
+HOOK
+  chmod +x "${PROXY_STAGE_HOOK}"
+  resolve_endpoints
+  configure_proxy_stage 2 >/dev/null
+  grep -Fq 'listen 127.0.0.1:19000;' "${STAGE_RENDERED}" || fail "missing S3 proxy"
+  grep -Fq 'listen 127.0.0.1:19017;' "${STAGE_RENDERED}" || fail "missing distinct management proxy"
+  grep -Fq 'location ^~ /rustfs/admin/ { return 404; }' "${STAGE_RENDERED}" || fail "S3 proxy must reject admin routes"
+  grep -Fq 'location = /rustfs/admin/v3/storageinfo {' "${STAGE_RENDERED}" || fail "management probe route missing"
+  grep -Fq 'location / { return 404; }' "${STAGE_RENDERED}" || fail "management proxy must reject other paths"
+  grep -Fq 'server one.test:9711;' "${STAGE_RENDERED}" || fail "first management upstream missing"
+  if grep -Eq 'three.test|node3.test' "${STAGE_RENDERED}"; then fail "future node enabled early"; fi
+  assert_eq 2 "$(grep -cF 'proxy_next_upstream off;' "${STAGE_RENDERED}")" "neither listener may retry"
+
+  ASSUME_YES=1
+  FINALIZE_DECOMMISSION=1
+  DECOMMISSION_POOL_ID=0
+  abort_stale_multipart_uploads() { :; }
+  admin_api() { :; }
+  admin_api_code() { echo 200; }
+  wait_decommission() { :; }
+  verify_pool_data_integrity() { :; }
+  service_action() { :; }
+  service_action_all() { :; }
+  write_rustfs_config() { :; }
+  wait_service_active() { :; }
+  verify_stage_readiness() { :; }
+  assert_node_not_ready() { :; }
+  verify_pools() { :; }
+  step9_decommission >/dev/null
+  if grep -Eq 'one.test|node1.test' "${STAGE_RENDERED}"; then fail "retired upstream still in stage proxy"; fi
+  grep -Fq 'server three.test:9803;' "${STAGE_RENDERED}" || fail "surviving management upstream missing"
+  grep -Fq 'server node3.test:9000;' "${STAGE_RENDERED}" || fail "surviving S3 upstream missing"
+
+  local listen
+  for listen in 127.0.0.1:19000 0.0.0.0:19017 127.0.0.1:70000; do
+    if RUSTFS_POOL_NGINX_ADMIN_LISTEN="$listen" "$STAGE_RENDER" render 1 http://data:8000 \
+        --admin-endpoints http://admin:9017 >/dev/null 2>&1; then fail "unsafe listener accepted"; fi
+  done
+  if RUSTFS_POOL_NGINX_ADMIN_LISTEN=127.0.0.1:19017 "$STAGE_RENDER" render 1 http://data:8000 \
+      --admin-endpoints http://data:8000 >/dev/null 2>&1; then fail "overlapping data and admin origins accepted"; fi
+  if RUSTFS_POOL_NGINX_ADMIN_LISTEN=127.0.0.1:19017 "$STAGE_RENDER" render 2 http://data:8000 http://other:8000 \
+      --admin-endpoints http://admin:9100 >/dev/null 2>&1; then fail "missing management origin accepted"; fi
+)
+
 test_warp_error_classification() {
   local warp_log="${TEST_TMP}/warp-classification.log"
   printf '%s\n' 'SlowDown: foreground write concurrency limit reached' > "${warp_log}"
@@ -801,6 +859,7 @@ test_hot_reload_preflight_failure_aborts_maintenance() (
 )
 
 test_nginx_stage_rendering
+test_split_nginx_stage
 test_warp_error_classification
 test_hot_reload_expand_and_decommission_preserve_pid
 test_hot_reload_preflight_failure_aborts_maintenance
