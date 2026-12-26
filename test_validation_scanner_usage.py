@@ -943,6 +943,58 @@ class RunnerTests(unittest.TestCase):
                 self.assertIn("remained unavailable after namespace coverage became complete", result["reason"])
                 self.assertEqual(result["cleanup_status"], "PASS")
 
+    def test_usage_26_dispatch_handles_same_cycle_progress_reset_and_unmeasured_pending_info_gate(self):
+        def frame_fn(bucket, n, _c):
+            inc = str(uuid5(NAMESPACE_DNS, bucket))
+            if n == 1:
+                snap, acct, info = self._unmeasured_frame(
+                    bucket, cycle=0, objects=109, size=117505,
+                    completed_secs=1800000001, updated_at=1800000001500,
+                    incarnation=inc, partial=False, progress_stage="completed",
+                    namespace_complete=True, info_available=False)
+                snap["unmeasured_buckets"] = [bucket]
+                snap["usage_snapshot_pending_buckets"] = [bucket]
+                return snap, acct, info
+            if n == 2:
+                # Same persisted scanner_cycle (0) while live scan_progress resets to scanning
+                # with a newer updated_at and retains observed_buckets/observed_usage.
+                snap, acct, info = self._unmeasured_frame(
+                    bucket, cycle=0, objects=109, size=117505,
+                    completed_secs=1800000001, updated_at=1800000012000,
+                    incarnation=inc, partial=False, progress_stage="scanning",
+                    namespace_complete=True, info_available=False)
+                snap["unmeasured_buckets"] = [bucket]
+                snap["usage_snapshot_pending_buckets"] = [bucket]
+                return snap, acct, info
+            if n == 3:
+                snap, acct, info = self._unmeasured_frame(
+                    bucket, cycle=0, objects=120, size=130020,
+                    completed_secs=1800000020, updated_at=1800000020500,
+                    incarnation=inc, partial=False, progress_stage="completed",
+                    namespace_complete=True, info_available=False)
+                snap["unmeasured_buckets"] = [bucket]
+                snap["usage_snapshot_pending_buckets"] = [bucket]
+                return snap, acct, info
+            # After writes pause, bucket certifies and leaves unmeasured/pending buckets; /info is error-free.
+            snap, acct, info = self._unmeasured_frame(
+                bucket, cycle=2, objects=120, size=130020,
+                completed_secs=1800000030, updated_at=1800000030500,
+                incarnation=inc, partial=False, certified=True,
+                namespace_complete=True, info_available=True)
+            snap["unmeasured_buckets"] = []
+            snap["usage_snapshot_pending_buckets"] = []
+            return snap, acct, info
+
+        result = self._dispatch_usage_26(frame_fn, convergence_timeout=0.5)
+        self.assertEqual(result["verdict"], "PASS", result)
+        self.assertEqual(result["cleanup_status"], "PASS")
+        assertion_path, = (self.directory / "evidence" / "scanner.usage-26-unmeasured-snapshot-estimate").glob("*-assertion.json")
+        payload = json.loads(assertion_path.read_text())
+        self.assertEqual(payload["writes"], 3)
+        self.assertEqual(payload["retained_partial"]["account_progress"]["stage"], "scanning")
+        self.assertEqual(payload["next_completed"]["kind"], "unmeasured")
+        self.assertEqual(payload["complete_info_sample"]["kind"], "certified")
+
     @staticmethod
     def snapshot_estimate_payloads():
         snapshot_value = snapshot(

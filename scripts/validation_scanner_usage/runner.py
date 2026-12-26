@@ -468,13 +468,24 @@ class PublicProbe:
     def _is_distinct_later_cycle(current, earlier):
         cur_cycle, prev_cycle = current.get("scanner_cycle"), earlier.get("scanner_cycle")
         if integer(cur_cycle) and integer(prev_cycle):
-            return cur_cycle > prev_cycle
+            if cur_cycle > prev_cycle:
+                return True
+            if cur_cycle < prev_cycle:
+                return False
         cur_progress, prev_progress = current.get("account_progress"), earlier.get("account_progress")
         cur_ts = (cur_progress["updated_at"] if isinstance(cur_progress, dict)
                   else current["observed"]["completed_at_ms"])
         prev_ts = (prev_progress["updated_at"] if isinstance(prev_progress, dict)
                    else earlier["account_observed"]["completed_at"])
         return cur_ts > prev_ts
+
+    @staticmethod
+    def _namespace_complete(snapshot):
+        return (snapshot.get("usage_snapshot_complete") is True
+                and snapshot.get("usage_snapshot_partial") is not True
+                and snapshot.get("usage_snapshot_admin_projection") is not True
+                and not snapshot.get("unmeasured_buckets")
+                and not snapshot.get("usage_snapshot_pending_buckets"))
 
     def _validate_server_info(self, min_objects, min_size):
         server_info = self.client.admin("/rustfs/admin/v3/info")
@@ -552,8 +563,7 @@ class PublicProbe:
             if progress is None:
                 require(info.get("initial_scan") is False,
                         "Account snapshot marked initial_scan without active scan_progress", "FAIL")
-        namespace_complete = (snapshot.get("usage_snapshot_complete") is True
-                              and snapshot.get("usage_snapshot_partial") is not True)
+        namespace_complete = self._namespace_complete(snapshot)
         is_partial = (snapshot.get("usage_snapshot_partial") is True
                       or (progress is not None and (progress.get("partial") is True
                           or progress.get("stage") in {"enumerating", "scanning", "awaiting_sources"})))
@@ -620,15 +630,15 @@ class PublicProbe:
         deadline = time.monotonic() + self.options.convergence_timeout
         while (time.monotonic() < deadline
                and not (initial and retained_partial and next_completed and complete_info_sample)):
-            self.fixture.put(bucket, "range-0/nested/key-000000", 8291 + writes % 2,
-                             endpoint_index=writes % len(self.client.endpoints))
-            writes += 1
+            if not (initial and retained_partial and next_completed):
+                self.fixture.put(bucket, "range-0/nested/key-000000", 8291 + writes % 2,
+                                 endpoint_index=writes % len(self.client.endpoints))
+                writes += 1
             prior = retained_partial or initial
             allow_decrease = retained_partial is not None
             sample, snapshot, view = self._inspect_unmeasured_snapshot(
                 bucket, check_server_info=True, prior=prior, allow_decrease=allow_decrease)
-            namespace_complete = (snapshot.get("usage_snapshot_complete") is True
-                                  and snapshot.get("usage_snapshot_partial") is not True)
+            namespace_complete = self._namespace_complete(snapshot)
             snap_cycle = snapshot.get("scanner_cycle")
             if view["present"]:
                 if initial is not None and initial.get("incarnation") is not None:
