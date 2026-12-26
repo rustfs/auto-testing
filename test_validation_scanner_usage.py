@@ -682,6 +682,267 @@ class RunnerTests(unittest.TestCase):
                 self.assertIsNone(probe.unmeasured_snapshot_estimate("bucket", check_server_info=True))
                 self.assertEqual(paths, ["/rustfs/admin/v3/datausageinfo?view=snapshot"])
 
+    def _unmeasured_frame(self, bucket, *, cycle, epoch=1, objects=25, size=250,
+                          completed_secs=1800000001, completed_nanos=500000000,
+                          updated_at=None, partial=False, namespace_complete=False,
+                          info_available=False, info_objects=None, info_size=None,
+                          incarnation=None, progress_stage=None, certified=False):
+        completed_ms = completed_secs * 1000 + completed_nanos // 1_000_000
+        if updated_at is None:
+            updated_at = completed_ms
+        snap = {
+            "snapshot_view": True,
+            "scanner_cycle": cycle,
+            "scanner_epoch": epoch,
+            "usage_snapshot_complete": namespace_complete,
+            "usage_snapshot_converged": certified and namespace_complete,
+            "usage_snapshot_partial": partial,
+            "buckets_usage": {},
+            "observed_buckets": {},
+        }
+        acct_row = {"name": bucket}
+        if certified:
+            snap["buckets_usage"][bucket] = {
+                "objects_count": objects,
+                "size": size,
+                "bucket_incarnation": incarnation,
+                "usage_value_state": "certified",
+                "usage_certification": {
+                    "epoch": epoch, "cycle": cycle,
+                    "certified_at": {"secs_since_epoch": completed_secs, "nanos_since_epoch": completed_nanos},
+                },
+            }
+            acct_row.update(objects=objects, size=size, usage_value_state="certified",
+                            usage_updated_at=completed_ms, initial_scan=False)
+        else:
+            observed_entry = {
+                "objects": objects,
+                "size": size,
+                "completed_at": {"secs_since_epoch": completed_secs, "nanos_since_epoch": completed_nanos},
+            }
+            if incarnation is not None:
+                observed_entry["bucket_incarnation"] = incarnation
+                acct_row["bucket_incarnation"] = incarnation
+            snap["observed_buckets"][bucket] = observed_entry
+            acct_row["observed_usage"] = {"objects": objects, "size": size, "completed_at": completed_ms}
+            if partial or progress_stage is not None:
+                stage = progress_stage or ("scanning" if partial else "completed")
+                acct_row["initial_scan"] = stage != "completed"
+                acct_row["scan_progress"] = {
+                    "stage": stage,
+                    "updated_at": updated_at,
+                    "objects": max(0, objects // 5) if stage != "completed" else objects,
+                    "size": max(0, size // 5) if stage != "completed" else size,
+                    "sources_observed": 1 if stage != "completed" else 2,
+                    "sources_total": 2,
+                    "partial": stage != "completed",
+                    "converged": stage == "completed",
+                }
+            else:
+                acct_row["initial_scan"] = False
+        acct = {"buckets": [acct_row]}
+        if info_available:
+            info = {
+                "objects": {"count": objects if info_objects is None else info_objects, "error": None},
+                "usage": {"size": size if info_size is None else info_size, "error": None},
+            }
+        else:
+            info = {
+                "objects": {"count": 0, "error": "data usage snapshot unavailable"},
+                "usage": {"size": 0, "error": "data usage snapshot unavailable"},
+            }
+        return snap, acct, info
+
+    def _dispatch_usage_26(self, frame_fn, *, convergence_timeout=0.5):
+        case, = select_cases("USAGE-26")
+        def configure(client):
+            current = {}
+            calls = {"snap": 0}
+            def admin(path="/rustfs/admin/v3/datausageinfo", endpoint_index=0):
+                bucket = next(iter(client.buckets))
+                if path == "/rustfs/admin/v3/datausageinfo?view=snapshot":
+                    calls["snap"] += 1
+                    snap, acct, info = frame_fn(bucket, calls["snap"], client)
+                    current["snap"], current["acct"], current["info"] = snap, acct, info
+                    client.last_evidence = client.evidence.save("fake-admin", snap)
+                    return copy.deepcopy(snap)
+                if path == "/rustfs/admin/v3/accountinfo?view=snapshot":
+                    client.last_evidence = client.evidence.save("fake-account", current["acct"])
+                    return copy.deepcopy(current["acct"])
+                if path == "/rustfs/admin/v3/info":
+                    client.last_evidence = client.evidence.save("fake-info", current["info"])
+                    return copy.deepcopy(current["info"])
+                raise AssertionError(path)
+            client.admin = admin
+        return self.run_case(case, configure=configure, convergence_timeout=convergence_timeout)
+
+    def test_usage_26_dispatch_longitudinal_pass_with_decrease_and_transient_info_race(self):
+        def frame_fn(bucket, n, _client):
+            inc = str(uuid5(NAMESPACE_DNS, bucket))
+            if n == 1:
+                return self._unmeasured_frame(bucket, cycle=1, objects=25, size=250,
+                                              completed_secs=1800000001, incarnation=inc,
+                                              partial=False, namespace_complete=False, info_available=False)
+            if n == 2:
+                # Distinct partial cycle retaining initial estimate with matching incarnation.
+                return self._unmeasured_frame(bucket, cycle=2, objects=25, size=250,
+                                              completed_secs=1800000001, updated_at=1800000002000,
+                                              incarnation=inc, partial=True,
+                                              namespace_complete=False, info_available=False)
+            if n == 3:
+                # Independently observed new completion (valid decrease from delete/ILM);
+                # namespace coverage is now complete, but /info briefly races and returns unavailable.
+                snap, acct, info = self._unmeasured_frame(
+                    bucket, cycle=3, objects=10, size=100,
+                    completed_secs=1800000003, updated_at=1800000003500,
+                    incarnation=inc, partial=False, progress_stage="completed",
+                    namespace_complete=True, info_available=False)
+                # Also verify cross-request race: accountinfo advanced slightly past snapshot read.
+                acct["buckets"][0]["observed_usage"].update(objects=11, size=110, completed_at=1800000003600)
+                return snap, acct, info
+            # Poll 4: /info recovers to error-free totals.
+            return self._unmeasured_frame(bucket, cycle=4, objects=10, size=100,
+                                          completed_secs=1800000004, updated_at=1800000004500,
+                                          incarnation=inc, partial=False, progress_stage="completed",
+                                          namespace_complete=True, info_available=True)
+
+        result = self._dispatch_usage_26(frame_fn)
+        self.assertEqual(result["verdict"], "PASS", result)
+        self.assertEqual(result["cleanup_status"], "PASS")
+        assertion_path, = (self.directory / "evidence" / "scanner.usage-26-unmeasured-snapshot-estimate").glob("*-assertion.json")
+        payload = json.loads(assertion_path.read_text())
+        self.assertEqual(payload["initial_estimate"]["observed"]["objects"], 25)
+        self.assertEqual(payload["retained_partial"]["scanner_cycle"], 2)
+        self.assertEqual(payload["next_completed"]["observed"]["objects"], 10)
+        self.assertEqual(payload["complete_info_sample"]["kind"], "unmeasured")
+
+    def test_usage_26_dispatch_returns_blocked_when_required_window_is_missing(self):
+        # No uncertified observation ever appears.
+        empty = self._dispatch_usage_26(
+            lambda b, n, _c: ({
+                "snapshot_view": True, "scanner_cycle": n, "scanner_epoch": 1,
+                "usage_snapshot_complete": False, "usage_snapshot_converged": False,
+                "buckets_usage": {}, "observed_buckets": {},
+            }, {"buckets": []}, {}),
+            convergence_timeout=0.02,
+        )
+        self.assertEqual(empty["verdict"], "BLOCKED", empty)
+        self.assertIn("No uncertified full-source snapshot estimate", empty["reason"])
+
+        # Bucket certifies before any uncertified estimate is observed.
+        certified_first = self._dispatch_usage_26(
+            lambda b, n, _c: self._unmeasured_frame(
+                b, cycle=n, objects=4, size=4096, certified=True,
+                namespace_complete=True, info_available=True),
+            convergence_timeout=0.05,
+        )
+        self.assertEqual(certified_first["verdict"], "BLOCKED", certified_first)
+        self.assertIn("No uncertified full-source snapshot estimate", certified_first["reason"])
+
+        # Missing snapshot_view stays UNSUPPORTED.
+        unsupported = self._dispatch_usage_26(
+            lambda b, n, _c: ({"scanner_cycle": n, "buckets_usage": {}}, {"buckets": []}, {}),
+            convergence_timeout=0.02,
+        )
+        self.assertEqual(unsupported["verdict"], "UNSUPPORTED", unsupported)
+
+    def test_usage_26_dispatch_fails_when_account_observation_disappears_or_api_is_bad(self):
+        def missing_account_obs(bucket, _n, _c):
+            snap, acct, info = self._unmeasured_frame(bucket, cycle=1, objects=4, size=4096)
+            acct["buckets"][0].pop("observed_usage")
+            return snap, acct, info
+
+        def bad_info(bucket, _n, _c):
+            snap, acct, _info = self._unmeasured_frame(bucket, cycle=1, objects=4, size=4096)
+            return snap, acct, {"objects": {"count": 4, "error": "boom"}, "usage": {"size": 4096, "error": "boom"}}
+
+        def leaked_measured_row(bucket, _n, _c):
+            snap, acct, info = self._unmeasured_frame(bucket, cycle=1, objects=4, size=4096)
+            snap["buckets_usage"][bucket] = {
+                "objects_count": 4, "size": 4096, "usage_value_state": "observed", "usage_certification": None}
+            return snap, acct, info
+
+        for name, frame_fn, snippet in (
+            ("missing_account_observed_usage", missing_account_obs, "dropped observed_usage"),
+            ("bad_server_info", bad_info, "unexpected error state"),
+            ("leaked_measured_row", leaked_measured_row, "uncertified measured row"),
+        ):
+            with self.subTest(name=name):
+                result = self._dispatch_usage_26(frame_fn, convergence_timeout=0.5)
+                self.assertEqual(result["verdict"], "FAIL", result)
+                self.assertIn(snippet, result["reason"])
+                self.assertEqual(result["cleanup_status"], "PASS")
+
+    def test_usage_26_dispatch_fails_on_dropped_or_regressed_estimate_after_partial_reset(self):
+        mutations = (
+            ("drop_observed_bucket", "dropped its retained snapshot estimate",
+             lambda b, inc: ({"snapshot_view": True, "scanner_cycle": 2, "scanner_epoch": 1,
+                              "usage_snapshot_complete": False, "usage_snapshot_converged": False,
+                              "usage_snapshot_partial": True, "buckets_usage": {}, "observed_buckets": {}},
+                             {"buckets": []}, {})),
+            ("drop_account_observed_usage", "dropped observed_usage",
+             lambda b, inc: (lambda s, a, i: (a["buckets"][0].pop("observed_usage"), (s, a, i))[1])(
+                 *self._unmeasured_frame(b, cycle=2, objects=25, size=250, completed_secs=1800000001,
+                                        updated_at=1800000002000, incarnation=inc, partial=True))),
+            ("regress_account_same_timestamp", "observed_usage regressed during a partial cycle",
+             lambda b, inc: (lambda s, a, i: (a["buckets"][0]["observed_usage"].update(objects=5, size=50), (s, a, i))[1])(
+                 *self._unmeasured_frame(b, cycle=2, objects=25, size=250, completed_secs=1800000001,
+                                        updated_at=1800000002000, incarnation=inc, partial=True))),
+            ("regress_account_bumped_timestamp", "observed_usage regressed during a partial cycle",
+             lambda b, inc: (lambda s, a, i: (a["buckets"][0]["observed_usage"].update(
+                 objects=5, size=50, completed_at=1800000002000), (s, a, i))[1])(
+                 *self._unmeasured_frame(b, cycle=2, objects=25, size=250, completed_secs=1800000001,
+                                        updated_at=1800000002000, incarnation=inc, partial=True))),
+            ("regress_observed_bucket", "Observed bucket estimate regressed during a partial cycle",
+             lambda b, inc: self._unmeasured_frame(b, cycle=2, objects=5, size=50, completed_secs=1800000001,
+                                                   updated_at=1800000002000, incarnation=inc, partial=True)),
+            ("completed_at_backwards", "completion time moved backwards",
+             lambda b, inc: self._unmeasured_frame(b, cycle=2, objects=25, size=250, completed_secs=1800000000,
+                                                   updated_at=1800000002000, incarnation=inc, partial=True)),
+            ("incarnation_changed", "incarnation changed or disappeared",
+             lambda b, inc: self._unmeasured_frame(b, cycle=2, objects=25, size=250, completed_secs=1800000001,
+                                                   updated_at=1800000002000,
+                                                   incarnation=str(uuid5(NAMESPACE_DNS, b + "-other")), partial=True)),
+        )
+        for name, expected, build_second in mutations:
+            with self.subTest(name=name):
+                def frame_fn(bucket, n, _c, build_second=build_second):
+                    inc = str(uuid5(NAMESPACE_DNS, bucket))
+                    if n == 1:
+                        return self._unmeasured_frame(bucket, cycle=1, objects=25, size=250,
+                                                      completed_secs=1800000001, incarnation=inc)
+                    return build_second(bucket, inc)
+
+                result = self._dispatch_usage_26(frame_fn, convergence_timeout=0.5)
+                self.assertEqual(result["verdict"], "FAIL", result)
+                self.assertIn(expected, result["reason"], name)
+
+    def test_usage_26_dispatch_fails_when_server_info_stays_unavailable_after_complete_coverage(self):
+        for certified_tail in (False, True):
+            with self.subTest(certified_tail=certified_tail):
+                def frame_fn(bucket, n, _c, certified_tail=certified_tail):
+                    inc = str(uuid5(NAMESPACE_DNS, bucket))
+                    if n == 1:
+                        return self._unmeasured_frame(bucket, cycle=1, objects=25, size=250,
+                                                      completed_secs=1800000001, incarnation=inc,
+                                                      namespace_complete=False, info_available=False)
+                    if n == 2:
+                        return self._unmeasured_frame(bucket, cycle=2, objects=25, size=250,
+                                                      completed_secs=1800000001, updated_at=1800000002000,
+                                                      incarnation=inc, partial=True,
+                                                      namespace_complete=False, info_available=False)
+                    return self._unmeasured_frame(bucket, cycle=2 + n, objects=26, size=260,
+                                                  completed_secs=1800000003 + n, updated_at=1800000003500 + n * 1000,
+                                                  incarnation=inc, partial=False,
+                                                  progress_stage=None if certified_tail else "completed",
+                                                  certified=certified_tail,
+                                                  namespace_complete=True, info_available=False)
+
+                result = self._dispatch_usage_26(frame_fn, convergence_timeout=0.5)
+                self.assertEqual(result["verdict"], "FAIL", result)
+                self.assertIn("remained unavailable after namespace coverage became complete", result["reason"])
+                self.assertEqual(result["cleanup_status"], "PASS")
+
     @staticmethod
     def snapshot_estimate_payloads():
         snapshot_value = snapshot(
@@ -1662,12 +1923,12 @@ class RegistrationTests(unittest.TestCase):
                 results = [execute_case(case, directory, options(execution="native", endpoints=[]), PROVENANCE, client_factory=client)
                            for case in select_cases("all")]
                 client.assert_not_called()
-            self.assertEqual(len(results), 25)
+            self.assertEqual(len(results), 26)
             self.assertTrue(all(result["verdict"] == "BLOCKED" for result in results))
             self.assertTrue(all(result["profile"] == "native-test" and result["hit_count"] == 0 for result in results))
             self.assertTrue(all(result["cleanup_status"] == "PASS" for result in results))
             self.assertTrue(all(assertion["status"] == "BLOCKED" for result in results for assertion in result["assertions"]))
-            self.assertEqual(len(list((Path(directory) / "cases").glob("*.json"))), 25)
+            self.assertEqual(len(list((Path(directory) / "cases").glob("*.json"))), 26)
 
     def test_usage_rows_are_registered_without_rewriting_source_counts(self):
         catalog = json.loads((ROOT / "validation-cases.json").read_text())
@@ -1685,7 +1946,7 @@ class RegistrationTests(unittest.TestCase):
             [case["id"] for module in catalog_modules(catalog) for case in module["cases"]],
             source_and_local_ids,
         )
-        self.assertEqual(len(select_cases("all")), 25)
+        self.assertEqual(len(select_cases("all")), 26)
         self.assertEqual([case.number for case in select_cases("blackbox")], [1, 20])
         self.assertNotIn(CASES[0].id, [case for case, _ in sweepable_cases(catalog)])
         self.assertEqual(select_validation_cases(catalog, case=CASES[0].id), [(CASES[0].id, "scanner-usage-regressions")])
@@ -1708,7 +1969,7 @@ class RegistrationTests(unittest.TestCase):
                                   "--cases", "all", "--artifacts-dir", str(destination),
                                   "--candidate-manifest", str(Path(directory) / "not-a-manifest")], 10)
             self.assertEqual(result["exit_code"], 0, result)
-            self.assertEqual(len(json.loads(result["stdout"])["cases"]), 25)
+            self.assertEqual(len(json.loads(result["stdout"])["cases"]), 26)
             self.assertFalse(destination.exists())
 
     def test_usage_24_contract_oracle_and_native_command_binding(self):

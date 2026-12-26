@@ -121,6 +121,10 @@ USAGE-25 combines a public reset recovery probe with a candidate-native assertio
 
 The native assertion binds `USAGE-25-A02` to the exact libtest symbol `scanner::tests::scanner_usage_state_reset_supersedes_bootstrap_marker_below_a_persisted_backup` in `rustfs-scanner`. That test seeds a stale bootstrap-pending primary marker at epoch E with a persisted backup at epoch >= E, calls the full-rebuild reset, and requires a fenced epoch above the backup, a `bootstrap-pending` primary marker at that epoch, removal of the backup slot, and a clean bootstrap-pending startup load. Its `usage_assertion` evidence carries the per-epoch reset results and must declare `USAGE-25-A02` in the native manifest.
 
+## Uncertified snapshot estimates (USAGE-26)
+
+Select `--cases USAGE-26` (or `--validation-case scanner.usage-26-unmeasured-snapshot-estimate`) explicitly; `blackbox` remains pinned to legacy-compatible `USAGE-01` and `USAGE-20`. The public probe creates a new uncertified bucket under continuous writes, validates `datausageinfo?view=snapshot`, `accountinfo?view=snapshot`, and `/rustfs/admin/v3/info` across an initial full-source uncertified observation, a later distinct partial cycle retaining that estimate with the same bucket identity, an independently observed new completion (allowing decreases from deletes or ILM), and an error-free `/rustfs/admin/v3/info` sample once namespace coverage completes. Missing observation windows return `BLOCKED`; dropped/regressed estimates or permanently unavailable `/info` after namespace coverage completes return `FAIL`.
+
 ## Native capability adapter
 
 Public APIs cannot prove a scanned frontier, a budget-stop reason, an epoch
