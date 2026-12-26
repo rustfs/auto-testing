@@ -221,6 +221,26 @@ def _dialog_button(page, name):
     return _button(dialog, name)
 
 
+def _open_native_controls(page, control):
+    # A split Console can show a read-only OPERATIONS snapshot before the native wizard.
+    manage = _button(page, "Manage")
+    manage.or_(control).first.wait_for()
+    if manage.is_visible():
+        manage.click()
+    control.first.wait_for()
+
+
+def _console_page(browser, base: str, access_key: str, secret_key: str, data_endpoint: str | None):
+    page = browser.new_page(locale="en-US", service_workers="block")
+    page.set_default_timeout(30_000)
+    _open_login(page, base)
+    page.locator('input[name="accessKey"]').fill(access_key)
+    page.locator('input[name="secretKey"]').fill(secret_key)
+    _submit_login(page, data_endpoint)
+    page.wait_for_url(lambda target: not urlsplit(target).path.rstrip("/").endswith("/auth/login"))
+    return page
+
+
 def _submit_response(
     page,
     path: str,
@@ -263,12 +283,32 @@ def _submit(page, path: str, click: Callable[[], None], *, sent: dict, admin_end
     return result
 
 
+def _pool_projection(reply) -> bool:
+    url = urlsplit(reply.url)
+    return (
+        reply.request.method == "GET"
+        and url.path == "/rustfs/admin/v5/pools"
+        and parse_qs(url.query, keep_blank_values=True).get("view") == ["OPERATIONS"]
+    )
+
+
 def _check_decommission_page(page, base: str, pool_count: int, *, expect_fn=None) -> dict:
     expect = _playwright_expect() if expect_fn is None else expect_fn
+    projections = []
 
-    page.goto(f"{base}/pool-decommission", wait_until="domcontentloaded")
-    page.get_by_role("heading", name="Pool Decommission", exact=True).wait_for()
-    expect(page.locator("tbody tr")).to_have_count(pool_count, timeout=30_000)
+    def observe(reply):
+        if _pool_projection(reply):
+            projections.append(reply)
+
+    page.on("response", observe)
+    try:
+        page.goto(f"{base}/pool-decommission", wait_until="domcontentloaded")
+        page.get_by_role("heading", name="Pool Decommission", exact=True).wait_for()
+        expect(page.locator("tbody tr")).to_have_count(pool_count, timeout=30_000)
+    finally:
+        page.remove_listener("response", observe)
+    if projections and (len(projections) != 1 or projections[0].status != 200):
+        raise AssertionError("Expected one successful pool operations read")
     for selector in FORBIDDEN_DECOMMISSION_SELECTORS:
         expect(page.locator(selector)).to_have_count(0)
     for text, exact in FORBIDDEN_DECOMMISSION_TEXTS:
@@ -277,7 +317,101 @@ def _check_decommission_page(page, base: str, pool_count: int, *, expect_fn=None
         "page": "/pool-decommission",
         "poolCount": pool_count,
         "hotExpansionUiAbsent": True,
+        "operationsView": bool(projections),
     }
+
+
+def _current_retirements(view: dict) -> bool:
+    status = view.get("decommissionStatus") or {}
+    return status.get("state") == "AVAILABLE" and not status.get("stale")
+
+
+def _cancelled_pool(view: dict) -> str:
+    blocked = [row for row in view["pools"] if row["state"] == "BLOCKED"]
+    if len(blocked) != 1 or not _current_retirements(view):
+        raise AssertionError("Expected one blocked pool and a fresh cancelled retirement")
+    pool = blocked[0]["name"]
+    record = blocked[0].get("decommission") or {}
+    if record.get("pools") != [pool] or record.get("progress", {}).get("state") != "CANCELLED":
+        raise AssertionError("Blocked pool is missing its own cancelled retirement")
+    return pool
+
+
+def _check_clear_requests(requests: list[str], admin: str) -> None:
+    if len(requests) != 1:
+        raise AssertionError("Expected exactly one pool clear request")
+    target = urlsplit(requests[0])
+    if (
+        _origin(requests[0]) != _origin(admin)
+        or target.path != "/rustfs/admin/v3/pools/clear"
+        or parse_qs(target.query, keep_blank_values=True) != {"pool": ["0"], "by-id": ["true"]}
+    ):
+        raise AssertionError("Console did not clear pool 0 on the original management endpoint")
+
+
+def check_decommission_cleanup(
+    url: str, access_key: str, secret_key: str, *, admin_endpoint: str, data_endpoint: str | None,
+) -> dict:
+    """Clear the real cancelled retirement, then render a recordless BLOCKED row as a negative control."""
+    from playwright.sync_api import expect, sync_playwright
+
+    base, admin = _target(url), _target(admin_endpoint)
+    with sync_playwright() as playwright:
+        browser = playwright.chromium.launch()
+        try:
+            page = _console_page(browser, base, access_key, secret_key, data_endpoint)
+            writes = []
+
+            def record(request):
+                if request.method == "POST" and urlsplit(request.url).path.startswith(
+                    ("/rustfs/admin/v3/pools/", "/rustfs/admin/v5/pools")
+                ):
+                    writes.append(request.url)
+
+            def load():
+                with page.expect_response(_pool_projection) as pending:
+                    page.goto(f"{base}/pool-decommission", wait_until="domcontentloaded")
+                reply = pending.value
+                if reply.status != 200 or _origin(reply.url) != _origin(admin):
+                    raise AssertionError("Console missed the original pool operations endpoint")
+                return reply.url, reply.json()
+
+            page.on("request", record)
+            source, before = load()
+            pool = _cancelled_pool(before)
+            _button(page, "Manage").click()
+            clear = _button(page, "Clear Decommission")
+            clear.first.click()
+            with page.expect_response(
+                lambda r: r.request.method == "POST" and urlsplit(r.url).path == "/rustfs/admin/v3/pools/clear"
+            ) as reply:
+                _dialog_button(page, "Clear Decommission").click()
+            _check_clear_requests(writes, admin)
+            if reply.value.status != 200:
+                raise AssertionError(f"Console pool clear returned HTTP {reply.value.status}")
+            expect(clear).to_have_count(0)
+            _, after = load()
+            current = [row for row in after["pools"] if row["name"] == pool]
+            if (
+                not _current_retirements(after)
+                or before["snapshotEtag"] != after["snapshotEtag"]
+                or len(current) != 1
+                or current[0]["state"] != "CONFIGURED"
+                or current[0].get("decommission")
+            ):
+                raise AssertionError("Clearing the retirement changed topology or left a stale record")
+
+            # Preserve the complete real projection except the record authorizing cleanup.
+            next(row for row in before["pools"] if row["name"] == pool).pop("decommission")
+            headers = {"Access-Control-Allow-Origin": "://".join(_origin(base))}
+            page.route(source, lambda route: route.fulfill(json=before, headers=headers), times=1)
+            page.goto(f"{base}/pool-decommission", wait_until="domcontentloaded")
+            page.locator("tbody tr").filter(has_text=pool).get_by_text(re.compile(r"^Blocked\b")).first.wait_for()
+            expect(_button(page, "Manage")).to_have_count(0)
+            _check_clear_requests(writes, admin)
+            return {"cancelledPool": 0, "clearRequests": len(writes), "recordlessBlockedDenied": True}
+        finally:
+            browser.close()
 
 
 def _check_expand_geometry(
@@ -317,7 +451,7 @@ def _check_invalid_candidate(
     expect_fn=None,
 ) -> dict:
     expect = _playwright_expect() if expect_fn is None else expect_fn
-    page.locator("#target-volumes-expand").fill(invalid_volumes)
+    page.locator('#target-volumes-expand, textarea[name="volumesSpec"]').fill(invalid_volumes)
     status, reply = _submit_response(
         page,
         "config/check",
@@ -350,7 +484,13 @@ def _check_invalid_candidate(
         raise ValueError(
             f"Console failure alert text did not surface the expected validation diagnostic: {alert_text!r}"
         )
-    expect(_button(page, "Exit Maintenance & Hot-Reload")).to_be_disabled(timeout=15_000)
+    if page.locator("#target-volumes-expand").is_visible():
+        expect(_button(page, "Exit Maintenance & Hot-Reload")).to_be_disabled(timeout=15_000)
+    else:
+        # The step-by-step wizard removes every forward action on a rejected draft.
+        expect(page.locator('textarea[name="volumesSpec"]')).to_be_visible()
+        for action in ("Run Preflight Check", "Review expansion", "Apply expansion", "Exit Maintenance & Hot-Reload"):
+            expect(_button(page, action)).to_have_count(0)
     return {
         "candidate": invalid_volumes,
         "httpStatus": status,
@@ -370,6 +510,7 @@ def _check_rebalance_page(
     page.goto(f"{base}/rebalance", wait_until="domcontentloaded")
     page.get_by_role("heading", name=re.compile(r"rebalance", re.I)).first.wait_for()
     start_button = page.get_by_role("button", name=re.compile(r"start\s+rebalance", re.I)).first
+    _open_native_controls(page, start_button)
     if expect_disabled:
         expect(start_button).to_be_disabled(timeout=30_000)
         main = page.locator("main")
@@ -483,15 +624,7 @@ def apply_via_console(
     with sync_playwright() as playwright:
         browser = playwright.chromium.launch()
         try:
-            page = browser.new_page(locale="en-US", service_workers="block")
-            page.set_default_timeout(30_000)
-            _open_login(page, base)
-            page.locator('input[name="accessKey"]').fill(access_key)
-            page.locator('input[name="secretKey"]').fill(secret_key)
-            _submit_login(page, data_endpoint)
-            page.wait_for_url(
-                lambda target: not urlsplit(target).path.rstrip("/").endswith("/auth/login")
-            )
+            page = _console_page(browser, base, access_key, secret_key, data_endpoint)
 
             checks["decommissionBefore"] = _check_decommission_page(page, base, initial_count)
             checks["rebalanceSinglePool"] = _check_rebalance_page(
@@ -499,7 +632,7 @@ def apply_via_console(
             )
 
             page.goto(f"{base}/pool-expand", wait_until="domcontentloaded")
-            page.locator("#target-volumes-expand").wait_for()
+            _open_native_controls(page, _button(page, "Enter Maintenance Mode"))
             if initial_pools:
                 checks["expandGeometryBefore"] = _check_expand_geometry(page, initial_pools)
 
@@ -518,13 +651,16 @@ def apply_via_console(
                 page, base, expect_disabled=True, boundary="maintenance"
             )
             page.goto(f"{base}/pool-expand", wait_until="domcontentloaded")
-            page.locator("#target-volumes-expand").wait_for()
+            full = page.get_by_role("tab", name="Full expression", exact=True)
+            _open_native_controls(page, full.or_(page.locator("#target-volumes-expand")))
+            if full.is_visible():
+                full.click()
 
             if invalid_volumes:
                 checks["invalidCandidateAlert"] = _check_invalid_candidate(page, invalid_volumes, admin_endpoint=management)
 
             prepare()
-            page.locator("#target-volumes-expand").fill(target_volumes)
+            page.locator('#target-volumes-expand, textarea[name="volumesSpec"]').fill(target_volumes)
             candidate = {"mode": "expand", "volumesSpec": target_volumes}
             config = _submit(
                 page, "config/check", _button(page, "Check Configuration").click, sent=candidate, admin_endpoint=management,
@@ -532,7 +668,14 @@ def apply_via_console(
             if config.get("valid") is not True or config.get("canExitMaintenance") is not True:
                 raise ValueError("Console candidate did not pass the configuration check")
             _wait_for_console_preflight(page, candidate, admin_endpoint=management)
-            _button(page, "Exit Maintenance & Hot-Reload").click()
+            review = _button(page, "Review expansion")
+            legacy = _button(page, "Exit Maintenance & Hot-Reload")
+            review.or_(legacy).first.wait_for()
+            if review.is_visible():
+                review.click()
+                _button(page, "Apply expansion").click()
+            else:
+                legacy.click()
             cutover_started = time.monotonic()
             result = _submit(
                 page, "maintenance/exit", _dialog_button(page, "Hot-Reload Now").click,
@@ -547,6 +690,7 @@ def apply_via_console(
 
             if expanded_pools:
                 page.goto(f"{base}/pool-expand", wait_until="domcontentloaded")
+                _open_native_controls(page, _button(page, "Enter Maintenance Mode"))
                 checks["expandGeometryAfter"] = _check_expand_geometry(page, expanded_pools)
             checks["decommissionAfter"] = _check_decommission_page(page, base, result["newPoolCount"])
             checks["rebalancePostExpand"] = _check_rebalance_page(

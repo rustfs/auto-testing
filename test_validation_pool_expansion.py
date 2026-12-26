@@ -370,6 +370,7 @@ class ExpansionGateTests(unittest.TestCase):
                         "previousGeneration": 1, "newGeneration": 2,
                         "previousPoolCount": 1, "newPoolCount": 2,
                         "cutoverStartedMonotonic": 1.0, "cutoverFinishedMonotonic": 1.1,
+                        "consoleChecks": {"decommissionAfter": {"operationsView": True}},
                     }
 
                 @contextmanager
@@ -404,10 +405,17 @@ class ExpansionGateTests(unittest.TestCase):
                      patch.object(gate, "restart_from_boot", side_effect=lambda *_a, **_k: events.append(("full_restart",))), \
                      patch.object(gate, "run_post_expand_rsi_regressions", side_effect=lambda *_a, **_k: events.append(("rsi_regressions",))), \
                      patch.object(gate, "run_rebalance", side_effect=lambda *_a, **_k: events.append(("rebalance",))), \
-                     patch.object(gate, "drain"), \
+                     patch.object(gate, "exercise_decommission_cleanup", side_effect=lambda *_: events.append(("clear",))), \
+                     patch.object(gate, "drain", side_effect=lambda *_: events.append(("drain",))), \
                      patch.object(gate, "verify_post_offline", return_value=disk_retired):
                     gate.positive_trial(cluster, scenario, mode, None)
 
+                if mode == "hot-console":
+                    self.assertEqual(events.count(("clear",)), 1)
+                    self.assertLess(events.index(("rebalance",)), events.index(("clear",)))
+                    self.assertLess(events.index(("clear",)), events.index(("drain",)))
+                else:
+                    self.assertNotIn(("clear",), events)
                 target_volumes = "http://node1:9000/data/rustfs{1...4} http://node2:9000/data/rustfs{1...4}"
                 # Check whether existing node (1,) was pre-staged for expansion.
                 staged_node1_target = [c for c in staged_calls if 1 in c[0] and c[1] == target_volumes]
@@ -1191,6 +1199,27 @@ class ExpansionGateTests(unittest.TestCase):
                 self.assertEqual(request.call_args.args[0], "node1:9000")
                 fixture.admin(2, "GET", "/pools/list")
                 self.assertEqual(request.call_args.args[0], "node2:9001")
+
+    def test_hot_console_boot_advertises_the_exact_published_data_port_and_preserves_legacy(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            bundle = root / "ca.pem"
+            bundle.touch()
+            fixture = gate.Fixture(root, root / "target", "image", root, (1, 2), True)
+            with patch("ssl.get_default_verify_paths", return_value=Mock(cafile=str(bundle))), \
+                 patch.object(gate, "run") as invoke:
+                fixture.start_new((1,), binary=root / "source")
+                legacy = invoke.call_args.args
+                self.assertIn("127.0.0.1::9000", legacy)
+                self.assertFalse(any(str(arg).startswith("RUSTFS_CONSOLE_STS_ENDPOINT=") for arg in legacy))
+                fixture.start_new((2,))
+                args = invoke.call_args.args
+                data = next(value for value in args if str(value).startswith("127.0.0.1:") and str(value).endswith(":9000"))
+                published = data.removesuffix(":9000")
+                self.assertRegex(published, r"^127\.0\.0\.1:\d+$")
+                self.assertIn(f"RUSTFS_CONSOLE_S3_ENDPOINT=http://{published}", args)
+                self.assertIn(f"RUSTFS_CONSOLE_STS_ENDPOINT=http://{published}", args)
+                self.assertIn("127.0.0.1::9001", args)
 
     def test_fixture_start_new_raises_nofile_ulimit_and_put_fixtures_exceeds_w16_inline_limit(self):
         with tempfile.TemporaryDirectory() as tmp:

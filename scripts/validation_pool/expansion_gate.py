@@ -43,6 +43,7 @@ from .expansion_console import (
     PREFLIGHT_FATAL_REJECTION,
     PREFLIGHT_RETRYABLE_INIT,
     apply_via_console,
+    check_decommission_cleanup,
     diagnostic_messages,
     matches_diagnostic,
 )
@@ -895,7 +896,7 @@ class Fixture:
         # The minimal Ubuntu image has no CA bundle for the internode HTTP client.
         ca_bundle = Path(ssl.get_default_verify_paths().cafile or httpsession.get_cert_path(True)).resolve(strict=True)
         # In an upgrade, only the legacy source binary shares the S3 listener.
-        # Docker assigns both host ports independently, even with the UI off.
+        # Only the split Console needs the published data port before the server boots.
         legacy = binary is not None and binary != self.binary
         console_args = ["--env", f"RUSTFS_CONSOLE_ENABLE={str(self.console).lower()}"]
         if not legacy and "RUSTFS_ADMIN_LEGACY_ON_S3" not in self.server_env:
@@ -903,6 +904,16 @@ class Fixture:
         if self.console or not legacy:
             console_args.extend(["--publish", "127.0.0.1::9001", "--env", "RUSTFS_CONSOLE_ADDRESS=0.0.0.0:9001"])
         for node in nodes:
+            data_bind = "127.0.0.1::9000"
+            browser_args = []
+            if self.console and not legacy:
+                with socket.socket() as probe:
+                    probe.bind(("127.0.0.1", 0))
+                    origin = f"127.0.0.1:{probe.getsockname()[1]}"
+                data_bind = f"{origin}:9000"
+                for name in ("RUSTFS_CONSOLE_S3_ENDPOINT", "RUSTFS_CONSOLE_STS_ENDPOINT"):
+                    if name not in self.server_env:
+                        browser_args.extend(["--env", f"{name}=http://{origin}"])
             env = os.environ | self.server_env | {
                 "RUSTFS_ACCESS_KEY": self.credentials.access_key,
                 "RUSTFS_SECRET_KEY": self.secret,
@@ -916,7 +927,7 @@ class Fixture:
                 "--ulimit", "nofile=65536:65536",
                 "--name", self.name(node), "--hostname", f"node{node}",
                 "--network", self.network, "--network-alias", f"node{node}",
-                "--publish", "127.0.0.1::9000", "--user", f"{os.getuid()}:{os.getgid()}",
+                "--publish", data_bind, "--user", f"{os.getuid()}:{os.getgid()}",
                 "--tmpfs", "/tmp",
                 "--mount", f"type=bind,source={ca_bundle},target=/etc/ssl/certs/ca-certificates.crt,readonly",
                 "--mount", f"type=bind,source={binary or self.binary},target=/opt/rustfs,readonly",
@@ -924,7 +935,7 @@ class Fixture:
                 "--mount", config_mount,
                 "--env", "RUSTFS_ACCESS_KEY", "--env", "RUSTFS_SECRET_KEY",
                 "--env", "RUSTFS_RPC_SECRET", "--env", f"RUSTFS_CONFIG_FILE={CONFIG_PATH}",
-                "--env", "RUSTFS_ADDRESS=:9000", *console_args,
+                "--env", "RUSTFS_ADDRESS=:9000", *console_args, *browser_args,
                 *(argument for name in self.server_env for argument in ("--env", name)),
                 "--env", "RUSTFS_UNSAFE_BYPASS_DISK_CHECK=false",
                 "--entrypoint", "/bin/sh", self.image, "-ec",
@@ -1732,6 +1743,22 @@ def run_rebalance(
     rebalanced_disk, _ = collect_disk_evidence(cluster, pools, corpus, "rebalanced", inspector)
     require(rebalanced_disk == expanded_disk, "Rebalance changed active pool format or disk identities")
     return final_status
+
+
+def exercise_decommission_cleanup(cluster, coordinator: int) -> None:
+    # Resolve the management port once so no Docker lookup delays cancellation.
+    endpoint = cluster.admin_endpoint(coordinator)
+    for action in ("decommission", "cancel"):
+        status, _ = cluster.request(endpoint, "POST", f"{ADMIN}/pools/{action}?pool=0&by-id=true")
+        require(status in (200, 202), f"Pool 0 {action} before Console cleanup returned HTTP {status}")
+    report = check_decommission_cleanup(
+        cluster.endpoint(coordinator, 9001),
+        cluster.credentials.access_key,
+        cluster.secret,
+        admin_endpoint=endpoint,
+        data_endpoint=cluster.endpoint(coordinator) if cluster.admin_ports[coordinator] == 9001 else None,
+    )
+    write_json(cluster.evidence / "console-decommission-cleanup.json", report)
 
 
 def drain(cluster, coordinator: int) -> None:
@@ -4264,6 +4291,7 @@ def positive_trial(cluster, scenario: ExpansionScenario, mode: str, inspector) -
     active_profiles: tuple[PoolSpec, ...] = (first_pool,)
     active_allocs: tuple[tuple[int, PoolSpec], ...] = (allocations[0],)
     active_volumes = first_pool.startup() if first_pool.total_drives == 1 else pool_volumes[0]
+    check_cleanup = False
 
     cluster.stage(active_nodes, active_volumes, parity=parity)
     cluster.start_new(active_nodes)
@@ -4337,6 +4365,7 @@ def positive_trial(cluster, scenario: ExpansionScenario, mode: str, inspector) -
                     )
                     traffic["begin"] = result["cutoverStartedMonotonic"]
                     traffic["end"] = result["cutoverFinishedMonotonic"]
+                    check_cleanup = result["consoleChecks"]["decommissionAfter"]["operationsView"]
                     write_json(cluster.evidence / f"{step_label}-console-apply.json", result)
                     require(
                         result.get("zeroDowntime") is True
@@ -4445,6 +4474,9 @@ def positive_trial(cluster, scenario: ExpansionScenario, mode: str, inspector) -
     survivor_volumes = " ".join(pool_volumes[1:])
     coordinator = survivor_nodes[0]
 
+    if check_cleanup:
+        exercise_decommission_cleanup(cluster, coordinator)
+        verify_objects(cluster, survivor_nodes, corpus)
     drain(cluster, coordinator)
     verify_objects(cluster, survivor_nodes, corpus)
     verify_history(cluster, survivor_nodes, history, "drained")

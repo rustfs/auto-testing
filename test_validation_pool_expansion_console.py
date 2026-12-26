@@ -146,6 +146,66 @@ class ExpansionConsoleTests(TestCase):
         self.assertIn((("locator", "#target-volumes-decommission"), 0), counts)
         self.assertIn((("text", "Zero-Downtime Maintenance & Hot-Reload", False), 0), counts)
         self.assertIn((("text", "Pool Expansion Maintenance", True), 0), counts)
+        self.assertFalse(result["operationsView"])
+
+    def test_detects_the_operations_read_even_if_the_manage_button_is_missing(self):
+        page = MagicMock()
+        base = "http://127.0.0.1:9001/rustfs/console"
+        reply = SimpleNamespace(
+            url="http://127.0.0.1:9001/rustfs/admin/v5/pools?pageSize=50&view=OPERATIONS",
+            request=SimpleNamespace(method="GET"),
+            status=200,
+        )
+        page.on.side_effect = lambda _, observe: observe(reply)
+        page.get_by_role.return_value.is_visible.return_value = False
+        self.assertTrue(_check_decommission_page(page, base, 2, expect_fn=_RecordingExpect())["operationsView"])
+        reply.status = 403
+        with self.assertRaisesRegex(AssertionError, "operations read"):
+            _check_decommission_page(page, base, 2, expect_fn=_RecordingExpect())
+
+    def test_opens_the_native_wizard_once_only_when_the_snapshot_precedes_it(self):
+        page, control = MagicMock(), MagicMock()
+        manage = page.get_by_role.return_value
+        manage.is_visible.return_value = False
+        console._open_native_controls(page, control)
+        manage.click.assert_not_called()
+        manage.is_visible.return_value = True
+        console._open_native_controls(page, control)
+        manage.click.assert_called_once_with()
+        self.assertEqual(control.first.wait_for.call_count, 2)
+
+    def test_cancelled_retirement_requires_a_fresh_record_bound_to_the_blocked_pool(self):
+        pool = "pools/" + "a" * 64
+        record = {"pools": [pool], "progress": {"state": "CANCELLED"}}
+        target = {"name": pool, "state": "BLOCKED", "decommission": record}
+        view = {
+            "pools": [target, {"name": "pools/other", "state": "CONFIGURED"}],
+            "snapshotEtag": '"snapshot"',
+            "decommissionStatus": {"state": "AVAILABLE"},
+        }
+        self.assertEqual(console._cancelled_pool(view), pool)
+        for change in (
+            {"decommissionStatus": {"state": "AVAILABLE", "stale": True}},
+            {"decommissionStatus": {"state": "PERMISSION_DENIED"}},
+            {"pools": [{**target, "decommission": None}]},
+            {"pools": [{**target, "state": "CONFIGURED"}]},
+            {"pools": [{**target, "decommission": {**record, "pools": ["pools/other"]}}]},
+            {"pools": [{**target, "decommission": {**record, "progress": {"state": "RUNNING"}}}]},
+            {"pools": [target, target]},
+        ):
+            with self.subTest(change=change), self.assertRaisesRegex(AssertionError, "cancelled"):
+                console._cancelled_pool({**view, **change})
+
+    def test_clear_requires_one_authorized_write_to_the_original_pool_on_management(self):
+        admin = "http://127.0.0.1:9001"
+        url = admin + "/rustfs/admin/v3/pools/clear?pool=0&by-id=true"
+        console._check_clear_requests([url], admin)
+        for requests in (
+            [], [url, url], [url.replace("9001", "9000")], [url.replace("pool=0", "pool=1")],
+            [url.replace("true", "false")], [url + "&pool=1"], [url.replace("/clear", "/cancel")],
+        ):
+            with self.subTest(requests=requests), self.assertRaisesRegex(AssertionError, "clear"):
+                console._check_clear_requests(requests, admin)
 
     def test_expand_page_checks_geometry_and_surfaces_invalid_candidate_alert(self):
         page = MagicMock(url="http://127.0.0.1:9001/rustfs/console/pool-expand")
@@ -174,6 +234,18 @@ class ExpansionConsoleTests(TestCase):
         ops = [item[0] for item in expect_invalid.assertions]
         self.assertIn("to_be_visible", ops)
         self.assertIn("to_be_disabled", ops)
+
+        def current_wizard(selector):
+            if "alert" in selector:
+                return SimpleNamespace(first=alert_locator)
+            locator = MagicMock()
+            locator.is_visible.return_value = selector != "#target-volumes-expand"
+            return locator
+
+        page.locator.side_effect = current_wizard
+        current = _RecordingExpect()
+        _check_invalid_candidate(page, invalid, expect_fn=current)
+        self.assertEqual(sum(op[0] == "to_have_count" and op[2] == 0 for op in current.assertions), 4)
 
         # Must fail if the Console page fails to display alert text.
         alert_locator.inner_text.return_value = "   "
