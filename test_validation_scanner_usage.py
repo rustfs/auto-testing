@@ -1210,6 +1210,35 @@ class NativeTests(unittest.TestCase):
                         evaluate_native_assertion(self.case, identifier, row)
                     self.assertEqual(error.exception.verdict, "FAIL")
 
+    def test_recreation_preserves_certificates_and_accepts_only_full_source_observations(self):
+        self.case, = select_cases("USAGE-11")
+        self.name = "data_usage::tests::companion_projection::post_baseline_observation_only_companion_retains_certified_buckets_and_full_source_observations"
+        self.ids = ["USAGE-11-A05"]
+        retained = {"objects": 4, "bytes": 400, "timestamp_preserved": True, "converged": True,
+                    "complete": True, "certified": True, "hot_visible": False, "partial_visible": False}
+        evidence = {
+            "sets": 2, "incomplete_sources": 1, "complete_sources": 2, "incarnation_changed": True,
+            "missing_set": retained, "stale_identity": retained, "recreated": retained,
+            "observed_bytes": 5000, "observed": True, "display_bytes": 5400, "quota_bytes": 400,
+        }
+        manifest = self.manifest(evidence=evidence)
+        self.assertEqual(self.run_native(manifest)[self.ids[0]]["native_evidence"], [evidence])
+        manifest["cases"]["USAGE-11"]["tests"][0]["test"] = self.name.split("::")[-1]
+        with self.assertRaisesRegex(ProbeError, "requires native test"):
+            self.run_native(manifest)
+        with self.assertRaisesRegex(ProbeError, "omitted required assertion evidence"):
+            self.run_native(self.manifest(missing=True))
+        for field, value in evidence.items():
+            mutations = [{}] if isinstance(value, dict) else [not value if type(value) is bool else value + 1]
+            if isinstance(value, dict):
+                for key, original in value.items():
+                    mutations.append({k: v for k, v in value.items() if k != key})
+                    mutations.append({**value, key: not original if type(original) is bool else original + 1})
+            for replacement in mutations + [None]:
+                with self.subTest(field=field, replacement=replacement), self.assertRaises(ProbeError) as error:
+                    evaluate_native_assertion(self.case, self.ids[0], {**evidence, field: replacement})
+                self.assertEqual(error.exception.verdict, "FAIL")
+
     def test_native_child_stack_uses_a_default_and_preserves_the_callers_setting(self):
         for inherited, expected in ((None, "4194304"), ("8388608", "8388608")):
             with self.subTest(inherited=inherited), patch.dict(os.environ):
