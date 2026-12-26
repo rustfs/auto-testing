@@ -229,6 +229,19 @@ python3 scripts/validation_replication/replication_behavior.py \
 
 The case launches two single-disk sites on separate loopback data and management ports with temporary credentials. With the processes stopped, it moves the source registry aside inside its own temporary directory and leaves the required revisions intact. It checks a missing registry, a missing local entry and a restored but stale registry. Rename, sync, ILM and both removal APIs must return HTTP 412 without changing topology, revision floors or replication rules. A removal preview remains read-only. The case re-registers both sites, verifies that a rename reaches the peer, then cleans up the bucket and completes a removal. Temporary processes and disks are removed on exit.
 
+### Check a site service account rotation and its replays
+
+Use the same local-only setup with a RustFS binary that advertises `RotateSiteServiceAccount`. The case uses v3 to join the two sites and puts a loopback relay on the registered management route to site B.
+
+```bash
+python3 scripts/validation_replication/replication_behavior.py \
+  --module site --case site-replication.outage-recovery \
+  --site-outage-mode rotation-replay --rustfs-bin ./rustfs \
+  --run-id rotation-replay --evidence-dir ./artifacts/rotation-replay
+```
+
+The first v5 POST must return HTTP 200 and a completed rotation. Four concurrent replays with the original request ID and etag, plus a lookup by operation name, must return the same receipt. The site revision must change only once and the relay must see exactly one successful signed peer handoff. The case then checks both directions for matching object versions and bytes. See `cases/site-replication.outage-recovery/rotation-replay.json` for the result.
+
 ### Recover a queued bucket creation in order
 
 Use the same local-only setup as above. The `retry-order` mode adds an empty replacement site and a loopback relay on the management path. Allow about 11 minutes for a real retry cycle and an extra 30-second check for duplicates.

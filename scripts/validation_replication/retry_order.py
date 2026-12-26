@@ -39,6 +39,12 @@ class ManagementRelay(BaseHTTPRequestHandler):
             payload = response.read()
         url = urlsplit(self.path)
         operation = url.path.rsplit("/", 1)[-1]
+        if operation == "join" and (
+            url.path != "/minio/admin/v3/site-replication/peer/join"
+            or self.headers.get_content_type() != "application/octet-stream" or not body
+            or not self.headers.get("Authorization", "").startswith("AWS4-HMAC-SHA256 ")
+        ):
+            raise ValueError("unexpected site handoff")
         if operation == "bucket-ops":
             query = parse_qs(url.query)
             if query.get("bucket") != [server.bucket]:
@@ -69,7 +75,7 @@ class ManagementRelay(BaseHTTPRequestHandler):
 def relay(target, spare, bucket, port=0):
     with LocalRelay((HOST, port), ManagementRelay) as server:
         server.original = urlsplit(target.admin_endpoint).port
-        server.replacement = urlsplit(spare.admin_endpoint).port
+        server.replacement = urlsplit(spare.admin_endpoint).port if spare else None
         server.phase, server.bucket, server.events = "probe" if port else "setup", bucket, []
         worker = threading.Thread(target=server.serve_forever, args=(0.1,), daemon=True)
         worker.start()

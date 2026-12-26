@@ -129,6 +129,54 @@ class ReplicationContractTest(unittest.TestCase):
     def test_retry_order_requires_a_local_pair_and_a_replacement(self) -> None:
         self.check_local_outage_arguments("retry-order")
 
+    def test_rotation_replay_requires_a_disposable_local_pair(self) -> None:
+        self.check_local_outage_arguments("rotation-replay")
+
+    def test_rotation_keeps_the_first_failure_on_the_management_origin(self) -> None:
+        from scripts.validation_replication.rotation_replay import RotationReplay
+
+        with replication_behavior() as rb:
+            h = rb.ReplicationHarness.__new__(rb.ReplicationHarness)
+            h.args = types.SimpleNamespace(region="us-east-1")
+            h.site_a = rb.Site("a", "http://data-a", "access", "secret", "http://management-a")
+            h.site_b = rb.Site("b", "http://data-b", "access", "secret", "http://management-b")
+            with contextlib.closing(RotationReplay(h)) as case, mock.patch.object(rb.urllib.request, "build_opener") as opener:
+                response = opener.return_value.open.return_value.__enter__.return_value
+                response.status, response.headers = 403, {}
+                with self.assertRaisesRegex(AssertionError, "HTTP 403"):
+                    case.request("siteReplication:rotateServiceAccount", {"requestId": "same"})
+                opener.return_value.open.assert_called_once()
+                request = opener.return_value.open.call_args.args[0]
+                self.assertEqual(request.full_url, "http://management-a/rustfs/admin/v5/siteReplication:rotateServiceAccount")
+                self.assertEqual(request.get_method(), "POST")
+                self.assertTrue(request.get_header("Authorization").startswith("AWS4-HMAC-SHA256 "))
+
+    def test_rotation_requires_the_first_receipt_and_only_one_handoff(self) -> None:
+        from scripts.validation_replication.rotation_replay import check_handoff, check_receipt
+
+        expected = "operations/rotate-site-service-account-123"
+        receipt = {
+            "name": expected, "done": True, "metadata": {"state": "SUCCEEDED", "cancelable": False},
+            "response": {"state": "ROTATED"},
+        }
+        check_receipt(receipt, expected)
+        for invalid in (
+            dict(receipt, name="other"), dict(receipt, done=False), dict(receipt, error={"code": 403}),
+            dict(receipt, metadata={"state": "RUNNING", "cancelable": False}),
+            dict(receipt, metadata={"state": "SUCCEEDED", "cancelable": True}),
+            dict(receipt, response={"state": "PARTIAL"}),
+        ):
+            with self.subTest(invalid=invalid), self.assertRaises(AssertionError):
+                check_receipt(invalid, expected)
+        join = dict(method="PUT", operation="join", status=200, signed=True)
+        check_handoff([dict(join, method="GET", operation="metainfo"), join])
+        for events in (
+            [], [join, join], [dict(join, signed=False)], [dict(join, status=403)],
+            [dict(join, method="POST")], [join, {"error": "management relay failed"}],
+        ):
+            with self.subTest(events=events), self.assertRaises(AssertionError):
+                check_handoff(events)
+
     def check_local_outage_arguments(self, mode) -> None:
         argv = [
             "replication_behavior.py", "--module", "site", "--case", "site-replication.outage-recovery",

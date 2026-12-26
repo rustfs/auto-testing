@@ -40,7 +40,7 @@ from oracles import _site_endpoint_identity, classify_site_group_state, require_
 try:
     import boto3
     import botocore
-    from botocore.auth import SigV4Auth
+    from botocore.auth import S3SigV4Auth, SigV4Auth
     from botocore.awsrequest import AWSRequest
     from botocore.config import Config
     from botocore.credentials import Credentials
@@ -57,7 +57,7 @@ except ImportError as exc:  # pragma: no cover - dependency guidance
 
 
 ADMIN_PREFIX = "/rustfs/admin/v3"
-LOCAL_OUTAGE_MODES = ("missing-registration", "retry-order")
+LOCAL_OUTAGE_MODES = ("missing-registration", "retry-order", "rotation-replay")
 EXTRA_BUCKET_CASE_IDS = ("bucket-replication.delete-cancel-retry-convergence",)
 ALL_BUCKET_CASE_IDS = BUCKET_CASE_IDS + EXTRA_BUCKET_CASE_IDS
 INFRA_EXCEPTIONS = (ConnectTimeoutError, EndpointConnectionError, ReadTimeoutError)
@@ -440,7 +440,9 @@ class ReplicationHarness:
         timeout: float = 30,
         endpoint: str | None = None,
     ) -> tuple[int, dict[str, str], bytes]:
-        url = f"{endpoint or site.endpoint}{urllib.parse.quote(path, safe='/-._~')}"
+        # A v5 custom method uses a literal colon on the wire and in the signed path.
+        v5 = endpoint is not None and path.startswith("/rustfs/admin/v5/")
+        url = (endpoint or site.endpoint) + urllib.parse.quote(path, safe="/:" if v5 else "/")
         if query:
             url += f"?{query}"
         payload = body or b""
@@ -448,7 +450,8 @@ class ReplicationHarness:
         if content_type:
             headers["content-type"] = content_type
         request = AWSRequest(method=method, url=url, data=body, headers=headers)
-        SigV4Auth(Credentials(site.access_key, site.secret_key), "s3", self.args.region).add_auth(request)
+        signer = S3SigV4Auth if v5 else SigV4Auth
+        signer(Credentials(site.access_key, site.secret_key), "s3", self.args.region).add_auth(request)
         outgoing = urllib.request.Request(
             url,
             data=body,
@@ -3999,6 +4002,10 @@ class ReplicationHarness:
                     from retry_order import RetryOrder
 
                     self.local_registration = RetryOrder(self)
+                elif self.args.site_outage_mode == "rotation-replay":
+                    from rotation_replay import RotationReplay
+
+                    self.local_registration = RotationReplay(self)
                 else:
                     from registration_loss import RegistrationLoss
 
@@ -4089,7 +4096,7 @@ def parse_args() -> argparse.Namespace:
 
         configure(args, parser)
     elif args.rustfs_bin is not None:
-        parser.error("--rustfs-bin requires missing-registration or retry-order mode")
+        parser.error(f"--rustfs-bin requires one of: {', '.join(LOCAL_OUTAGE_MODES)}")
     if not args.endpoint_a or not args.endpoint_b or not args.access_key or not args.secret_key:
         parser.error("both endpoints and the administrator access/secret keys are required")
     endpoint_identities: list[tuple[str, int]] = []
