@@ -216,6 +216,19 @@ To exercise an in-flight change, use the same management-only case with two inde
 
 Return from restore after the first batch, with one pending replay and no further metadata PUT on either route. The case checks the deployment, revision increment and original target ARNs, then waits for the next replay to deliver the tags and clear the retry. Allow 660 seconds for restore and another 660 for replay. Flush the logs before the final check, which has 30 seconds. The bundled checker requires exactly one successful metadata PUT on the original route and at least two on the replacement for the versioned, tagged bucket. For other log formats, supply a command with the same checks and a nonzero exit code on failure. Omitting the check hook keeps the ordinary outage scenario unchanged.
 
+### Recover a missing management registration
+
+To reproduce a lost management registry, run the outage case with a local RustFS executable. Unset `RUSTFS_REPLICATION_ENDPOINT_A`, `RUSTFS_REPLICATION_ENDPOINT_B`, `RUSTFS_ACCESS_KEY` and `RUSTFS_SECRET_KEY` first. The mode requires only this case and rejects supplied endpoints, credentials and hooks.
+
+```bash
+python3 scripts/validation_replication/replication_behavior.py \
+  --module site --case site-replication.outage-recovery \
+  --site-outage-mode missing-registration --rustfs-bin ./rustfs \
+  --run-id registration-loss --evidence-dir ./artifacts/registration-loss
+```
+
+The case launches two single-disk sites on separate loopback data and management ports with temporary credentials. With the processes stopped, it moves the source registry aside inside its own temporary directory and leaves the required revisions intact. It checks a missing registry, a missing local entry and a restored but stale registry. Rename, sync, ILM and both removal APIs must return HTTP 412 without changing topology, revision floors or replication rules. A removal preview remains read-only. The case re-registers both sites, verifies that a rename reaches the peer, then cleans up the bucket and completes a removal. Temporary processes and disks are removed on exit.
+
 ## Site replication warp dual-write network partition
 
 Case `site-replication.warp-dual-write-partition` (`scripts/site_replication_warp_partition.py`) pairs two independent RustFS sites (for example, two single-node 4-disk hosts) in bidirectional site replication, runs `warp put` (`1KiB` objects, `--noclear`) continuously against site 1 for 10 minutes, severs inter-site connectivity after 1 minute while starting a 5-minute `warp put` against site 2, restores connectivity after 5 minutes, waits for both `warp` runs to finish, and polls until both sites converge with identical full `(key, size, ETag)` manifests and SHA-256 digests:

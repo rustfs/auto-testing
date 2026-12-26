@@ -17,10 +17,11 @@ HOST = "127.0.0.1"
 
 
 @contextmanager
-def local_rustfs(binary, credentials, root, env_overrides):
-    with socket.socket() as listener:
-        listener.bind((HOST, 0))
-        port = listener.getsockname()[1]
+def local_rustfs(binary, credentials, root, env_overrides, *, port=None):
+    if port is None:
+        with socket.socket() as listener:
+            listener.bind((HOST, 0))
+            port = listener.getsockname()[1]
     (root / "data").mkdir(exist_ok=True)
     env = {
         "PATH": os.environ.get("PATH", os.defpath),

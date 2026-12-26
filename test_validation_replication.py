@@ -41,6 +41,104 @@ class ReplicationContractTest(unittest.TestCase):
                 "site-replication.outage-recovery", "site-b-stop", '["whole-site-stop"]',
             )
 
+    def test_registration_loss_only_accepts_a_self_managed_local_pair(self) -> None:
+        argv = [
+            "replication_behavior.py", "--module", "site", "--case", "site-replication.outage-recovery",
+            "--site-outage-mode", "missing-registration", "--rustfs-bin", sys.executable,
+            "--run-id", "isolated", "--evidence-dir", "artifacts",
+        ]
+        with replication_behavior() as rb, mock.patch.dict(rb.os.environ, {}, clear=True):
+            with mock.patch.object(sys, "argv", argv):
+                args = rb.parse_args()
+            endpoints = {args.endpoint_a, args.endpoint_b, args.admin_endpoint_a, args.admin_endpoint_b}
+            self.assertEqual(len(endpoints), 4)
+            for endpoint in endpoints:
+                self.assertRegex(endpoint, r"^http://127\.0\.0\.1:[0-9]+$")
+            self.assertTrue(args.access_key and args.secret_key)
+            for options in (
+                ["--endpoint-a", "http://127.0.0.1:9000"], ["--admin-endpoint-b", "https://remote.test"],
+                ["--secret-key", "external"], ["--site-a-stop-hook", '["stop"]'],
+                ["--management-restore-hook", '["restore"]'], ["--case", "site-replication.peer-edit"],
+                ["--site-outage-mode", "whole-site"], ["--rustfs-bin", "not-a-rustfs-binary"],
+            ):
+                with self.subTest(options=options), mock.patch.object(sys, "argv", [*argv, *options]), \
+                        mock.patch.object(sys, "stderr"), self.assertRaises(SystemExit):
+                    rb.parse_args()
+            with mock.patch.dict(rb.os.environ, {"RUSTFS_ACCESS_KEY": "external"}), \
+                    mock.patch.object(sys, "argv", argv), mock.patch.object(sys, "stderr"), self.assertRaises(SystemExit):
+                rb.parse_args()
+
+    def test_registration_loss_only_moves_a_stopped_private_registry(self) -> None:
+        from scripts.validation_replication.registration_loss import RegistrationLoss
+
+        harness = mock.Mock(site_a=types.SimpleNamespace(id="site-a"), site_b=types.SimpleNamespace(id="site-b"))
+        pair = RegistrationLoss(harness)
+        self.addCleanup(pair.close)
+        directory = pair.config(harness.site_a)
+        table = directory / "admin-endpoints.json"
+        floor = directory / "admin-required-revisions.json/xl.meta"
+        floor.parent.mkdir(parents=True)
+        floor.write_bytes(b"floor")
+        with tempfile.TemporaryDirectory() as external:
+            marker = Path(external) / "xl.meta"
+            marker.write_bytes(b"external")
+            table.symlink_to(external, target_is_directory=True)
+            with self.assertRaises(RuntimeError):
+                pair.switch_table()
+            self.assertEqual(marker.read_bytes(), b"external")
+            self.assertTrue(table.is_symlink())
+            table.unlink()
+        table.mkdir()
+        (table / "xl.meta").write_bytes(b"original")
+        pair.instances.callback(lambda: self.assertTrue(table.is_dir(), "stop before moving the registry"))
+        pair.start = mock.Mock()
+        pair.switch_table()
+        self.assertFalse(table.exists())
+        table.mkdir()
+        (table / "xl.meta").write_bytes(b"later")
+        pair.switch_table(restore_old=True)
+        self.assertEqual((table / "xl.meta").read_bytes(), b"original")
+        self.assertEqual(floor.read_bytes(), b"floor")
+        self.assertEqual(pair.start.call_count, 2)
+
+    def test_registration_loss_rejects_false_success_and_write_before_error(self) -> None:
+        from scripts.validation_replication.registration_loss import RegistrationLoss
+
+        harness = mock.Mock(
+            site_a=types.SimpleNamespace(id="site-a"),
+            site_b=types.SimpleNamespace(id="site-b", endpoint="http://127.0.0.1:9200"),
+        )
+        harness.site_peer.return_value = {"deploymentID": "target", "name": "other"}
+        pair = RegistrationLoss(harness)
+        self.addCleanup(pair.close)
+        pair.deployments = {"site-a": "source", "site-b": "target"}
+        missing = (412, {}, b"missing or stale")
+        plan = (200, {}, b'{"status":"planned","removedDeploymentIds":["target"],"operationId":"id","preflightToken":"proof"}')
+        baseline = {"site-a": {"peers": [], "state": "initial"}}
+        for scenario in ("normal", "wrote-first", "wrong-error", "remove-succeeded", "changed-preview"):
+            with self.subTest(scenario=scenario):
+                writes = [missing] * 5
+                snapshots = [baseline] * 7
+                if scenario == "wrote-first":
+                    snapshots[2] = {"site-a": {"peers": [], "state": "changed"}}
+                if scenario == "wrong-error":
+                    writes[1] = (412, {}, b"incorrect preflight")
+                if scenario == "remove-succeeded":
+                    writes[-1] = (200, {}, b"success")
+                if scenario == "changed-preview":
+                    snapshots[1] = {}
+                pair.snapshot = mock.Mock(side_effect=snapshots)
+                harness.admin_request = mock.Mock(side_effect=[missing, missing, plan, *writes])
+                if scenario != "normal":
+                    with self.assertRaises(AssertionError):
+                        pair.check_rejections("missing", "bucket")
+                    continue
+                result = pair.check_rejections("missing", "bucket")
+                self.assertEqual(result, {action: 412 for action in ("rename", "sync", "ilm", "remove", "execute")})
+                self.assertEqual(harness.admin_request.call_args.kwargs["payload"], {
+                    "mode": "execute", "sites": ["other"], "operationId": "id", "preflightToken": "proof",
+                })
+
     def test_site_management_outage_uses_exact_versions_and_restores_on_failure(self) -> None:
         import io
         import urllib.error
