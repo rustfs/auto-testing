@@ -18,12 +18,14 @@ from urllib.parse import quote
 import uuid
 
 try:
+    from .endpoints import admin_endpoints
     from .heal_probe import Probe, canonical, compare_inventories, payload, require, save
     from .heal_workload import Recorder, seed, verify_seed
     from .healthy import BASE_OPTIONS, Fleet, physical_content, validate_topology
     from .inspector import verify as verify_inspector
     from .matrix import select
 except ImportError:
+    from endpoints import admin_endpoints
     from heal_probe import Probe, canonical, compare_inventories, payload, require, save
     from heal_workload import Recorder, seed, verify_seed
     from healthy import BASE_OPTIONS, Fleet, physical_content, validate_topology
@@ -499,7 +501,7 @@ def run_task(probe, fleet, target, mode, active, *, status_endpoints=(), option_
     convergence_deadline = time.monotonic() + 30
     for endpoint in status_endpoints:
         remote_probe = Probe(probe.binding, endpoint)
-        require(remote_probe.endpoint != probe.endpoint, "peer status must query another actual endpoint")
+        require(remote_probe.admin_endpoint != probe.admin_endpoint, "peer status must query another actual endpoint")
         while True:
             observed = fleet.record("cross-node-control", remote_probe.admin(path, [("clientToken", token)], b""))
             require(observed.get("httpStatus") == 200 and isinstance(observed.get("response"), dict),
@@ -667,7 +669,8 @@ def run_topology(args, topology, nodes, *, fixture="DB"):
         cross_node = args.case_id == "heal.admin-token-cross-node-status"
         if cross_node:
             fleet.record("cross-node-binding", {"coordinator": "node1", "peer": "node2", "stableEndpoint": "node3",
-                "endpoints": binding["endpoints"], "stableEndpointKind": "fixed current auto-testing node address",
+                "endpoints": binding["endpoints"], "adminEndpoints": admin_endpoints(binding),
+                "stableEndpointKind": "fixed current auto-testing node address",
                 "faultTargetExcludesCoordinator": True})
         dry_run = args.case_id == "heal.admin-dry-run"
         conditions = args.case_id == "heal.range-head-and-conditions"

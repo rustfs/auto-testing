@@ -102,6 +102,32 @@ def endpoint_url(value):
     return parse.urlunsplit((url.scheme, url.netloc, "", "", ""))
 
 
+def paired_endpoints(endpoints, admin_endpoints, environment):
+    """Match optional node IDs, preserving positional lists from older runners."""
+    def indexed(values):
+        result = {}
+        for i, value in enumerate(values):
+            match = re.fullmatch(r"([a-zA-Z0-9_-]+)=(.*)", value) if isinstance(value, str) else None
+            node, url = match.groups() if match else (i, value)
+            if node in result:
+                raise ValueError("duplicate endpoint node ID")
+            result[node] = endpoint_url(url)
+        return result
+
+    data, management = indexed(endpoints), indexed(admin_endpoints)
+    if len(data) == 1 and not management:
+        fallback = environment.get("RUSTFS_USAGE_ADMIN_ENDPOINT") or environment.get("RUSTFS_ADMIN_ENDPOINT")
+        if fallback:
+            management[next(iter(data))] = endpoint_url(fallback)
+    if management and management.keys() != data.keys():
+        raise ValueError("provide one Admin endpoint per S3 node ID")
+    if len({url.lower() for url in management.values()}) != len(management):
+        raise ValueError("each node requires a distinct Admin endpoint")
+    if any(url.lower() == data[other].lower() for node, url in management.items() for other in data if other != node):
+        raise ValueError("Admin endpoint belongs to another S3 node")
+    return list(data.values()), [management[node] for node in data] if management else list(data.values())
+
+
 class NoSignedRedirects(request.HTTPRedirectHandler):
     def redirect_request(self, req, fp, code, msg, headers, newurl):
         # A signature authorizes only the admitted origin and request path.
@@ -112,13 +138,12 @@ class NoSignedRedirects(request.HTTPRedirectHandler):
 class Client:
     def __init__(self, endpoints, admin_endpoints, evidence, *, aws_bin="aws", timeout=30,
                  region="us-east-1", environment=None):
-        self.endpoints = [endpoint_url(value) for value in endpoints]
-        self.admin_endpoints = [endpoint_url(value) for value in admin_endpoints] or self.endpoints
+        self.environment = dict(os.environ if environment is None else environment)
+        self.endpoints, self.admin_endpoints = paired_endpoints(endpoints, admin_endpoints, self.environment)
         self.evidence = evidence
         self.aws_bin = aws_bin
         self.timeout = timeout
         self.region = region
-        self.environment = dict(os.environ if environment is None else environment)
         self.access = self.environment.get("RUSTFS_ACCESS_KEY") or self.environment.get("AWS_ACCESS_KEY_ID")
         self.secret = self.environment.get("RUSTFS_SECRET_KEY") or self.environment.get("AWS_SECRET_ACCESS_KEY")
         self.session = self.environment.get("AWS_SESSION_TOKEN")

@@ -172,6 +172,25 @@ class FakeClient:
 
 
 class ValueContractTests(unittest.TestCase):
+    def test_topology_uses_explicit_management_then_environment_then_s3(self):
+        from scripts import validation_topology as topology
+        data = "http://data.invalid:9100"
+        admin = "https://admin.invalid:9443"
+        override = "https://override.invalid:9543"
+        for environment, extra, expected in (({}, [], data), ({"RUSTFS_ADMIN_ENDPOINT": admin}, [], admin),
+                                                ({"RUSTFS_ADMIN_ENDPOINT": admin}, ["--admin-endpoint", override], override)):
+            with self.subTest(expected=expected), tempfile.TemporaryDirectory() as directory, patch.dict(os.environ, environment, clear=True):
+                out = Path(directory) / "topology.json"
+                argv = ["topology", "--endpoint", data, "--case-id", "s3.basic-object-round-trip",
+                        "--binary-sha256", "a" * 64, "--output", str(out), *extra]
+                with patch.object(sys, "argv", argv), patch.object(topology, "Client") as client:
+                    client.return_value.admin.return_value = {"servers": [{"endpoint": "data.invalid:9100",
+                        "drives": [{"state": "ok", "path": "/data"}]}]}
+                    self.assertEqual(topology.main(), 0)
+                    self.assertEqual(client.call_args.args[:2], ([data], [expected]))
+                    client.return_value.admin.assert_called_once_with("/rustfs/admin/v3/info")
+                self.assertEqual(json.loads(out.read_text())["endpoint"], data)
+
     def test_cycle_tracker_requires_monotonic_cycle_and_stable_epoch(self):
         tracker = CycleTracker()
         first = tracker.observe({"scanner_cycle": 4, "scanner_epoch": 1}, 0)
@@ -249,6 +268,24 @@ class ValueContractTests(unittest.TestCase):
         cert["certified_at"]["nanos_since_epoch"] = 10**9
         with self.assertRaises(ProbeError):
             bucket_view(snapshot({"usage_value_state": "certified", "usage_certification": cert}), "bucket")
+
+    def test_admin_defaults_are_scoped_and_explicit_nodes_are_matched_by_id(self):
+        env = {"RUSTFS_ACCESS_KEY": "test-access", "RUSTFS_SECRET_KEY": "test-secret",
+               "RUSTFS_ADMIN_ENDPOINT": "https://one.invalid:9443/"}
+        data = ["http://a.invalid:9100", "http://b.invalid:9100"]
+        admin = ["http://a.invalid:9270", "http://b.invalid:9290"]
+        self.assertEqual(Client(data[:1], [], None, environment=env).admin_endpoints, ["https://one.invalid:9443"])
+        env["RUSTFS_USAGE_ADMIN_ENDPOINT"] = admin[0]
+        self.assertEqual(Client(data[:1], [], None, environment=env).admin_endpoints, admin[:1])
+        self.assertEqual(Client(data, [], None, environment=env).admin_endpoints, data)
+        self.assertEqual(Client(data, admin, None, environment=env).admin_endpoints, admin)
+        named = ["one=" + data[0], "two=" + data[1]]
+        paired = Client(named, ["two=" + admin[1], "one=" + admin[0]], None, environment=env)
+        self.assertEqual((paired.endpoints, paired.admin_endpoints), (data, admin))
+        for invalid in ([admin[0]], [admin[0]] * 2, ["one=" + admin[0], "three=" + admin[1]],
+                        ["one=" + admin[0], "one=" + admin[1]]):
+            with self.subTest(invalid=invalid), self.assertRaises(ValueError):
+                Client(named, invalid, None, environment=env)
 
     def test_endpoint_rejects_embedded_secrets_and_non_origins(self):
         for bad in ("http://user:pass@host", "file:///etc/passwd", "http://host/path", "http://host?token=a",

@@ -17,14 +17,16 @@ import subprocess
 import sys
 import time
 from urllib import request
-from urllib.parse import quote
+from urllib.parse import quote, urlsplit
 import xml.etree.ElementTree as ET
 
 try:
+    from .endpoints import fleet_admin_endpoints
     from .heal_probe import Probe, canonical, compare_inventories, require, save
     from .heal_workload import Recorder, seed, verify_seed
     from .inspector import verify as verify_inspector
 except ImportError:
+    from endpoints import fleet_admin_endpoints
     from heal_probe import Probe, canonical, compare_inventories, require, save
     from heal_workload import Recorder, seed, verify_seed
     from inspector import verify as verify_inspector
@@ -149,6 +151,7 @@ class Fleet:
         require(runtime_profile in {"lock-timeout", "lock-successor", "frozen-race-legacy", "outcome-legacy", "outcome-grace", "queue-pressure", "orphan-preserve", "orphan-before", "orphan-after", "manual", "authority-split", "multi-pool", "bounded-capacity", "journal-bounded", "lock-quorum", "offline-replay", "durable-mrf", "mrf-crash", "flapping", "read-repair", "scanner", "disabled", "overlap", "root-restart", "stale-rejoin", "replacement", "schema-refusal", "scope-isolation", "incarnation-checkpoint", "incarnation-mrf"}, "unsupported Heal runtime profile")
         require(resource_profile in {"standard", "cursor", "full-restart"}, "unsupported Heal resource profile")
         self.nodes, self.evidence, self.run_id = nodes, evidence, run_id
+        self.admin_endpoints = fleet_admin_endpoints(len(nodes))
         self.tool_directory = tool_directory
         self.runtime_profile = runtime_profile
         self.require_replacement_admission = bool(require_replacement_admission)
@@ -335,7 +338,9 @@ class Fleet:
             "precondition": "reserve verifies the candidate copy on every peer before any service starts",
             "newFixtureWrites": "protected independent shard commitments",
             "legacyDefaultResult": "retained separately; unknown is never a successful positive receipt"})
-        for node in self.nodes:
+        if self.admin_endpoints:
+            self.record("management-binding", self.admin_endpoints)
+        for index, node in enumerate(self.nodes, 1):
             # Reserve may partially mutate before an SSH failure. Preserve its
             # namespace unless the root-owned marker proves safe finalization.
             self.reserved.append(node)
@@ -344,7 +349,8 @@ class Fleet:
             value = self.remote(node, "reserve", hostname=checked[node]["hostname"], mounts=checked[node]["mounts"],
                                 binarySha256=binary_sha, bucket=bucket, volumes=volumes, access=access, secret=secret,
                                 inspectorSha256=inspector_sha, runtimeProfile=self.node_runtime_profiles.get(node, self.runtime_profile),
-                                resourceProfile=self.resource_profile)
+                                resourceProfile=self.resource_profile,
+                                adminPort=urlsplit(self.admin_endpoints[f"node{index}"]).port if self.admin_endpoints else None)
             self.record("reserved", {"node": node, **value})
             if self.tool_directory:
                 tool = self.tool_directory / "heal-meta-inspect"

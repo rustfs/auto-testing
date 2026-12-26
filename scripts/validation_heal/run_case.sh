@@ -15,6 +15,7 @@ while [ "$#" -gt 0 ]; do
     --validation-case) case_id="$2"; shift 2 ;;
     --candidate-manifest) candidate="$2"; shift 2 ;;
     --testing-commit) testing_commit="$2"; shift 2 ;;
+    --admin-endpoints) export RUSTFS_HEAL_ADMIN_ENDPOINTS="$2"; shift 2 ;;
     --validation-artifacts-dir) artifacts="$2"; shift 2 ;;
     --dry-run) DRY_RUN=1; shift ;;
     -y|--yes) shift ;;
@@ -80,6 +81,9 @@ if [ "${environment_gate}" -eq 1 ]; then
 fi
 [ "${#NODES[@]}" -ge 4 ] || die "H1/H2 requires four current auto-testing Heal nodes"
 NODES=("${NODES[0]}" "${NODES[1]}" "${NODES[2]}" "${NODES[3]}")
+if [ -n "${RUSTFS_HEAL_ADMIN_ENDPOINTS:-}" ]; then
+  python3 -B "${ROOT}/scripts/validation_heal/endpoints.py" "${#NODES[@]}"
+fi
 if [ "${DRY_RUN}" -eq 1 ]; then
   log "${case_id}: current Heal nodes ${NODES[*]}, immutable deb install, run-owned H1/H2 service and four roots per node"
   log "Source branches, ACK ledger, candidate-bound physical evidence, exact task outcomes, full S3 verification and cleanup"

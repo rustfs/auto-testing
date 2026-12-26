@@ -19,7 +19,12 @@ import time
 import uuid
 from urllib import request
 from urllib.error import HTTPError
-from urllib.parse import unquote, urlencode, urlsplit
+from urllib.parse import unquote, urlencode
+
+if __package__:
+    from .endpoints import admin_endpoints, origin
+else:
+    from endpoints import admin_endpoints, origin
 
 
 MAX_BODY = 64 * 1024**2
@@ -119,12 +124,8 @@ def validate_binding(binding: dict, now: datetime | None = None) -> None:
     require(bool(endpoints) and binding.get("defaultEndpoint") in endpoints, "missing endpoint binding")
     for name, endpoint in endpoints.items():
         require(bool(re.fullmatch(r"[a-zA-Z0-9_-]+", name)), "invalid endpoint name")
-        parsed = urlsplit(endpoint)
-        require(parsed.scheme in {"http", "https"} and parsed.hostname is not None
-                and parsed.username is None and parsed.password is None and not parsed.query
-                and not parsed.fragment and parsed.path in {"", "/"}, "invalid endpoint URL")
-        require(parsed.port is not None and 1024 <= parsed.port <= 65535,
-                "an explicitly allocated test port is required")
+        origin(endpoint)
+    admin_endpoints(binding)
     for name in ("candidateCommit", "harnessCommit"):
         require(bool(re.fullmatch(r"[0-9a-f]{40}", binding.get(name, ""))), f"missing pinned {name}")
     for name in ("candidatePackageSha256", "candidateBinarySha256", "rcBinarySha256"):
@@ -178,6 +179,7 @@ class Probe:
         self.endpoint_name = endpoint or binding["defaultEndpoint"]
         require(self.endpoint_name in binding["endpoints"], "endpoint is not bound")
         self.endpoint = binding["endpoints"][self.endpoint_name].rstrip("/")
+        self.admin_endpoint = admin_endpoints(binding)[self.endpoint_name].rstrip("/")
         require(credential_pair is None or isinstance(credential_pair, tuple) and len(credential_pair) == 2
                 and all(isinstance(value, str) and value for value in credential_pair), "invalid in-memory principal credentials")
         self.credential_pair = credential_pair
@@ -301,7 +303,7 @@ class Probe:
             suffix = path.removeprefix("/rustfs/admin/v3/heal/")
             if path.startswith("/rustfs/admin/v3/heal/") and suffix:
                 bucket_allowed(self.binding, unquote(suffix.split("/", 1)[0]))
-            url = self.endpoint + path + ("?" + urlencode(query) if query else "")
+            url = self.admin_endpoint + path + ("?" + urlencode(query) if query else "")
             headers = {"Content-Type": "application/json", "x-amz-content-sha256": hashlib.sha256(body).hexdigest()}
         with observation_phase(observation, 'signing'):
             require(auth in {"signed", "anonymous", "bad-signature", "expired-signature"}, "unsupported Admin auth mode")

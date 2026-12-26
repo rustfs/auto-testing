@@ -646,6 +646,11 @@ def reserve(request):
     listeners = command("ss", "-H", "-lnt").stdout
     require(not any(len(parts := line.split()) >= 4 and parts[3].endswith(":9000")
                     for line in listeners.splitlines()), "port 9000 remains occupied")
+    admin_port = request.get("adminPort")
+    if admin_port is not None:
+        require(type(admin_port) is int and 1024 <= admin_port <= 65535, "invalid Heal Admin port")
+        require(admin_port == 9000 or not any(len(parts := line.split()) >= 4 and parts[3].endswith(f":{admin_port}")
+                      for line in listeners.splitlines()), "Heal Admin port remains occupied")
     binary_sha = digest(Path("/usr/bin/rustfs"))
     require(binary_sha == request["binarySha256"], "installed candidate binary differs")
     for name in ("access", "secret"):
@@ -689,6 +694,8 @@ def reserve(request):
     config = {**background, "RUSTFS_ACCESS_KEY": request["access"], "RUSTFS_SECRET_KEY": request["secret"],
               "RUSTFS_ADDRESS": ":9000", "RUSTFS_CONSOLE_ENABLE": "false",
               "RUSTFS_HEAL_TASK_TIMEOUT_SECS": "300"}
+    if admin_port is not None and admin_port != 9000:
+        config.update(RUSTFS_CONSOLE_ADDRESS=f":{admin_port}", RUSTFS_ADMIN_LEGACY_ON_S3="false")
     env_file = state / "service.env"
     descriptor = os.open(env_file, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
     with os.fdopen(descriptor, "w") as stream:

@@ -16,7 +16,7 @@ import sys
 import time
 from uuid import UUID
 
-from .client import Client, Evidence, ProbeError, bucket_view, endpoint_url, integer, run_command, sha256, utc_now
+from .client import Client, Evidence, ProbeError, bucket_view, integer, paired_endpoints, run_command, sha256, utc_now
 from .contracts import CASES, assertion_id, select_cases
 from .cycle import CycleTracker
 from . import helm_checkpoint
@@ -734,8 +734,8 @@ def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--cases", default="blackbox", help="blackbox, all, USAGE-NN or canonical IDs, comma-separated")
     parser.add_argument("--validation-case", help="one canonical validation ID")
-    parser.add_argument("--endpoint", action="append", default=[])
-    parser.add_argument("--admin-endpoint", action="append", default=[])
+    parser.add_argument("--endpoint", action="append", default=[], help="S3 URL or node=URL; repeat per node")
+    parser.add_argument("--admin-endpoint", action="append", default=[], help="Admin URL or matching node=URL; repeat per node")
     parser.add_argument("--helm-chart", type=Path, default=os.environ.get("RUSTFS_USAGE_HELM_CHART"), help="Packaged RustFS chart for USAGE-22")
     parser.add_argument("--kube-context", default=os.environ.get("RUSTFS_USAGE_KUBE_CONTEXT"), help="Disposable Kubernetes context for USAGE-22")
     parser.add_argument("--artifacts-dir", "--validation-artifacts-dir", dest="artifacts", type=Path, required=True)
@@ -758,10 +758,8 @@ def main(argv=None):
     parser.add_argument("-y", "--yes", action="store_true", help="accepted for the canonical runner; no node changes are performed")
     args = parser.parse_args(argv)
     args.endpoints = args.endpoint or ([os.environ["RUSTFS_USAGE_ENDPOINT"]] if os.environ.get("RUSTFS_USAGE_ENDPOINT") else [])
-    args.admin_endpoints = args.admin_endpoint or ([os.environ["RUSTFS_USAGE_ADMIN_ENDPOINT"]] if os.environ.get("RUSTFS_USAGE_ADMIN_ENDPOINT") else [])
     try:
-        args.endpoints = [endpoint_url(value) for value in args.endpoints]
-        args.admin_endpoints = [endpoint_url(value) for value in args.admin_endpoints]
+        args.endpoints, args.admin_endpoints = paired_endpoints(args.endpoints, args.admin_endpoint, os.environ)
         selected = select_cases(args.validation_case or args.cases)
         require(all(math.isfinite(value) and value > 0 for value in (args.request_timeout, args.convergence_timeout, args.native_timeout,
                                            args.poll_interval, args.freshness_samples)), "Timeouts and sample counts must be positive", "INFRA_ERROR")

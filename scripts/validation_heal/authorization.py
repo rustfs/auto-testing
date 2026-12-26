@@ -71,7 +71,7 @@ def iam_exchange(probe, fleet, operation, user, *, secret=None, policy=None, doc
     require(operation in routes and (policy is None or policy.startswith("rvheal") and policy.isalnum()), "invalid owned IAM operation")
     method, route, query, body = routes[operation]
     raw = json.dumps(body).encode() if body is not None else b""
-    url = probe.endpoint + "/rustfs/admin/v3/" + route + ("?" + urlencode(query) if query else "")
+    url = probe.admin_endpoint + "/rustfs/admin/v3/" + route + ("?" + urlencode(query) if query else "")
     outgoing = AWSRequest(method=method, url=url, data=raw,
         headers={"Content-Type": "application/json", "x-amz-content-sha256": "UNSIGNED-PAYLOAD"})
     outgoing.context["payload_signing_enabled"] = False

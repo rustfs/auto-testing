@@ -62,9 +62,10 @@ PACKAGES_DIR="/home/rustfs/packages"
 PACKAGE_FILE="rustfs.deb"
 PACKAGE_SHA256="${PACKAGE_SHA256:-}"
 
-# Admin API endpoint and credentials (SigV4-signed requests, no rc needed).
+# S3 and optional management origins share SigV4 credentials.
 # RUSTFS_RC_ENDPOINT is honoured as a fallback for existing setups.
 API_ENDPOINT="${RUSTFS_API_ENDPOINT:-${RUSTFS_RC_ENDPOINT:-http://rustfs-node1:9000}}"
+ADMIN_ENDPOINT="${RUSTFS_ADMIN_ENDPOINT:-}"
 ACCESS_KEY="${RUSTFS_ACCESS_KEY:-rustfs@test}"
 SECRET_KEY="${RUSTFS_SECRET_KEY:-rustfs@test}"
 SIGV4_REGION="us-east-1"
@@ -278,6 +279,16 @@ canonical_query() {
 # Issue an admin API request. Prints the response body on stdout and writes the
 # HTTP status (000 on transport failure) to ${ADMIN_API_CODE_FILE}.
 admin_api() {
+  signed_api "${ADMIN_ENDPOINT:-${API_ENDPOINT}}" "$@"
+}
+
+s3_api() {
+  signed_api "${API_ENDPOINT}" "$@"
+}
+
+signed_api() {
+  local endpoint="${1%/}"
+  shift
   # $1: method, $2: path, $3: query string, $4: optional JSON body,
   # $5: "discard" to skip body capture (only the status code matters)
   local method="$1" path="$2" query="$3" body="${4:-}" discard="${5:-}"
@@ -287,13 +298,12 @@ admin_api() {
   local url tmp code
 
   if [ "${DRY_RUN}" -eq 1 ]; then
-    log "DRY-RUN: admin API ${method} ${API_ENDPOINT}${path}${query:+?${query}}"
+    log "DRY-RUN: ${method} ${endpoint}${path}${query:+?${query}}"
     printf '200' > "${ADMIN_API_CODE_FILE}"
     return 0
   fi
 
-  host_port="${API_ENDPOINT#*://}"
-  host_port="${host_port%%/*}"
+  host_port="${endpoint#*://}"
 
   amz_date="$(date -u +%Y%m%dT%H%M%SZ)"
   date_stamp="${amz_date:0:8}"
@@ -324,7 +334,7 @@ $(sha256_hex "${canonical_request}")"
   signature="$(hmac_sha256_hex "${k_signing}" "${string_to_sign}")"
   auth="AWS4-HMAC-SHA256 Credential=${ACCESS_KEY}/${scope}, SignedHeaders=${signed_headers}, Signature=${signature}"
 
-  url="http://${host_port}${path}${query:+?${query}}"
+  url="${endpoint}${path}${query:+?${query}}"
   tmp="$(mktemp)"
   local curl_body=()
   if [ -n "${body}" ]; then
@@ -642,7 +652,7 @@ verify_object_checksum() {
 
   host_port="${API_ENDPOINT#*://}"
   host_port="${host_port%%/*}"
-  url="http://${host_port}/${bucket}/${key}"
+  url="${API_ENDPOINT%/}/${bucket}/${key}"
   head_hdr="$(mktemp)"
   get_hdr="$(mktemp)"
   body_file="$(mktemp)"
@@ -770,7 +780,7 @@ verify_data_readable() {
     log "DRY-RUN: S3 read-back integrity verification of ${WARP_BUCKET}"
     return 0
   fi
-  list="$(admin_api GET "/${WARP_BUCKET}" "list-type=2&max-keys=1000")"
+  list="$(s3_api GET "/${WARP_BUCKET}" "list-type=2&max-keys=1000")"
   code="$(admin_api_code)"
   if [ "${code}" != "200" ]; then
     printf '\033[1;31m[ERROR]\033[0m bucket list failed (HTTP %s): %s\n' "${code}" "${list}" >&2
@@ -801,7 +811,7 @@ verify_pools() {
   local expected="$1"
   local body code count nonactive
   local attempt=0 max_attempts="${RUSTFS_VERIFY_POOLS_ATTEMPTS:-48}"
-  log "verifying pools via admin API (expect at least ${expected} active): GET ${API_ENDPOINT}/rustfs/admin/v3/pools/list"
+  log "verifying pools via admin API (expect at least ${expected} active): GET ${ADMIN_ENDPOINT:-${API_ENDPOINT}}/rustfs/admin/v3/pools/list"
   if [ "${DRY_RUN}" -eq 1 ]; then return 0; fi
   while :; do
     attempt=$((attempt + 1))
@@ -842,7 +852,7 @@ wait_s3_ready() {
   log "waiting for authenticated S3 readiness (GET ${API_ENDPOINT}/, timeout=${timeout}s)"
   if [ "${DRY_RUN}" -eq 1 ]; then return 0; fi
   while :; do
-    body="$(admin_api GET "/" "")"
+    body="$(s3_api GET "/" "")"
     code="$(admin_api_code)"
     if [ "${code}" = "200" ]; then
       log "authenticated S3 endpoint ready (${API_ENDPOINT})"
@@ -876,7 +886,7 @@ preflight() {
         || die "cannot SSH to ${node}"
       log "${node}: SSH OK"
     done
-    log "admin API connectivity: GET ${API_ENDPOINT}/rustfs/admin/v3/pools/list"
+    log "admin API connectivity: GET ${ADMIN_ENDPOINT:-${API_ENDPOINT}}/rustfs/admin/v3/pools/list"
     local body code
     body="$(admin_api GET /rustfs/admin/v3/pools/list "")"
     code="$(admin_api_code)"
@@ -892,7 +902,7 @@ preflight() {
         printf '\033[1;31m[ERROR]\033[0m admin API check failed (HTTP %s) while ${RUSTFS_SERVICE} is active on %s\n' \
           "${code}" "${NODES[0]}" >&2
         printf '%s\n' "${body}" >&2
-        die "cannot reach the admin API at ${API_ENDPOINT} with the configured credentials"
+        die "cannot reach the admin API at ${ADMIN_ENDPOINT:-${API_ENDPOINT}} with the configured credentials"
       fi
       printf '\033[1;33m[WARN]\033[0m admin API not reachable (HTTP %s) — ${RUSTFS_SERVICE} is not active on %s; the test will start the cluster and verify the API in step 3\n' \
         "${code}" "${NODES[0]}" >&2
@@ -1125,9 +1135,9 @@ mrf_write_degraded_fixture() (
 )
 
 mrf_responsibility() {
-  AWS_ACCESS_KEY_ID="$ACCESS_KEY" AWS_SECRET_ACCESS_KEY="$SECRET_KEY" AWS_SESSION_TOKEN= AWS_DEFAULT_REGION="$SIGV4_REGION" \
+  AWS_ACCESS_KEY_ID="$ACCESS_KEY" AWS_SECRET_ACCESS_KEY="$SECRET_KEY" AWS_SESSION_TOKEN="" AWS_DEFAULT_REGION="$SIGV4_REGION" \
     python3 "$SCRIPT_DIR/scripts/heal_mrf_responsibility.py" "$1" \
-    --endpoint "${API_ENDPOINT%/}" --bucket "$MRF_BUCKET" --object "$MRF_OBJECT" \
+    --endpoint "${ADMIN_ENDPOINT:-${API_ENDPOINT}}" --bucket "$MRF_BUCKET" --object "$MRF_OBJECT" \
     --expected-nodes "${#NODES[@]}" --timeout-seconds "$MRF_WAIT_SECONDS" \
     --identity-file "$MRF_FIXTURE_DIR/identity.json"
 }
@@ -1521,7 +1531,10 @@ Options:
   --reset                    Reset all nodes (stop services, wipe data dirs + config). Destructive!
   --ssh-user USER            SSH user for the nodes (default azureuser)
   --ssh-port PORT            SSH port for the nodes (default 22)
-  --endpoint URL             Cluster admin API endpoint, e.g. http://rustfs-node1:9000 (default from config)
+  --endpoint URL             S3 endpoint, e.g. http://rustfs-node1:9000 (default from config)
+  --admin-endpoint URL       Management origin (RUSTFS_ADMIN_ENDPOINT, defaults to S3)
+  --admin-endpoints LIST     Space-separated nodeN=URL pairs (RUSTFS_HEAL_ADMIN_ENDPOINTS)
+                             matched to RUSTFS_NODE_ENDPOINTS in NODES order
   --rc-endpoint URL          Deprecated alias for --endpoint
   --stop-node-gb N           Stop the outage node when surviving nodes reach N GiB (default 15)
   --warp-stop-gb N           Stop warp when surviving nodes reach N GiB (default 40)
@@ -1623,6 +1636,8 @@ main() {
       --ssh-user) SSH_USER="$1"; shift ;;
       --ssh-port) SSH_PORT="$1"; shift ;;
       --endpoint) API_ENDPOINT="$1"; shift ;;
+      --admin-endpoint) ADMIN_ENDPOINT="$1"; shift ;;
+      --admin-endpoints) export RUSTFS_HEAL_ADMIN_ENDPOINTS="$1"; shift ;;
       --rc-endpoint) API_ENDPOINT="$1"; shift ;;
       --stop-node-gb) STOP_NODE_AT_GB="$1"; shift ;;
       --warp-stop-gb) WARP_STOP_AT_GB="$1"; shift ;;
@@ -1641,6 +1656,8 @@ main() {
     esac
   done
   trap 'rm -f "${ADMIN_API_CODE_FILE}"' EXIT
+  ADMIN_ENDPOINT="$(python3 -B "${SCRIPT_DIR}/scripts/validation_heal/endpoints.py" \
+    "${API_ENDPOINT}" "${ADMIN_ENDPOINT}" "${#NODES[@]}")" || die "invalid Heal endpoint binding"
   # Attribute failures to the running step in the report (see on_step_err).
   trap on_step_err ERR
   if [ -n "${LOG_FILE}" ]; then

@@ -20,6 +20,7 @@ from urllib import request
 from urllib.error import URLError
 
 try:
+    from .endpoints import admin_endpoints
     from .heal_probe import Probe, NoRedirect, require, save, compare_inventories
     from .heal_workload import Recorder, seed, verify_seed
     from .healthy import Fleet, physical_content, validate_topology
@@ -27,6 +28,7 @@ try:
     from .matrix import select
     from .shards import SIZES
 except ImportError:
+    from endpoints import admin_endpoints
     from heal_probe import Probe, NoRedirect, require, save, compare_inventories
     from heal_workload import Recorder, seed, verify_seed
     from healthy import Fleet, physical_content, validate_topology
@@ -112,13 +114,16 @@ class Cli:
         root = Path(self.folder.name)
         root.chmod(0o700)
         text = "schema_version = 1\n"
-        for alias, endpoint in binding["endpoints"].items():
+        # This isolated rc release only uses these aliases for admin heal status.
+        for alias, endpoint in admin_endpoints(binding).items():
             text += "[[aliases]]\n" + f"name = {json.dumps(alias)}\nendpoint = {json.dumps(endpoint)}\n"
             text += f"access_key = {json.dumps(access)}\nsecret_key = {json.dumps(secret)}\nbucket_lookup = \"path\"\n"
             text += "[aliases.retry]\nmax_attempts = 0\ninitial_backoff_ms = 100\nmax_backoff_ms = 1000\n"
         descriptor = os.open(root / "config.toml", os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
         with os.fdopen(descriptor, "w") as stream: stream.write(text)
         self.env = {**os.environ, "RC_CONFIG_DIR": str(root), "NO_PROXY": "*", "HTTP_PROXY": "", "HTTPS_PROXY": "", "ALL_PROXY": ""}
+        for alias in binding["endpoints"]:
+            self.env.pop("RC_ADMIN_ENDPOINT_" + alias, None)
 
     def read(self, endpoint, *, as_json, timeout=10):
         args = [str(self.binary), *(["--json"] if as_json else []), "--no-color", "admin", "heal", "status", endpoint]

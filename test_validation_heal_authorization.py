@@ -13,6 +13,7 @@ from unittest.mock import patch
 from botocore.awsrequest import AWSRequest
 
 from scripts.validation_heal.authorization import DENIALS, authorization_requests, iam_exchange, validate_denial
+from scripts.validation_heal.endpoints import fleet_admin_endpoints, fleet_endpoints
 from scripts.validation_heal.heal_probe import Probe
 from scripts.validation_heal.heal_signing import sign_admin_request
 from scripts.validation_heal.healthy import BASE_OPTIONS, Fleet
@@ -34,6 +35,65 @@ class Response(io.BytesIO):
 
 
 class AuthorizationBoundaryTest(unittest.TestCase):
+    def test_node_id_binds_admin_call_and_keeps_s3_on_its_original_origin(self):
+        lab = binding()
+        lab["endpoints"]["node2"] = "http://127.0.0.1:19005"
+        lab["adminEndpoints"] = {"node2": "https://127.0.0.1:20443/", "node1": "http://127.0.0.1:19980"}
+        probe = Probe(lab, "node2", credential_pair=("test-access", "test-secret"))
+        self.assertEqual(probe.s3_client().meta.endpoint_url, lab["endpoints"]["node2"])
+        with patch.object(probe, "_open_admin", return_value=Response(b'{}')) as opened:
+            probe.admin("/rustfs/admin/v3/heal/", [("clientToken", "existing")], b"")
+        opened.assert_called_once()
+        self.assertEqual(opened.call_args.args[0].full_url,
+                         "https://127.0.0.1:20443/rustfs/admin/v3/heal/?clientToken=existing")
+        self.assertEqual(Probe(binding()).admin_endpoint, binding()["endpoints"]["node1"])
+
+    def test_mismatched_duplicate_and_unsafe_bindings_fail_before_io(self):
+        lab = binding()
+        lab["endpoints"]["node2"] = "http://127.0.0.1:19005"
+        first, second = "http://127.0.0.1:19200", "http://127.0.0.1:19400"
+        for invalid in ({}, {"node1": first}, {"node2": first, "node3": second},
+                        {"node1": first, "node2": first + "/"}, {"node1": lab["endpoints"]["node2"], "node2": second},
+                        {"node1": first, "node2": "https://secret@bad:9100"}, {"node1": first, "node2": second + "/path"}):
+            with self.subTest(invalid=invalid), self.assertRaises(ValueError):
+                Probe({**lab, "adminEndpoints": invalid})
+
+    def test_auto_fleet_requires_a_direct_origin_for_each_assigned_node(self):
+        spec = " ".join(f"node{i}=http://rustfs-node{i}:{9100 + i}" for i in range(4, 0, -1))
+        with patch.dict("os.environ", RUSTFS_HEAL_ADMIN_ENDPOINTS=spec, RUSTFS_ADMIN_ENDPOINT="http://unused:9001"):
+            self.assertEqual(fleet_admin_endpoints(1), {"node1": "http://rustfs-node1:9101"})
+            lab = {**binding(), "runId": "gh-11234-1-h2", "endpoints": fleet_endpoints(4)}
+            probe = Probe(lab, "node3")
+            self.assertEqual(probe.endpoint, "http://rustfs-node3:9000")
+            self.assertEqual(probe.admin_endpoint, "http://rustfs-node3:9103")
+        for invalid in (spec.replace("rustfs-node2", "rustfs-node3"), spec.split(" ", 1)[1],
+                        spec + " node2=http://rustfs-node2:9001"):
+            with patch.dict("os.environ", RUSTFS_HEAL_ADMIN_ENDPOINTS=invalid), self.assertRaises(ValueError):
+                fleet_admin_endpoints(4)
+
+    def test_fleet_configures_per_node_management_ports_and_checks_s3_readiness(self):
+        spec = " ".join(f"node{i}=http://rustfs-node{i}:{9200 + i}" for i in range(4, 0, -1))
+        nodes = ["fixture-a", "fixture-b", "fixture-c", "fixture-d"]
+        with tempfile.TemporaryDirectory() as directory, patch.dict("os.environ", RUSTFS_HEAL_ADMIN_ENDPOINTS=spec):
+            fleet = Fleet(nodes, Path(directory), "gh-12345-h2")
+            configured = {}
+
+            def remote(node, action, **params):
+                if action == "preflight":
+                    return {"hostname": node, "mounts": [], "dataRoots": ["/data"]}
+                self.assertEqual(action, "reserve")
+                configured[node] = params["adminPort"]
+                return {}
+
+            with patch.object(fleet, "remote", side_effect=remote), patch.object(fleet, "start"):
+                fleet.deploy("a" * 64, "rv-heal-fixture", "test-access", "test-secret")
+            self.assertEqual(configured, dict(zip(nodes, range(9201, 9205))))
+            with patch("scripts.validation_heal.healthy.request.build_opener") as opener:
+                opener.return_value.open.return_value.__enter__.return_value.status = 200
+                fleet.wait_ready()
+            self.assertCountEqual([call.args[0] for call in opener.return_value.open.call_args_list],
+                                  [url + "/health/ready" for url in fleet_endpoints(4).values()])
+
     def test_s3_complete_get_sets_known_result_and_partial_body_cannot_pass(self):
         from unittest.mock import Mock
         from scripts.validation_heal.quorum_boundary import read_observation
@@ -124,9 +184,11 @@ class AuthorizationBoundaryTest(unittest.TestCase):
         with tempfile.TemporaryDirectory() as directory:
             fleet = Fleet([], Path(directory), "manual-auth-test")
             fleet.secret_values.update({"root-access", "root-secret", "user-secret"})
-            probe = Probe(binding(), credential_pair=("root-access", "root-secret"))
-            with patch.object(probe, "_open_admin", return_value=Response(b'{"message":"user-secret root-access root-secret"}')):
+            lab = {**binding(), "adminEndpoints": {"node1": "http://127.0.0.1:20999"}}
+            probe = Probe(lab, credential_pair=("root-access", "root-secret"))
+            with patch.object(probe, "_open_admin", return_value=Response(b'{"message":"user-secret root-access root-secret"}')) as opened:
                 result = iam_exchange(probe, fleet, "add-user", "rvhealowneduser", secret="user-secret")
+            self.assertEqual(opened.call_args.args[0].host, "127.0.0.1:20999")
             self.assertIn("user-secret", result["response"])
             archive = (Path(directory) / "00001-iam-add-user.json").read_text()
             for secret in fleet.secret_values:

@@ -23,7 +23,7 @@ class KeepAliveStatusProbe(Probe):
         require(path == '/rustfs/admin/v3/heal/' + quote(self.binding['bucketPrefix'], safe=''),
                 'status session requires the original owned bucket path')
         require(getattr(self, '_status', None) is None, 'nested status session prohibited')
-        endpoint = urlsplit(self.endpoint)
+        endpoint = urlsplit(self.admin_endpoint)
         connection_type = http.client.HTTPSConnection if endpoint.scheme == 'https' else http.client.HTTPConnection
         state = dict(token=token, path=path, owner=threading.get_ident(), poisoned=False, requests=0,
                      transport='direct-http-keepalive', implicitRetriesAllowed=False,
@@ -104,7 +104,7 @@ class KeepAliveStatusProbe(Probe):
             return super()._open_admin(outgoing)
         connection, state = session
         target = urlsplit(outgoing.full_url)
-        endpoint = urlsplit(self.endpoint)
+        endpoint = urlsplit(self.admin_endpoint)
         require(threading.get_ident() == state['owner'], 'status session thread changed')
         require(not state['poisoned'], 'status session poisoned; no implicit retry')
         require((target.scheme, target.netloc) == (endpoint.scheme, endpoint.netloc)

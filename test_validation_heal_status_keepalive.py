@@ -160,6 +160,9 @@ class KeepaliveTests(unittest.TestCase):
 
 
     def test_signed_headers_preserved(self):
+        lab = binding()
+        lab["adminEndpoints"] = {"node1": f"http://127.0.0.1:{self.server.server_port}"}
+        self.probe = KeepAliveStatusProbe(lab)
         with patch.dict('os.environ', HEAL_ACCESS_KEY='test-access', HEAL_SECRET_KEY='test-secret'):
             with self.probe.status_session(TOKEN, "/rustfs/admin/v3/heal/rv-heal-0123456789abcdef"):
                 self.probe.admin('/rustfs/admin/v3/heal/rv-heal-0123456789abcdef', [('clientToken', TOKEN)], b'')

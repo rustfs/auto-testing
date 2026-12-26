@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 from pathlib import Path
 import re
 import sys
@@ -100,13 +101,13 @@ def verify_observation(root, case_id, profile, digest):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--endpoint", required=True)
-    parser.add_argument("--admin-endpoint", help="Management origin for ServerInfo (defaults to --endpoint)")
+    parser.add_argument("--admin-endpoint", help="Management origin for ServerInfo (defaults to RUSTFS_ADMIN_ENDPOINT, then --endpoint)")
     parser.add_argument("--case-id", required=True)
     parser.add_argument("--binary-sha256", required=True)
     parser.add_argument("--output", type=Path, required=True)
     args = parser.parse_args()
     endpoint = endpoint_url(args.endpoint)
-    admin_endpoint = endpoint_url(args.admin_endpoint or endpoint)
+    admin_endpoint = endpoint_url(args.admin_endpoint or os.environ.get("RUSTFS_ADMIN_ENDPOINT") or endpoint)
     if not re.fullmatch(r"[a-f0-9]{64}", args.binary_sha256):
         parser.error("running executable digest is missing")
     profile = profile_for(args.case_id)

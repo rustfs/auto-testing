@@ -124,6 +124,55 @@ ssh() {
             server.server_close()
             worker.join()
 
+    def test_selects_admin_by_node_id_and_keeps_signed_lists_on_s3(self):
+        requests = []
+
+        class Listener(BaseHTTPRequestHandler):
+            def do_GET(self):
+                requests.append((self.server.server_port, self.path, self.headers.get("Host"),
+                                 self.headers.get("Authorization", "").startswith("AWS4-HMAC-SHA256 ")))
+                self.send_response(200)
+                self.end_headers()
+                self.wfile.write(b'[{"status":"active"}]')
+
+            def log_message(self, *_args):
+                pass
+
+        listeners = [ThreadingHTTPServer(("127.0.0.1", 0), Listener) for _ in range(4)]
+        workers = [threading.Thread(target=server.serve_forever, daemon=True) for server in listeners]
+        for worker in workers:
+            worker.start()
+        try:
+            s3a, s3b, admina, adminb = [f"http://127.0.0.1:{server.server_port}" for server in listeners]
+            env = {**os.environ, "HEAL_SCRIPT": str(ROOT / "rustfs_heal_test.sh"), "RUSTFS_NODES": "fixture1 fixture2",
+                   "RUSTFS_NODE_ENDPOINTS": f"{s3a} {s3b}", "RUSTFS_ADMIN_ENDPOINT": admina,
+                   "NO_PROXY": "127.0.0.1", "no_proxy": "127.0.0.1"}
+            command = r'''
+RUSTFS_HEAL_SCRIPT_SOURCE_ONLY=1 source "$HEAL_SCRIPT"
+run_steps() {
+  wait_s3_ready
+  s3_api GET "/fixture" "list-type=2" >/dev/null
+  verify_pools 1
+}
+main --step 5 --endpoint "$1" --admin-endpoints "$2"
+'''
+            result = subprocess.run(["bash", "-c", command, "fixture", s3b, f"node2={adminb} node1={admina}"],
+                                    env=env, capture_output=True, text=True, timeout=15)
+            self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+            self.assertEqual(requests, [(port, path, f"127.0.0.1:{port}", True) for port, path in (
+                (listeners[1].server_port, "/"), (listeners[1].server_port, "/fixture?list-type=2"),
+                (listeners[3].server_port, "/rustfs/admin/v3/pools/list"))])
+            rejected = subprocess.run(["bash", "-c", command, "fixture", s3b, f"node1={admina}"],
+                                      env=env, capture_output=True, text=True, timeout=10)
+            self.assertNotEqual(rejected.returncode, 0)
+            self.assertEqual(len(requests), 3)
+        finally:
+            for listener in listeners:
+                listener.shutdown()
+                listener.server_close()
+            for worker in workers:
+                worker.join()
+
     def test_head_bucket_region_output_does_not_report_an_mrf_leak(self):
         # The CLI printed this successful result starting with RustFS #10147.
         # A bucket in the v3 task report can be perfectly healthy.
