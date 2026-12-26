@@ -668,7 +668,9 @@ python3 -B scripts/musl_cpu_affinity.py --rustfs-bin /path/to/rustfs \
 
 ## Tier suite artifacts
 
-For separate management listeners, set `RUSTFS_ADMIN_ENDPOINT` for the source and `RUSTFS_TARGET_ADMIN_ENDPOINT` for the target to HTTP(S) origins without paths. Each defaults to its own S3 origin for older servers. The tier suite uses these overrides for signed admin requests and the corresponding `rc` aliases. Bucket and object requests and the remote tier URL keep their S3 endpoints.
+Set `RUSTFS_ADMIN_ENDPOINT` for the source and `RUSTFS_TARGET_ADMIN_ENDPOINT` for the target to HTTP(S) origins without paths. The tier suite uses these addresses for signed admin requests and the corresponding `rc` aliases. Bucket and object requests and the remote tier URL keep their S3 endpoints.
+
+For a server that serves both APIs on one listener, explicitly set its management address to its S3 origin. Without an override, the script's direct admin calls retain the legacy S3 origin. Newer clients such as `rc` 0.1.40 require an explicit management address even on RustFS 1.1.0.
 
 The full Tier suite requires `mosquitto_sub` and `mosquitto_pub`. Before changing any RustFS node, it checks MQTT publish/subscribe delivery through `${RUSTFS_HEAL_IP}:1883`. An existing broker is reused. If the endpoint is local and has no listener, the suite starts an isolated `eclipse-mosquitto:2` Docker container and removes only that container on exit, including failed setup. Docker must be available directly or through `sudo -n`. Set `RUSTFS_TIER_MQTT_MODE=external` to require an already running broker without creating one; use `RUSTFS_MQTT_PORT` to override port 1883. Remote brokers must be provisioned separately. Canonical tiering, events, and audit validation cases do not require MQTT.
 
