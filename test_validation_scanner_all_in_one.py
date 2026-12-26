@@ -7,6 +7,7 @@ import copy
 from dataclasses import replace
 import hashlib
 import json
+import os
 from pathlib import Path
 import subprocess
 import sys
@@ -338,7 +339,7 @@ class TopologyAndLeaseTests(unittest.TestCase):
 
     def test_site_add_lost_reply_removes_only_the_group_created_by_this_case(self):
         with tempfile.TemporaryDirectory() as tmp:
-            spec = build_topology(run_prefix="lost-add")
+            spec = build_topology(run_prefix="lost-add", site_b_admin_endpoint="https://peer.invalid:9443")
             sites = (spec.site_a.endpoints[0], spec.site_b.endpoints[0])
             joined = {
                 "enabled": True, "serviceAccountAccessKey": "case-service",
@@ -348,7 +349,12 @@ class TopologyAndLeaseTests(unittest.TestCase):
                 with self.subTest(outcome=outcome):
                     driver = LiveAllInOneDriver(spec, Evidence(Path(tmp)))
                     source, peer = Mock(), Mock()
-                    driver._make_client = lambda *_: peer
+                    def peer_client(endpoints, admin_endpoints):
+                        self.assertEqual(endpoints, spec.site_b.endpoints)
+                        self.assertEqual(admin_endpoints, ("https://peer.invalid:9443",))
+                        return peer
+
+                    driver._make_client = peer_client
                     snapshots = [joined, joined] if outcome == "already-active" else [{"enabled": False}, {"enabled": False}]
                     mutations = []
 
@@ -356,6 +362,7 @@ class TopologyAndLeaseTests(unittest.TestCase):
                         if path.endswith("/info"):
                             return snapshots[0 if client is source else 1]
                         if path.endswith("/add"):
+                            self.assertEqual(tuple(site["endpoints"] for site in kwargs["payload"]), sites)
                             mutations.append("add")
                             if outcome in {"committed", "remove-kept-active", "already-active", "remove-lost-reply"}:
                                 snapshots[:] = [joined, joined]
@@ -784,6 +791,41 @@ class TopologyAndLeaseTests(unittest.TestCase):
             render_systemd_env({"RUSTFS_BAD": "line1\nEnvironment=INJECTED=1"})
         with self.assertRaisesRegex(ValueError, "CR or LF"):
             render_systemd_env({"BAD\rKEY": "val"})
+
+    def test_control_origins_are_distinct_from_replication_and_tier_data(self) -> None:
+        for profile in ("full", "smoke", "configured-endpoint"):
+            with self.subTest(profile=profile):
+                spec = build_topology(profile, site_b_admin_endpoint="https://admin-b.invalid:9443/",
+                                      warm_tier_admin_endpoint="https://admin-tier.invalid:9444/")
+                self.assertEqual(spec.site_b.admin_endpoints, ("https://admin-b.invalid:9443",))
+                self.assertEqual(spec.warm_tier.admin_endpoints, ("https://admin-tier.invalid:9444",))
+                driver = LiveAllInOneDriver(spec, Mock())
+                driver._admin_request = Mock()
+                driver._configure_warm_tier(Mock(), "WARM", spec.buckets.warm_tier_bucket)
+                payload = driver._admin_request.call_args.kwargs["payload"]["rustfs"]
+                self.assertEqual(payload["endpoint"], spec.warm_tier.endpoints[0])
+                default = build_topology(profile)
+                for role in (default.site_a, default.site_b, default.warm_tier):
+                    self.assertEqual(role.admin_endpoints, role.endpoints)
+
+        for invalid in ({"site_b_admin_endpoint": "http://127.0.0.1:9000"},
+                        {"warm_tier_admin_endpoint": "http://127.0.0.1:19000"},
+                        {"site_b_admin_endpoint": "https://same.invalid", "warm_tier_admin_endpoint": "https://same.invalid/"},
+                        {"warm_tier_admin_endpoint": "https://user:secret@tier.invalid"}):
+            with self.subTest(invalid=invalid), self.assertRaises(ValueError):
+                build_topology("smoke", **invalid)
+
+    def test_named_site_a_origins_follow_restart_node_order(self) -> None:
+        data = ["b=http://b.invalid:9000", "a=http://a.invalid:9000"]
+        admin = ["a=https://a.invalid:9181", "b=https://b.invalid:9282"]
+        spec = build_topology("configured-endpoint", nodes=["a", "b"], site_a_endpoints=data,
+                              site_a_admin_endpoints=admin)
+        self.assertEqual(spec.site_a.endpoints, ("http://a.invalid:9000", "http://b.invalid:9000"))
+        self.assertEqual(spec.site_a.admin_endpoints, ("https://a.invalid:9181", "https://b.invalid:9282"))
+        for invalid in (admin[:1], admin[:1] * 2, admin[:1] + ["c=https://c.invalid:9181"]):
+            with self.subTest(invalid=invalid), self.assertRaisesRegex(ValueError, "node ID"):
+                build_topology("configured-endpoint", nodes=["a", "b"], site_a_endpoints=data,
+                               site_a_admin_endpoints=invalid)
 
     def test_smoke_profile_topology(self) -> None:
         spec = build_topology("smoke", run_prefix="aio-smoke")
@@ -1307,6 +1349,21 @@ class EndToEndReceiptGateTests(unittest.TestCase):
         parsed = json.loads(proc.stdout)
         self.assertEqual(parsed["cases"], ["scanner.all-in-one.steady-convergence"])
         self.assertEqual(parsed["topology"]["profile"], "smoke-single-4disk")
+
+    def test_shell_entrypoint_pairs_three_management_origins_and_prefers_explicit_flags(self) -> None:
+        env = {key: value for key, value in os.environ.items() if not key.startswith("RUSTFS_")}
+        env.update(RUSTFS_ADMIN_ENDPOINT="http://a.invalid:9300", RUSTFS_SITE_B_ADMIN_ENDPOINT="http://b.invalid:9301",
+                   RUSTFS_TARGET_ADMIN_ENDPOINT="http://tier.invalid:9302")
+        command = ["bash", str(ROOT / "scripts/validation_scanner_all_in_one/run_case.sh"), "--profile", "smoke", "--dry-run"]
+        for args, port in (([], 9300), (["--admin-endpoint", "http://a.invalid:9400",
+                                        "--site-b-admin-endpoint", "http://b.invalid:9401",
+                                        "--tier-admin-endpoint", "http://tier.invalid:9402"], 9400)):
+            with self.subTest(port=port):
+                result = subprocess.run(command + args, env=env, capture_output=True, text=True, check=True)
+                spec = json.loads(result.stdout)["topology"]
+                for i, (site, host) in enumerate((("site_a", "a"), ("site_b", "b"), ("warm_tier", "tier"))):
+                    self.assertEqual(spec[site]["admin_endpoints"], [f"http://{host}.invalid:{port+i}"])
+                    self.assertNotEqual(spec[site]["admin_endpoints"], spec[site]["endpoints"])
 
     def test_live_driver_releases_lease_and_populates_all_invariants(self) -> None:
         from scripts.validation_scanner_usage.client import Evidence, ProbeError

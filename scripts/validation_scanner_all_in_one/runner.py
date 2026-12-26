@@ -1974,10 +1974,14 @@ def main(argv: list[str] | None = None) -> int:
         default=os.environ.get("RUSTFS_ALL_IN_ONE_PROFILE", "all-in-one-4x4-rep2-tier"),
         help="Topology profile: all-in-one-4x4-rep2-tier, smoke (smoke-single-4disk), or configured-endpoint",
     )
-    parser.add_argument("--endpoint", action="append", default=[], help="Site A S3 endpoint(s)")
-    parser.add_argument("--admin-endpoint", action="append", default=[], help="Site A Admin endpoint(s)")
+    parser.add_argument("--endpoint", action="append", default=[], help="Site A S3 URL or node=URL; repeat per node")
+    parser.add_argument("--admin-endpoint", action="append", default=[], help="Site A Admin URL or node=URL (RUSTFS_ADMIN_ENDPOINT)")
     parser.add_argument("--site-b-endpoint", help="Site B replication peer endpoint")
+    parser.add_argument("--site-b-admin-endpoint", default=os.environ.get("RUSTFS_SITE_B_ADMIN_ENDPOINT"),
+                        help="Site B management origin (RUSTFS_SITE_B_ADMIN_ENDPOINT, then Site B S3)")
     parser.add_argument("--tier-endpoint", help="Warm Tier remote endpoint")
+    parser.add_argument("--tier-admin-endpoint", default=os.environ.get("RUSTFS_TARGET_ADMIN_ENDPOINT"),
+                        help="Warm Tier management origin (RUSTFS_TARGET_ADMIN_ENDPOINT, then Warm Tier S3)")
     parser.add_argument("--nodes", help="Space- or comma-separated cluster nodes")
     parser.add_argument("--ssh-user", default=os.environ.get("RUSTFS_SSH_USER", "azureuser"))
     parser.add_argument("--rc-bin", default=os.environ.get("RUSTFS_RC_BIN", "rc"))
@@ -2003,7 +2007,9 @@ def main(argv: list[str] | None = None) -> int:
         site_a_eps = args.endpoint or (
             [os.environ["RUSTFS_API_ENDPOINT"]] if os.environ.get("RUSTFS_API_ENDPOINT") else None
         )
-        site_a_admin = args.admin_endpoint or None
+        site_a_admin = args.admin_endpoint or (
+            [os.environ["RUSTFS_ADMIN_ENDPOINT"]] if os.environ.get("RUSTFS_ADMIN_ENDPOINT") else None
+        )
         topology = build_topology(
             normalize_profile(args.profile),
             extra_env=RESTART_CHECKPOINT_ENV if "scanner.all-in-one.restart-and-recovery" in selected else None,
@@ -2011,7 +2017,9 @@ def main(argv: list[str] | None = None) -> int:
             site_a_endpoints=site_a_eps,
             site_a_admin_endpoints=site_a_admin,
             site_b_endpoint=args.site_b_endpoint or os.environ.get("RUSTFS_SITE_B_ENDPOINT"),
+            site_b_admin_endpoint=args.site_b_admin_endpoint,
             warm_tier_endpoint=args.tier_endpoint or os.environ.get("RUSTFS_WARM_TIER_ENDPOINT"),
+            warm_tier_admin_endpoint=args.tier_admin_endpoint,
             ssh_user=args.ssh_user,
         )
 
