@@ -95,6 +95,53 @@ ADMIN_API_CODE_FILE="${TEST_TMP}/admin-code"
   if kms_reject_scoped_rekey actor password key id >/dev/null; then echo "accepted key-scoped cancellation"; exit 1; fi
 )
 
+# The response is one-time material, including when only part of it arrived.
+(
+  kms_create_key() { KMS_KEY_ID=fixture; }
+  curl() {
+    local output="" missing=0
+    printf '%s\n' "$1" >> "${TEST_TMP}/curl-options"
+    while [ "$#" -gt 0 ]; do
+      case "$1" in
+        -o) shift; output="$1" ;;
+        *no-such-key*) missing=1 ;;
+      esac
+      shift
+    done
+    if [ "${missing}" = 1 ]; then
+      if [ "${scenario}" = missing-drop ]; then return 52; fi
+      echo '{"message":"sensitive-marker"}' > "${output}"
+      printf '404'
+      return
+    fi
+    case "${scenario}" in
+      drop) return 52 ;;
+      error) echo '{"message":"sensitive-marker"}' > "${output}"; printf '503'; return ;;
+      partial) echo '{"plaintext_key":"sensitive-marker"}' > "${output}" ;;
+      equal) echo '{"plaintext_key":"sensitive-marker","ciphertext_blob":"sensitive-marker"}' > "${output}" ;;
+      *) echo '{"plaintext_key":"sensitive-marker","ciphertext_blob":"wrapped"}' > "${output}" ;;
+    esac
+    printf '200'
+  }
+  VALIDATION_CASE=source-procedure.kms-111
+  VALIDATION_ARTIFACTS_DIR="${TEST_TMP}/artifacts"
+  for scenario in drop error partial equal missing-drop success; do
+    PASS=0; FAIL=0
+    : > "${TEST_TMP}/curl-options"
+    run_test KMS-111 GenerateDataKey test_kms111 > "${TEST_TMP}/console" 2>&1
+    validation_write_evidence
+    if grep -q 'sensitive-marker' "${TEST_TMP}/console" "${TEST_TMP}/test.out" "${TEST_TMP}/KMS-111.out" \
+      "${VALIDATION_ARTIFACTS_DIR}/evidence/${VALIDATION_CASE}/test.log"; then
+      echo "KMS-111 leaked response for ${scenario}"; exit 1
+    fi
+    if [ "${scenario}" = success ]; then [ "${PASS}" = 1 ]; else [ "${FAIL}" = 1 ]; fi
+    expected=1
+    if [ "${scenario}" = success ] || [ "${scenario}" = missing-drop ]; then expected=2; fi
+    [ "$(wc -l < "${TEST_TMP}/curl-options")" -eq "${expected}" ]
+    [ "$(grep -c '^--disable$' "${TEST_TMP}/curl-options")" -eq "${expected}" ]
+  done
+)
+
 MOCK_SOURCE=""
 MOCK_BUCKET_DELETED=0
 MOCK_LEAK=0

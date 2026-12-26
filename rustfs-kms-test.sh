@@ -449,9 +449,12 @@ $(sha256_hex "${canonical_request}")"
 
   url="${API_ENDPOINT}${path}${query:+?${query}}"
   tmp="$(mktemp)"
-  local curl_args=()
+  local curl_args=() curl_options=(-sS)
+  # A curl config may retry a POST after the server already issued its one-time data key.
+  # --disable must be the first argument to suppress that config.
+  if [ "${path}" = /rustfs/admin/v3/kms/generate-data-key ]; then curl_options=(--disable -sS); fi
   [ -n "${body}" ] && curl_args+=(--data-binary "${body}" -H 'Content-Type: application/json')
-  code="$(curl -sS --max-time "${API_REQUEST_TIMEOUT}" -o "${tmp}" -w '%{http_code}' \
+  code="$(curl "${curl_options[@]}" --max-time "${API_REQUEST_TIMEOUT}" -o "${tmp}" -w '%{http_code}' \
     -H "Host: ${host_port}" \
     -H "x-amz-content-sha256: UNSIGNED-PAYLOAD" \
     -H "x-amz-date: ${amz_date}" \
@@ -1939,14 +1942,15 @@ test_kms111() {
   local kid="${KMS_KEY_ID}" body code plaintext ciphertext
   # key_spec is mandatory (as KeySpec is for AWS); the enum value is "Aes256".
   body="$(admin_api POST /rustfs/admin/v3/kms/generate-data-key "" "{\"key_id\":\"${kid}\",\"key_spec\":\"Aes256\"}")"; code="$(admin_api_code)"
-  [ "${code}" = "200" ] || { echo "generate-data-key -> HTTP ${code}: ${body}"; return 1; }
+  [ "${code}" = "200" ] || { echo "generate-data-key -> HTTP ${code}"; return 1; }
   plaintext="$(printf '%s' "${body}" | jq -r '.plaintext_key // .plaintext // .Plaintext // .data.plaintext_key // .data.plaintext // empty' 2>/dev/null)"
   ciphertext="$(printf '%s' "${body}" | jq -r '.ciphertext_blob // .ciphertext // .CiphertextBlob // .data.ciphertext_blob // .data.ciphertext // empty' 2>/dev/null)"
-  [ -n "${plaintext}" ] && [ -n "${ciphertext}" ] || { echo "generate-data-key missing material: ${body}"; return 1; }
-  [ "${plaintext}" != "${ciphertext}" ] || { echo "plaintext equals ciphertext: ${body}"; return 1; }
-  body="$(admin_api POST /rustfs/admin/v3/kms/generate-data-key "" "{\"key_id\":\"no-such-key\",\"key_spec\":\"Aes256\"}")"; code="$(admin_api_code)"
-  [ "${code}" = "200" ] && { echo "generate-data-key for missing key unexpectedly succeeded"; return 1; }
-  echo "expected rejection for missing key (HTTP ${code}): ${body}"
+  [ -n "${plaintext}" ] && [ -n "${ciphertext}" ] || { echo "generate-data-key missing material"; return 1; }
+  [ "${plaintext}" != "${ciphertext}" ] || { echo "plaintext equals ciphertext"; return 1; }
+  admin_api POST /rustfs/admin/v3/kms/generate-data-key "" '{"key_id":"no-such-key","key_spec":"Aes256"}' >/dev/null
+  code="$(admin_api_code)"
+  [ "${code}" = 404 ] || { echo "generate-data-key for missing key -> HTTP ${code}, expected 404"; return 1; }
+  echo "expected rejection for missing key (HTTP ${code})"
 }
 
 test_kms211() {
