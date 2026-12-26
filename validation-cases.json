@@ -12543,6 +12543,53 @@
           }
         }
       ]
+    },
+    {
+      "id": "bucket-replication-regressions",
+      "origin": "auto-testing",
+      "target_environments": [
+        "replication-2site"
+      ],
+      "required_capabilities": [
+        "bucket-replication",
+        "versioning",
+        "ssh",
+        "passwordless-sudo",
+        "tc-htb"
+      ],
+      "cases": [
+        {
+          "id": "bucket-replication.slow-link-backlog",
+          "source_status": "implemented",
+          "priority": "P1",
+          "channels": [
+            "s3-api",
+            "admin-api",
+            "rc",
+            "ssh",
+            "journal"
+          ],
+          "assertions": [
+            "Every node first installs and removes the htb/bfifo/u32 shaper on the device that carries its traffic to site B; a node that cannot is an environment error, not a product failure.",
+            "With every node's traffic to site B shaped to 1.6 MB/s and 150 4 MiB versions queued, every version reaches site B with the same version ID and ETag, the source reports COMPLETED for each, and replication metrics never count a failure.",
+            "Site B is never reported offline while the backlog drains: the remote target stays online and no source node logs a target_offline skip or a failed replication for the bucket.",
+            "While that backlog is still pending, at least 40 of 50 16 KiB versions written to a second, unshaped target replicate within 60 seconds, and all of them have replicated once the backlog has drained.",
+            "The shaper counters prove the backlog crossed the shaped class, and the shaper is removed from every node whether the case passes or fails."
+          ],
+          "probes": {
+            "executionMode": "configured-endpoint",
+            "runner": "scripts/validation_replication/run_case.sh",
+            "linkShaper": "scripts/validation_replication/link_shaper.sh",
+            "adminApi": "GET /rustfs/admin/v3/replicationmetrics; GET /rustfs/admin/v3/list-remote-targets"
+          },
+          "reuse_candidates": {
+            "suites": [
+              "rustfs-replication-test.sh"
+            ],
+            "case_ids": []
+          }
+        }
+      ]
     }
   ]
 }

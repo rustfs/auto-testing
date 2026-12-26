@@ -11,7 +11,7 @@ from pathlib import Path
 from unittest import mock
 
 from scripts.validation_replication.case_plan import (
-    BUCKET_CASE_IDS, SITE_CASE_IDS, SITE_GROUP_ACTIVE_CASE_IDS,
+    BUCKET_CASE_IDS, LOCAL_BUCKET_CASE_IDS, SITE_CASE_IDS, SITE_GROUP_ACTIVE_CASE_IDS,
 )
 from scripts.validation_replication.verify_result import verify
 from scripts.validation_replication.oracles import require_version_ids, version_inventory
@@ -34,6 +34,9 @@ class ReplicationContractTest(unittest.TestCase):
         self.assertEqual(16, len(SITE_GROUP_ACTIVE_CASE_IDS))
         self.assertNotIn("site-replication.unconfigured-info", SITE_GROUP_ACTIVE_CASE_IDS)
         self.assertIn("site-replication.bucket-create", SITE_GROUP_ACTIVE_CASE_IDS)
+        # The slow-link case runs only when selected by ID.
+        self.assertEqual(("bucket-replication.slow-link-backlog",), LOCAL_BUCKET_CASE_IDS)
+        self.assertNotIn("bucket-replication.slow-link-backlog", BUCKET_CASE_IDS)
 
     def test_pass_requires_case_fixture_and_isolation(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
@@ -264,6 +267,142 @@ class ReplicationContractTest(unittest.TestCase):
                         payload = harness.save_json.call_args.args[2]
                         self.assertEqual(len(payload["converged"]), 4)
                         self.assertTrue(payload["v3DeletedVersionId"].startswith("v"))
+
+
+TC_CLASS_SNAPSHOT = """dev=lo
+qdisc htb 5150: root refcnt 2 r2q 10 default 0x99 direct_packets_stat 12 direct_qlen 1000
+ Sent 1000 bytes 10 pkt (dropped 0, overlimits 0 requeues 0)
+qdisc bfifo 5160: parent 5150:10 limit 192Kb
+ Sent {qdisc} bytes 10 pkt (dropped 0, overlimits 0 requeues 0)
+class htb 5150:10 root leaf 5160: prio 0 rate 12800Kbit ceil 12800Kbit burst 128Kb cburst 128Kb
+ Sent {sent} bytes 9600 pkt (dropped 0, overlimits 0 requeues 0)
+ backlog 0b 0p requeues 0
+"""
+
+
+class SlowLinkBacklogTest(unittest.TestCase):
+    CASE = "bucket-replication.slow-link-backlog"
+
+    def test_node_output_and_counters_parse(self) -> None:
+        with replication_behavior() as rb:
+            harness = rb.ReplicationHarness
+            nodes = harness.split_node_output("noise\n@@node=vm000\ndev=lo\nx\n@@node=vm001\ndev=eth0\n")
+            self.assertEqual({"vm000": "dev=lo\nx", "vm001": "dev=eth0"}, nodes)
+            snapshot = {"vm000": TC_CLASS_SNAPSHOT.format(sent=700, qdisc=1),
+                        "vm001": TC_CLASS_SNAPSHOT.format(sent=11, qdisc=2)}
+            self.assertEqual(711, harness.shaped_bytes(snapshot))
+            self.assertEqual(0, harness.shaped_bytes({"vm000": "dev=lo\nqdisc noqueue 0: root"}))
+            stats = {"Stats": {"arn:a": {"failed": {"totals": {"count": 2}}},
+                               "arn:b": {"failed": {"totals": {"count": 3.0}}}}}
+            self.assertEqual(5, harness.replication_failed_count(stats))
+            self.assertIsNone(harness.replication_failed_count({"Stats": {}}))
+            self.assertIsNone(harness.replication_failed_count([]))
+
+    def run_case(self, rb, **faults):
+        """Drive the case against fakes; return (harness, calls, outcome)."""
+        objects = rb.SLOW_LINK_OBJECTS
+        calls: list[str] = []
+        shaped = faults.get("shaped", objects * rb.SLOW_LINK_OBJECT_SIZE)
+        snapshots = iter((0, shaped, shaped))
+
+        def link_hook(_case, name, action, *arguments):
+            calls.append(action)
+            if action == "probe" and faults.get("probe_fails"):
+                raise RuntimeError("link-probe link hook exited 1")
+            if action == "snapshot":
+                return f"{name}.log", {"vm000": TC_CLASS_SNAPSHOT.format(sent=next(snapshots), qdisc=0)}
+            if action == "events":
+                return f"{name}.log", {"vm000": json.dumps({"offline": faults.get("journal_offline", 0), "failed": 0}),
+                                       "vm001": json.dumps({"offline": 0, "failed": 0})}
+            return f"{name}.log", {"vm000": "ok"}
+
+        def put_versions(bucket, keys, body_for):
+            if keys[0].startswith("backlog/"):
+                self.assertEqual(rb.SLOW_LINK_OBJECT_SIZE, len(body_for(keys[0])))
+                self.assertNotEqual(body_for(keys[0]), body_for(keys[1]))
+            return {key: {"versionId": f"v-{key}", "etag": f"e-{key}"} for key in keys}
+
+        side_done = faults.get("side_count", rb.SLOW_LINK_SIDE_OBJECTS)
+        pending_at_side = faults.get("pending_at_side", 3)
+
+        side_counts = iter((side_done, faults.get("side_final", rb.SLOW_LINK_SIDE_OBJECTS)))
+
+        def count_keys(_client, _bucket, prefix):
+            return next(side_counts) if prefix == "side/" else pending_at_side
+
+        samples = iter([
+            {"failed": 0, "online": [True], "replicated": 40},
+            {"failed": faults.get("failed", 0), "online": [faults.get("online", True)], "replicated": objects},
+        ])
+
+        class Client:
+            def head_object(self, *, Bucket, Key, VersionId):
+                return {"ETag": f"e-{Key}", "ReplicationStatus": faults.get("status", "COMPLETED")}
+
+        harness = rb.ReplicationHarness.__new__(rb.ReplicationHarness)
+        harness.args = types.SimpleNamespace(timeout=1, poll_interval=0)
+        harness.client_a = harness.client_b = Client()
+        harness.events = mock.Mock()
+        harness.link_hook = link_hook
+        harness.put_versions = put_versions
+        harness.count_keys = count_keys
+        harness.link_sample = lambda *_args: next(samples)
+        harness.setup_bucket_replication = mock.Mock(side_effect=[("src", "dst", {}), ("side-src", "side-dst", {})])
+        harness.save_json = lambda _case, name, _value: name
+
+        with mock.patch.object(rb, "SLOW_LINK_SAMPLE_INTERVAL", 0), \
+                mock.patch.object(rb, "SLOW_LINK_SIDE_DEADLINE", 0), \
+                mock.patch.object(rb, "SLOW_LINK_OBJECT_SIZE", 64):
+            try:
+                outcome = harness.case_bucket_slow_link_backlog(self.CASE)
+            except Exception as exc:  # noqa: BLE001 - the outcome is asserted by callers
+                outcome = exc
+        return harness, calls, outcome
+
+    def test_healthy_backlog_passes_and_removes_the_shaper(self) -> None:
+        with replication_behavior() as rb:
+            harness, calls, outcome = self.run_case(rb)
+            self.assertIsInstance(outcome, list, outcome)
+            # A few small versions may share a worker with a running slow upload.
+            self.assertIsInstance(self.run_case(rb, side_count=rb.SLOW_LINK_SIDE_MINIMUM)[2], list)
+            self.assertIn("slow-link-summary.json", outcome)
+            self.assertEqual(["probe", "shape", "snapshot", "snapshot", "unshape", "events"], calls)
+            self.assertIn(self.CASE, harness.case_functions())
+            loopback = harness.setup_bucket_replication.call_args_list[1].kwargs
+            self.assertEqual({"roles": ("side-src", "side-dst"), "loopback": True}, loopback)
+
+    def test_failures_offline_marks_and_journal_skips_fail_the_case(self) -> None:
+        with replication_behavior() as rb:
+            for faults, message in (
+                ({"failed": 3}, "counted 3 failures"),
+                ({"online": False}, "reported offline"),
+                ({"journal_offline": 2}, "2 target_offline skips"),
+                ({"status": "FAILED"}, "reports FAILED"),
+                ({"side_count": rb.SLOW_LINK_SIDE_MINIMUM - 1}, "unshaped target received 39 of 50"),
+                ({"side_count": 49, "side_final": 49}, "still has 49 of 50"),
+            ):
+                with self.subTest(faults=faults):
+                    _, calls, outcome = self.run_case(rb, **faults)
+                    self.assertIsInstance(outcome, AssertionError)
+                    self.assertIn(message, str(outcome))
+                    # Both snapshots are kept and the shaper goes either way.
+                    self.assertEqual(2, calls.count("snapshot"))
+                    self.assertLess(max(i for i, c in enumerate(calls) if c == "snapshot"), calls.index("unshape"))
+
+    def test_unusable_environment_is_a_precondition_error(self) -> None:
+        with replication_behavior() as rb:
+            _, calls, outcome = self.run_case(rb, probe_fails=True)
+            self.assertIsInstance(outcome, rb.PreconditionError)
+            self.assertEqual(["probe"], calls)
+            for faults, message in (
+                ({"pending_at_side": rb.SLOW_LINK_OBJECTS}, "was not slow"),
+                ({"shaped": 10}, "did not use the shaped path"),
+            ):
+                with self.subTest(faults=faults):
+                    _, calls, outcome = self.run_case(rb, **faults)
+                    self.assertIsInstance(outcome, rb.PreconditionError)
+                    self.assertIn(message, str(outcome))
+                    self.assertIn("unshape", calls)
 
 
 if __name__ == "__main__":
