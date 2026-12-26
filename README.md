@@ -115,6 +115,12 @@ uninterrupted availability between samples and rollback need dedicated runs.
 
 Use the [upgrade and expansion matrix](docs/upgrade-expansion-validation.md) to run a version pair through hot and cold pool expansion, with and without Rebalance, on auto-testing and a separate Aliyun ECS host.
 
+## CLI metrics and node control
+
+Run `python3 scripts/cli_admin_control.py --rustfs-bin /path/to/rustfs --rc-bin /path/to/rc` with local builds that support generation-bound node control. `cli.bound-node-control` starts two disposable loopback servers with independent management ports and generated credentials. It accepts no external endpoints or credentials.
+
+The case checks that rc accepts two complete samples and rejects a valid HTTP response missing the second record. It sends a signed stop and restart for the first process to the other server, then repeats each check with a lost response. Each invocation must send exactly one management request. The wrong server must return 412. A request carrying a new request ID and the other process’s generation to the selected server must return 409. Neither process may change generation and no request may reach the data endpoint.
+
 ## Compose readiness and bucket bootstrap
 
 Run `scripts/compose_readiness.sh /absolute/path/to/rustfs [IMAGE]` from a Docker-shared directory with a trusted RustFS checkout, Bash, jq, OpenSSL and Docker Compose with `!reset` and `--wait` support. Cache `rustfs/rustfs:1.1.0` (or a compatible Alpine-based image with BusyBox nc, curl, jq and rc) and the checkout's volume helper image (`alpine:3.24`) locally first. The case never pulls images or publishes host ports.
