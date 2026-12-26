@@ -649,8 +649,8 @@ class PublicProbe:
 
         def done():
             return bool(
-                initial and retained_partial and next_completed and complete_info_sample
-                and (not certified_tail_seen or certified_tail_sample is not None)
+                initial and retained_partial and next_completed
+                and certified_tail_sample is not None and complete_info_sample is not None
             )
 
         while time.monotonic() < deadline and not done():
@@ -710,13 +710,20 @@ class PublicProbe:
                             },
                             "expected_inventory": final_values,
                         }
+                    else:
+                        certified_tail_sample = None
+                        complete_info_sample = None
                 info_available = None
                 if namespace_complete:
                     complete_namespace_seen = True
                     server_info, info_available = self._validate_server_info(view["count"], view["size"])
-                    if info_available and complete_info_sample is None:
+                    if info_available and certified_tail_sample is not None:
                         complete_info_sample = {"kind": "certified", "scanner_cycle": snap_cycle,
                                                 "server_info": server_info, "row": view}
+                    elif not info_available:
+                        complete_info_sample = None
+                else:
+                    complete_info_sample = None
                 self.observed.append({"collected_at": utc_now(), "bucket": bucket, "view": view,
                                       "scanner_cycle": snap_cycle, "scanner_epoch": snapshot.get("scanner_epoch"),
                                       "namespace_complete": namespace_complete,
@@ -725,9 +732,12 @@ class PublicProbe:
                 if retained_partial is None and not (namespace_complete and complete_info_sample is None):
                     break
             elif sample is not None:
+                if certified_tail_seen:
+                    certified_tail_sample = None
+                    complete_info_sample = None
                 if sample["namespace_complete"]:
                     complete_namespace_seen = True
-                    if sample["server_info_available"] and complete_info_sample is None:
+                    if not certified_tail_seen and sample["server_info_available"] and complete_info_sample is None:
                         complete_info_sample = {"kind": "unmeasured", "scanner_cycle": sample["scanner_cycle"],
                                                 "server_info": sample["server_info"],
                                                 "observed": sample["observed"]}
@@ -754,6 +764,9 @@ class PublicProbe:
                                       "account_observed": sample["account_observed"],
                                       "server_info_available": sample["server_info_available"]})
             else:
+                if certified_tail_seen:
+                    certified_tail_sample = None
+                    complete_info_sample = None
                 if namespace_complete:
                     complete_namespace_seen = True
                 self.observed.append({"collected_at": utc_now(), "bucket": bucket, "view": view,
@@ -761,8 +774,6 @@ class PublicProbe:
                                       "namespace_complete": namespace_complete, "observed": None})
             if not done():
                 time.sleep(min(self.options.poll_interval, max(0, deadline - time.monotonic())))
-        if complete_namespace_seen and complete_info_sample is None:
-            raise ProbeError("Server info remained unavailable after namespace coverage became complete", "FAIL")
         if certified_tail_seen and certified_tail_sample is None:
             if certified_account_mismatch_seen and not certified_inventory_mismatch_seen:
                 raise ProbeError("Account snapshot certificate never matched datausageinfo before deadline", "FAIL")
@@ -772,12 +783,17 @@ class PublicProbe:
                     f"{final_values} within the configured deadline",
                     "FAIL")
             raise ProbeError("Certified tail did not converge to matching account snapshot and inventory", "FAIL")
+        if complete_namespace_seen and complete_info_sample is None:
+            raise ProbeError("Server info remained unavailable after namespace coverage became complete", "FAIL")
         require(initial is not None,
                 "No uncertified full-source snapshot estimate was observed during this sampling window", "BLOCKED")
         require(retained_partial is not None,
                 "No later distinct partial cycle retaining the initial uncertified estimate was observed", "BLOCKED")
         require(next_completed is not None,
                 "No independently observed new completion followed the retained partial cycle", "BLOCKED")
+        require(certified_tail_sample is not None,
+                "No quiet certified measured row matching account snapshot and inventory was observed during this sampling window",
+                "BLOCKED")
         require(complete_info_sample is not None,
                 "No error-free server info sample was observed with complete namespace coverage", "BLOCKED")
         if final_oracle is None:
