@@ -26,6 +26,7 @@ assert_eq() {
 
 reset_endpoint_state() {
   LEGACY_ENDPOINT="http://legacy.test:9000"
+  POOL_ADMIN_ENDPOINTS=""
   ADMIN_ENDPOINT=""
   WARP_ENDPOINT=""
   PROXY_ENDPOINT=""
@@ -138,6 +139,47 @@ test_independent_routing_and_signing() {
   grep -Fq 'Host: proxy.test:9000 http://proxy.test:9000/rustfs/admin/v3/storageinfo' "${MOCK_CALL_FILE}" \
     || fail "proxy request was not signed and sent with the proxy authority"
 }
+
+test_split_pool_addresses() (
+  reset_endpoint_state
+  LEGACY_ENDPOINT=""
+  ADMIN_ENDPOINT="http://retired.test:9019"
+  POOL_ADMIN_ENDPOINTS="node3=http://three.test:9803 node1=http://one.test:9711 node2=http://two.test:9117"
+  resolve_endpoints
+  assert_eq "${NODE_ENDPOINTS[0]}" "${S3_ENDPOINT}" "S3 fallback"
+  assert_eq "http://one.test:9711" "${ADMIN_ENDPOINT}" "direct node management origin"
+  assert_eq "http://two.test:9117" "${NODE_ADMIN_ENDPOINTS[1]}" "survivor management origin"
+  rustfs_config_body "${VOLUMES_1}" | grep -Fx 'RUSTFS_ADMIN_LEGACY_ON_S3=false' >/dev/null || fail "missing split listener configuration"
+
+  set_mock_statuses 503 200 200 200 200 200
+  admin_api GET /rustfs/admin/v3/storageinfo "" >/dev/null
+  s3_api PUT /probe "" >/dev/null
+  s3_put_file probe item "${MOCK_CALL_FILE}"
+  s3_get_file probe item "${TEST_TMP}/probe-object"
+  abort_stale_multipart_uploads probe >/dev/null
+  assert_eq 503 "$(admin_api_code)" "data requests cannot replace the management result"
+  assert_eq 200 "$(s3_api_code)" "data status"
+  assert_eq 5 "$(grep -cF 'Host: node1.test:9000 http://node1.test:9000/probe' "${MOCK_CALL_FILE}")" "S3 request authority"
+  grep -Fq 'Host: one.test:9711 http://one.test:9711/rustfs/admin/v3/storageinfo' "${MOCK_CALL_FILE}" || fail "wrong management origin"
+
+  ASSUME_YES=1
+  FINALIZE_DECOMMISSION=1
+  DRY_RUN=1
+  wait_decommission() { :; }
+  service_action() { :; }
+  service_action_all() { :; }
+  write_rustfs_config() { :; }
+  wait_service_active() { :; }
+  verify_stage_readiness() { :; }
+  assert_node_not_ready() { :; }
+  verify_pools() { assert_eq "http://two.test:9117" "${ADMIN_ENDPOINT}" "retirement must keep the survivor management origin"; }
+  verify_pool_data_integrity() {
+    if [ "$1" = step9-decommission-finalized ]; then
+      assert_eq "http://node2.test:9000" "${S3_ENDPOINT}" "retirement must read through the survivor S3 origin"
+    fi
+  }
+  step9_decommission >/dev/null
+)
 
 test_storageinfo_retry_is_sticky() {
   reset_endpoint_state
@@ -563,24 +605,24 @@ test_pool_probe_seed_and_integrity_verification() (
   PROBE_COUNT=4
   PROBE_BUCKET="pool-test-probes"
   PROBE_MANIFEST_FILE="${TEST_TMP}/probe-manifest.tsv"
-  admin_api() {
-    printf '200' > "${ADMIN_API_CODE_FILE}"
+  s3_api() {
+    printf '200' > "${S3_API_CODE_FILE}"
     return 0
   }
   s3_put_file() {
     local bucket="$1" key="$2" file="$3"
     mkdir -p "${store}/${bucket}"
     cp "${file}" "${store}/${bucket}/${key}"
-    printf '200' > "${ADMIN_API_CODE_FILE}"
+    printf '200' > "${S3_API_CODE_FILE}"
   }
   s3_get_file() {
     local bucket="$1" key="$2" out_file="$3"
     if [ -f "${store}/${bucket}/${key}" ]; then
       cp "${store}/${bucket}/${key}" "${out_file}"
-      printf '200' > "${ADMIN_API_CODE_FILE}"
+      printf '200' > "${S3_API_CODE_FILE}"
     else
       : > "${out_file}"
-      printf '404' > "${ADMIN_API_CODE_FILE}"
+      printf '404' > "${S3_API_CODE_FILE}"
     fi
   }
 
@@ -638,6 +680,7 @@ test_package_checksum_before_install rustfs_pool_expand.sh step1_download step2_
 test_package_checksum_before_install rustfs_performance_test.sh step2_download step3_install
 test_endpoint_resolution
 test_independent_routing_and_signing
+test_split_pool_addresses
 test_storageinfo_retry_is_sticky
 test_warp_must_reach_threshold
 test_monitor_propagates_storage_sample_failure

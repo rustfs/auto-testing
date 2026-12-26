@@ -63,8 +63,10 @@ PACKAGE_SHA256="${PACKAGE_SHA256:-}"
 # The legacy endpoint remains a fallback for existing setups, while pool tests
 # can pin control and data traffic to a live node and probe a load balancer
 # independently.
-LEGACY_ENDPOINT="${RUSTFS_API_ENDPOINT:-${RUSTFS_RC_ENDPOINT:-http://rustfs-node1:9000}}"
+LEGACY_ENDPOINT="${RUSTFS_API_ENDPOINT:-${RUSTFS_RC_ENDPOINT:-}}"
 ADMIN_ENDPOINT="${RUSTFS_ADMIN_ENDPOINT:-${RUSTFS_CONTROL_ENDPOINT:-}}"
+POOL_ADMIN_ENDPOINTS="${RUSTFS_POOL_ADMIN_ENDPOINTS:-}"
+NODE_ADMIN_ENDPOINTS=()
 WARP_ENDPOINT="${RUSTFS_WARP_ENDPOINT:-}"
 PROXY_ENDPOINT="${RUSTFS_PROXY_ENDPOINT:-}"
 PROXY_STAGE_HOOK="${RUSTFS_PROXY_STAGE_HOOK:-}"
@@ -75,6 +77,8 @@ SIGV4_SERVICE="s3"
 API_REQUEST_TIMEOUT=60
 # API helpers write status and timing data here so callers can read it after a
 # command-substitution subshell exits ($$ is identical inside the subshell).
+S3_API_CODE_FILE="${TMPDIR:-/tmp}/rustfs-pool-expand-s3-code.$$"
+S3_API_TIMING_FILE="${TMPDIR:-/tmp}/rustfs-pool-expand-s3-timing.$$"
 ADMIN_API_CODE_FILE="${TMPDIR:-/tmp}/rustfs-pool-expand-api-code.$$"
 ADMIN_API_TIMING_FILE="${TMPDIR:-/tmp}/rustfs-pool-expand-api-timing.$$"
 PROXY_API_CODE_FILE="${TMPDIR:-/tmp}/rustfs-pool-expand-proxy-code.$$"
@@ -275,8 +279,8 @@ resolve_endpoints() {
     || die "storageinfo probe retries must be a positive integer: ${STORAGEINFO_PROBE_RETRIES}"
   [[ "${STORAGEINFO_PROBE_RETRY_DELAY}" =~ ^[0-9]+$ ]] \
     || die "storageinfo probe retry delay must be a non-negative integer: ${STORAGEINFO_PROBE_RETRY_DELAY}"
-  ADMIN_ENDPOINT="$(normalize_http_endpoint "${ADMIN_ENDPOINT:-${LEGACY_ENDPOINT}}")"
-  WARP_ENDPOINT="$(normalize_http_endpoint "${WARP_ENDPOINT:-${LEGACY_ENDPOINT}}")"
+  S3_ENDPOINT="$(normalize_http_endpoint "${LEGACY_ENDPOINT:-${NODE_ENDPOINTS[0]}}")"
+  WARP_ENDPOINT="$(normalize_http_endpoint "${WARP_ENDPOINT:-${S3_ENDPOINT}}")"
   if [ -n "${PROXY_ENDPOINT}" ]; then
     PROXY_ENDPOINT="$(normalize_http_endpoint "${PROXY_ENDPOINT}")"
   fi
@@ -290,6 +294,22 @@ resolve_endpoints() {
   for ((i=0; i<${#NODE_ENDPOINTS[@]}; i++)); do
     NODE_ENDPOINTS[i]="$(normalize_http_endpoint "${NODE_ENDPOINTS[i]}")"
   done
+  NODE_ADMIN_ENDPOINTS=()
+  if [ -n "${POOL_ADMIN_ENDPOINTS}" ]; then
+    local paired
+    paired="$(python3 -B "${POOL_SCRIPT_DIR}/scripts/validation_pool/pool_helpers.py" \
+      "${POOL_ADMIN_ENDPOINTS}" "${#NODES[@]}" "${NODE_ENDPOINTS[@]}")" || die "invalid pool management endpoints"
+    read -r -a NODE_ADMIN_ENDPOINTS <<<"${paired}"
+    for ((i=0; i<${#NODES[@]}; i++)); do
+      NODE_ADMIN_ENDPOINTS[i]="$(normalize_http_endpoint "${NODE_ADMIN_ENDPOINTS[i]}")"
+    done
+    ADMIN_ENDPOINT="${NODE_ADMIN_ENDPOINTS[0]}"
+  else
+    ADMIN_ENDPOINT="$(normalize_http_endpoint "${ADMIN_ENDPOINT:-${S3_ENDPOINT}}")"
+    if [ "${ADMIN_ENDPOINT}" = "${S3_ENDPOINT}" ] || [ "${ADMIN_ENDPOINT}" = "${NODE_ENDPOINTS[0]}" ]; then
+      NODE_ADMIN_ENDPOINTS=("${NODE_ENDPOINTS[@]}")
+    fi
+  fi
 }
 
 endpoint_authority() {
@@ -301,7 +321,8 @@ cleanup_runtime() {
   if [ -n "${ACTIVE_WARP_PID}" ]; then
     kill "${ACTIVE_WARP_PID}" 2>/dev/null || true
   fi
-  rm -f "${ADMIN_API_CODE_FILE}" "${ADMIN_API_TIMING_FILE}" \
+  rm -f "${S3_API_CODE_FILE}" "${S3_API_CODE_FILE}.headers" "${S3_API_TIMING_FILE}" \
+    "${ADMIN_API_CODE_FILE}" "${ADMIN_API_TIMING_FILE}" \
     "${ADMIN_API_CODE_FILE}.headers" "${PROXY_API_CODE_FILE}.headers" \
     "${PROXY_API_CODE_FILE}" "${PROXY_API_TIMING_FILE}" \
     "${ADMIN_ANOMALY_FILE}" "${PROXY_ANOMALY_FILE}"
@@ -340,7 +361,7 @@ s3_put_file() {
   local canonical_headers signed_headers canonical_request string_to_sign
   local scope k_date k_region k_service k_signing signature auth url code
 
-  host_port="$(endpoint_authority "${ADMIN_ENDPOINT}")"
+  host_port="$(endpoint_authority "${S3_ENDPOINT}")"
   amz_date="$(date -u +%Y%m%dT%H%M%SZ)"
   date_stamp="${amz_date:0:8}"
   payload_hash="$(sha256_file "${file}")"
@@ -367,7 +388,7 @@ $(sha256_hex "${canonical_request}")"
   signature="$(hmac_sha256_hex "${k_signing}" "${string_to_sign}")"
   auth="AWS4-HMAC-SHA256 Credential=${ACCESS_KEY}/${scope}, SignedHeaders=${signed_headers}, Signature=${signature}"
 
-  url="${ADMIN_ENDPOINT}/${bucket}/${key}"
+  url="${S3_ENDPOINT}/${bucket}/${key}"
   code="$(curl -sS --max-time "${API_REQUEST_TIMEOUT}" -o /dev/null -w '%{http_code}' \
     -H "Host: ${host_port}" \
     -H "x-amz-content-sha256: ${payload_hash}" \
@@ -375,7 +396,7 @@ $(sha256_hex "${canonical_request}")"
     -H "Authorization: ${auth}" \
     --data-binary "@${file}" \
     -X PUT "${url}")" || code="000"
-  printf '%s' "${code}" > "${ADMIN_API_CODE_FILE}"
+  printf '%s' "${code}" > "${S3_API_CODE_FILE}"
 }
 
 s3_get_file() {
@@ -384,7 +405,7 @@ s3_get_file() {
   local canonical_headers signed_headers canonical_request string_to_sign
   local scope k_date k_region k_service k_signing signature auth url code
 
-  host_port="$(endpoint_authority "${ADMIN_ENDPOINT}")"
+  host_port="$(endpoint_authority "${S3_ENDPOINT}")"
   amz_date="$(date -u +%Y%m%dT%H%M%SZ)"
   date_stamp="${amz_date:0:8}"
   canonical_headers="host:${host_port}
@@ -410,14 +431,14 @@ $(sha256_hex "${canonical_request}")"
   signature="$(hmac_sha256_hex "${k_signing}" "${string_to_sign}")"
   auth="AWS4-HMAC-SHA256 Credential=${ACCESS_KEY}/${scope}, SignedHeaders=${signed_headers}, Signature=${signature}"
 
-  url="${ADMIN_ENDPOINT}/${bucket}/${key}"
+  url="${S3_ENDPOINT}/${bucket}/${key}"
   code="$(curl -sS --max-time "${API_REQUEST_TIMEOUT}" -o "${out_file}" -w '%{http_code}' \
     -H "Host: ${host_port}" \
     -H "x-amz-content-sha256: UNSIGNED-PAYLOAD" \
     -H "x-amz-date: ${amz_date}" \
     -H "Authorization: ${auth}" \
     -X GET "${url}")" || code="000"
-  printf '%s' "${code}" > "${ADMIN_API_CODE_FILE}"
+  printf '%s' "${code}" > "${S3_API_CODE_FILE}"
 }
 
 generate_probe_payload() {
@@ -451,8 +472,8 @@ seed_pool_probe_objects() {
   mkdir -p "$(dirname "${PROBE_MANIFEST_FILE}")"
   local body code tmp_dir i size key file digest actual_size
   local sizes=(4096 16384 65536 262144)
-  body="$(admin_api PUT "/${PROBE_BUCKET}" "")"
-  code="$(admin_api_code)"
+  body="$(s3_api PUT "/${PROBE_BUCKET}" "")"
+  code="$(s3_api_code)"
   if [ "${code}" != "200" ] && [ "${code}" != "409" ]; then
     die "failed to create probe bucket ${PROBE_BUCKET} (HTTP ${code}): ${body}"
   fi
@@ -468,7 +489,7 @@ seed_pool_probe_objects() {
     digest="$(sha256_file "${file}")"
     [[ "${digest}" =~ ^[0-9a-f]{64}$ ]] || { rm -rf "${tmp_dir}"; die "invalid SHA-256 for probe ${key}: ${digest}"; }
     s3_put_file "${PROBE_BUCKET}" "${key}" "${file}"
-    code="$(admin_api_code)"
+    code="$(s3_api_code)"
     if [ "${code}" != "200" ]; then
       rm -rf "${tmp_dir}"
       die "failed to seed probe object ${PROBE_BUCKET}/${key} (HTTP ${code})"
@@ -495,7 +516,7 @@ verify_pool_data_integrity() {
     [ -n "${key}" ] || continue
     dl_file="${tmp_dir}/${key//\//_}"
     s3_get_file "${PROBE_BUCKET}" "${key}" "${dl_file}"
-    code="$(admin_api_code)"
+    code="$(s3_api_code)"
     if [ "${code}" != "200" ]; then
       rm -rf "${tmp_dir}"
       die "data integrity FAILED at ${stage}: GET ${PROBE_BUCKET}/${key} returned HTTP ${code}"
@@ -656,6 +677,18 @@ $(sha256_hex "${canonical_request}")"
     "${total_time:-unknown}" "${curl_exit}" > "${timing_file}"
   cat "${tmp}"
   rm -f "${tmp}" "${header_tmp}"
+}
+
+s3_api() {
+  api_request "${S3_ENDPOINT}" "${S3_API_CODE_FILE}" "${S3_API_TIMING_FILE}" "$@"
+}
+
+s3_api_code() {
+  cat "${S3_API_CODE_FILE}"
+}
+
+s3_api_headers() {
+  [ ! -f "${S3_API_CODE_FILE}.headers" ] || cat "${S3_API_CODE_FILE}.headers"
 }
 
 admin_api() {
@@ -830,6 +863,9 @@ RUSTFS_CONSOLE_ENABLE=${RUSTFS_CONSOLE_ENABLE}
 RUSTFS_OBS_LOGGER_LEVEL=${RUSTFS_OBS_LOGGER_LEVEL}
 RUSTFS_OBS_LOG_DIRECTORY="${RUSTFS_OBS_LOG_DIRECTORY}"
 EOF
+  if [ -n "${ADMIN_ENDPOINT}" ] && [ "${ADMIN_ENDPOINT}" != "${S3_ENDPOINT:-}" ] && [ "${ADMIN_ENDPOINT}" != "${NODE_ENDPOINTS[0]}" ]; then
+    printf 'RUSTFS_ADMIN_LEGACY_ON_S3=false\n'
+  fi
   if [ "${RUSTFS_POOL_VALIDATION_MODE:-0}" = 1 ]; then
     printf 'RUST_LOG=warn,rustfs::ecstore=info,rustfs::rebalance=debug\n'
     printf 'RUSTFS_SCANNER_ENABLED=true\nRUSTFS_SCANNER_START_DELAY_SECS=0\nRUSTFS_SCANNER_CYCLE=2\n'
@@ -1853,33 +1889,34 @@ abort_stale_multipart_uploads() {
     local q="uploads"
     [ -n "${marker_key}" ] && q="${q}&key-marker=${marker_key}"
     [ -n "${marker_id}" ] && q="${q}&upload-id-marker=${marker_id}"
-    body="$(admin_api GET "/${bucket}" "${q}")"
-    code="$(admin_api_code)"
-    [ "${code}" = "200" ] || die "list multipart uploads failed (HTTP ${code}; $(admin_api_headers)): ${body}"
+    body="$(s3_api GET "/${bucket}" "${q}")"
+    code="$(s3_api_code)"
+    [ "${code}" = "200" ] || die "list multipart uploads failed (HTTP ${code}; $(s3_api_headers)): ${body}"
     loops=$((loops + 1))
     [ "${loops}" -gt 100 ] && die "multipart upload listing did not terminate (pagination loop)"
     # Split the one-line XML into one <Upload>...</Upload> block per line.
     while IFS= read -r block; do
       [ -z "${block}" ] && continue
-      key="$(printf '%s' "${block}" | grep -oE '<Key>[^<]+</Key>' | sed 's#</\?Key>##g' || true)"
-      id="$(printf '%s' "${block}" | grep -oE '<UploadId>[^<]+</UploadId>' | sed 's#</\?UploadId>##g' || true)"
+      key="$(printf '%s' "${block}" | grep -oE '<Key>[^<]+</Key>' | sed -E 's#</?Key>##g' || true)"
+      id="$(printf '%s' "${block}" | grep -oE '<UploadId>[^<]+</UploadId>' | sed -E 's#</?UploadId>##g' || true)"
       if [ -n "${key}" ] && [ -n "${id}" ]; then
         any=1
         log "aborting incomplete multipart upload ${id} for ${key}"
-        admin_api DELETE "/${bucket}/${key}" "uploadId=${id}" ""
-        code="$(admin_api_code)"
+        s3_api DELETE "/${bucket}/${key}" "uploadId=${id}" ""
+        code="$(s3_api_code)"
         [ "${code}" = "200" ] || [ "${code}" = "204" ] \
           || die "abort multipart upload failed (HTTP ${code}) for ${key} ${id}"
       fi
-    done < <(printf '%s' "${body}" | sed 's#</Upload>#</Upload>\n#g' | grep '<Upload>')
-    marker_key="$(printf '%s' "${body}" | grep -oE '<NextKeyMarker>[^<]+</NextKeyMarker>' | sed 's#</\?NextKeyMarker>##g' | head -1 || true)"
-    marker_id="$(printf '%s' "${body}" | grep -oE '<NextUploadIdMarker>[^<]+</NextUploadIdMarker>' | sed 's#</\?NextUploadIdMarker>##g' | head -1 || true)"
+    done < <(printf '%s' "${body}" | sed 's#</Upload>#</Upload>\
+#g' | grep '<Upload>')
+    marker_key="$(printf '%s' "${body}" | grep -oE '<NextKeyMarker>[^<]+</NextKeyMarker>' | sed -E 's#</?NextKeyMarker>##g' | head -1 || true)"
+    marker_id="$(printf '%s' "${body}" | grep -oE '<NextUploadIdMarker>[^<]+</NextUploadIdMarker>' | sed -E 's#</?NextUploadIdMarker>##g' | head -1 || true)"
     [ -n "${marker_key}" ] || break
   done
   # Confirm the bucket has no incomplete uploads left before decommission.
-  body="$(admin_api GET "/${bucket}" "uploads")"
-  code="$(admin_api_code)"
-  [ "${code}" = "200" ] || die "re-list multipart uploads failed (HTTP ${code}; $(admin_api_headers)): ${body}"
+  body="$(s3_api GET "/${bucket}" "uploads")"
+  code="$(s3_api_code)"
+  [ "${code}" = "200" ] || die "re-list multipart uploads failed (HTTP ${code}; $(s3_api_headers)): ${body}"
   if printf '%s' "${body}" | grep -q '<Upload>'; then
     die "multipart upload cleanup incomplete: ${bucket} still has incomplete uploads"
   fi
@@ -1937,7 +1974,7 @@ step9_decommission() {
     fi
     local retired="${NODES[0]}" retired_endpoint="${NODE_ENDPOINTS[0]}" node
     local -a NODES=("${NODES[@]:1}") NODE_ENDPOINTS=("${NODE_ENDPOINTS[@]:1}")
-    local ADMIN_ENDPOINT="${NODE_ENDPOINTS[0]}"
+    local S3_ENDPOINT="${NODE_ENDPOINTS[0]}" ADMIN_ENDPOINT="${NODE_ADMIN_ENDPOINTS[1]:-${ADMIN_ENDPOINT}}"
     if [ "${HOT_RELOAD}" -eq 1 ]; then
       log "decommission done; removing pool ${DECOMMISSION_POOL_ID} through hot-reload on the surviving nodes"
       confirm "About to enter decommission maintenance mode and hot-reload surviving nodes. Continue?"
@@ -1983,7 +2020,7 @@ step10_survivor_metadata() {
   fi
   local body ids probe_bucket="pool-step10-survivor" code node found
   local -a NODES=("${NODES[@]:1}") NODE_ENDPOINTS=("${NODE_ENDPOINTS[@]:1}")
-  local ADMIN_ENDPOINT="${NODE_ENDPOINTS[0]}"
+  local S3_ENDPOINT="${NODE_ENDPOINTS[0]}" ADMIN_ENDPOINT="${NODE_ADMIN_ENDPOINTS[1]:-${ADMIN_ENDPOINT}}"
   # (a) pool ids must stay unique after the removal (the stale-id bug also
   # collided a re-added pool with the survivor's id).
   body="$(admin_api GET /rustfs/admin/v3/pools/list "")"
@@ -1996,13 +2033,13 @@ step10_survivor_metadata() {
   log "pool ids unique after removal: ${ids}"
   # (b) bucket metadata writes must succeed on the survivors: a create +
   # delete round-trip persists pool/bucket metadata.
-  body="$(admin_api PUT "/${probe_bucket}" "")"
-  code="$(admin_api_code)"
+  body="$(s3_api PUT "/${probe_bucket}" "")"
+  code="$(s3_api_code)"
   if [ "${code}" != "200" ] && [ "${code}" != "409" ]; then
     die "create-bucket on surviving pools returned HTTP ${code} (rustfs#8726): ${body}"
   fi
-  body="$(admin_api DELETE "/${probe_bucket}" "")"
-  code="$(admin_api_code)"
+  body="$(s3_api DELETE "/${probe_bucket}" "")"
+  code="$(s3_api_code)"
   if [ "${code}" != "200" ] && [ "${code}" != "204" ] && [ "${code}" != "404" ]; then
     die "delete-bucket on surviving pools returned HTTP ${code} (rustfs#8726): ${body}"
   fi
@@ -2026,13 +2063,13 @@ step10_survivor_metadata() {
   done
   verify_stage_readiness "${#NODES[@]}"
   verify_pools "${#NODES[@]}"
-  body="$(admin_api PUT "/${probe_bucket}" "")"
-  code="$(admin_api_code)"
+  body="$(s3_api PUT "/${probe_bucket}" "")"
+  code="$(s3_api_code)"
   if [ "${code}" != "200" ] && [ "${code}" != "409" ]; then
     die "post-restart create-bucket returned HTTP ${code} (rustfs#8726): ${body}"
   fi
-  body="$(admin_api DELETE "/${probe_bucket}" "")"
-  code="$(admin_api_code)"
+  body="$(s3_api DELETE "/${probe_bucket}" "")"
+  code="$(s3_api_code)"
   if [ "${code}" != "200" ] && [ "${code}" != "204" ] && [ "${code}" != "404" ]; then
     die "post-restart delete-bucket returned HTTP ${code} (rustfs#8726): ${body}"
   fi
@@ -2061,9 +2098,11 @@ Options:
   --reset                    Reset all nodes (stop services, wipe data dirs + config). Destructive!
   --ssh-user USER            SSH user for the nodes (default azureuser)
   --ssh-port PORT            SSH port for the nodes (default 22)
-  --endpoint URL             Legacy fallback for both admin and warp endpoints
+  --endpoint URL             S3 endpoint, also the fallback for admin and warp
   --rc-endpoint URL          Deprecated alias for --endpoint
-  --admin-endpoint URL       Direct active-node endpoint for admin and S3 cleanup requests
+  --admin-endpoint URL       Management endpoint for pool operations only
+  --node-admin-endpoints MAP Space-separated nodeN=URL pairs (RUSTFS_POOL_ADMIN_ENDPOINTS)
+                             Direct management origins follow S3 node order across retirement
   --warp-endpoint URL        Direct active-node endpoint used only by warp
   --proxy-endpoint URL       Optional Nginx/LB storageinfo probe; any anomaly fails clean acceptance
   --proxy-stage-hook FILE    Executable that applies stage-aware proxy membership
@@ -2186,6 +2225,7 @@ main() {
       --endpoint) LEGACY_ENDPOINT="$1"; shift ;;
       --rc-endpoint) LEGACY_ENDPOINT="$1"; shift ;;
       --admin-endpoint) ADMIN_ENDPOINT="$1"; shift ;;
+      --node-admin-endpoints) POOL_ADMIN_ENDPOINTS="$1"; shift ;;
       --warp-endpoint) WARP_ENDPOINT="$1"; shift ;;
       --proxy-endpoint) PROXY_ENDPOINT="$1"; shift ;;
       --proxy-stage-hook) PROXY_STAGE_HOOK="$1"; shift ;;
@@ -2243,7 +2283,7 @@ main() {
   if [ "${DRY_RUN}" -eq 0 ]; then
     log "nodes: ${NODES[*]}  ssh user: ${SSH_USER}  version: ${RUSTFS_VERSION}"
     log "package: ${PACKAGE_URL}"
-    log "endpoints: admin=${ADMIN_ENDPOINT} warp=${WARP_ENDPOINT} proxy=${PROXY_ENDPOINT:-disabled}"
+    log "endpoints: s3=${S3_ENDPOINT} admin=${ADMIN_ENDPOINT} warp=${WARP_ENDPOINT} proxy=${PROXY_ENDPOINT:-disabled}"
   else
     warn "DRY-RUN mode: only printing the commands that would run"
   fi

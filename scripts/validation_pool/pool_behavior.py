@@ -27,7 +27,7 @@ from pathlib import Path
 from typing import Any, Callable
 
 from case_plan import POOL_CASE_IDS as CASE_IDS, pool_harness_scored_cases
-from pool_helpers import active_endpoint_indices, active_fixture_bytes, active_rebalance_fixture_bytes
+from pool_helpers import active_endpoint_indices, active_fixture_bytes, active_rebalance_fixture_bytes, paired_admin_endpoints
 from pool_status import (
     PoolStatusError,
     assert_pool_parity,
@@ -155,6 +155,9 @@ class PoolHarness:
     def __init__(self, args: argparse.Namespace) -> None:
         args.endpoint = args.endpoint.rstrip("/")
         args.node_endpoint = [endpoint.rstrip("/") for endpoint in args.node_endpoint]
+        self.admin_endpoints = paired_admin_endpoints(args.node_endpoint, args.node_admin_endpoints)
+        if args.endpoint not in self.admin_endpoints:
+            self.admin_endpoints[args.endpoint] = (args.admin_endpoint or args.endpoint).rstrip("/")
         self.args = args
         self.evidence_dir = args.evidence_dir.resolve()
         self.case_dir = self.evidence_dir / "cases"
@@ -281,6 +284,9 @@ class PoolHarness:
             "--bucket-lookup",
             "path",
         ]
+        admin = self.admin_endpoints[endpoint]
+        if admin != endpoint:
+            command.extend(["--admin-endpoint", admin])
         result = subprocess.run(
             command,
             env=self.rc_env,
@@ -451,6 +457,8 @@ class PoolHarness:
         body: bytes | None = None,
         timeout: float = 60,
     ) -> tuple[int, dict[str, str], bytes]:
+        if path.startswith(ADMIN_PREFIX + "/"):
+            endpoint = self.admin_endpoints[endpoint]
         url = endpoint.rstrip("/") + urllib.parse.quote(path, safe="/-._~")
         if query:
             url += f"?{query}"
@@ -3415,6 +3423,8 @@ def parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--endpoint", default=os.environ.get("RUSTFS_POOL_ENDPOINT"))
     parser.add_argument("--node-endpoint", action="append", required=True)
+    parser.add_argument("--admin-endpoint", default=os.environ.get("RUSTFS_ADMIN_ENDPOINT"))
+    parser.add_argument("--node-admin-endpoints", default=os.environ.get("RUSTFS_POOL_ADMIN_ENDPOINTS", ""))
     parser.add_argument("--access-key", default=os.environ.get("RUSTFS_ACCESS_KEY"))
     parser.add_argument("--secret-key", default=os.environ.get("RUSTFS_SECRET_KEY"))
     parser.add_argument("--region", default=os.environ.get("RUSTFS_REGION", "us-east-1"))
@@ -3444,7 +3454,16 @@ def parse_args() -> argparse.Namespace:
         parser.error("endpoint, access key, and secret key are required")
     if len(args.node_endpoint) not in {2, 4}:
         parser.error("--node-endpoint must be supplied exactly two or four times")
-    for value in (args.endpoint, *args.node_endpoint):
+    origins = [args.endpoint, *args.node_endpoint]
+    if args.admin_endpoint:
+        origins.append(args.admin_endpoint)
+    if args.admin_endpoint and args.admin_endpoint.rstrip("/") != args.endpoint.rstrip("/") and not args.node_admin_endpoints:
+        parser.error("--node-admin-endpoints is required for per-node management on a split deployment")
+    try:
+        paired_admin_endpoints([item.rstrip("/") for item in args.node_endpoint], args.node_admin_endpoints)
+    except ValueError as exc:
+        parser.error(str(exc))
+    for value in origins:
         parsed = urllib.parse.urlparse(value)
         if (
             parsed.scheme not in {"http", "https"}

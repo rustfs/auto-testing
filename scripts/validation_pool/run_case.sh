@@ -29,13 +29,22 @@ configure_pool_layout() {
       HOT_RELOAD=1
     fi
   fi
-  NODE_ENDPOINTS=("${NODE_ENDPOINTS[@]:0:${#NODES[@]}}")
-  [ "${#NODE_ENDPOINTS[@]}" -eq "${#NODES[@]}" ] || die "missing pool node endpoints"
   LEGACY_ENDPOINT="${NODE_ENDPOINTS[0]}"
-  ADMIN_ENDPOINT="${NODE_ENDPOINTS[0]}"
   WARP_ENDPOINT="${NODE_ENDPOINTS[0]}"
   ASSUME_YES=1
   resolve_endpoints
+  NODE_ENDPOINTS=("${NODE_ENDPOINTS[@]:0:${#NODES[@]}}")
+  NODE_ADMIN_ENDPOINTS=("${NODE_ADMIN_ENDPOINTS[@]:0:${#NODES[@]}}")
+  if [ -n "${POOL_ADMIN_ENDPOINTS}" ]; then
+    local i pairs=()
+    for ((i=0; i<${#NODES[@]}; i++)); do
+      pairs+=("node$((i+1))=${NODE_ADMIN_ENDPOINTS[i]}")
+    done
+    export RUSTFS_POOL_ADMIN_ENDPOINTS="${pairs[*]}"
+  fi
+  if [ "${#NODE_ADMIN_ENDPOINTS[@]}" -ne "${#NODES[@]}" ]; then
+    die "set RUSTFS_POOL_ADMIN_ENDPOINTS with one nodeN=URL per pool node for split management"
+  fi
 }
 MARKER=/etc/rustfs-pool-validation-id
 
@@ -188,12 +197,12 @@ expand_with_integrity_probe() (
   seed_pool_probe_objects
   expand_fixture_pools
   while IFS=$'\t' read -r key ignored; do
-    admin_api DELETE "/${PROBE_BUCKET}/${key}" "" >/dev/null
-    code="$(admin_api_code)"
+    s3_api DELETE "/${PROBE_BUCKET}/${key}" "" >/dev/null
+    code="$(s3_api_code)"
     [ "${code}" = 204 ] || die "probe object cleanup returned HTTP ${code}"
   done < "${PROBE_MANIFEST_FILE}"
-  admin_api DELETE "/${PROBE_BUCKET}" "" >/dev/null
-  code="$(admin_api_code)"
+  s3_api DELETE "/${PROBE_BUCKET}" "" >/dev/null
+  code="$(s3_api_code)"
   [ "${code}" = 204 ] || die "probe bucket cleanup returned HTTP ${code}"
 )
 
@@ -304,7 +313,7 @@ run_validation() {
   PACKAGE_URL="$(jq -er '.package_url' "${candidate}")"
   PACKAGE_SHA256="$(jq -er '.package_sha256' "${candidate}")"
   [[ "${PACKAGE_SHA256}" =~ ^[0-9a-f]{64}$ ]] || die "invalid candidate SHA-256"
-  export RUSTFS_NODES="${NODES[*]}" RUSTFS_ADMIN_ENDPOINT="${NODE_ENDPOINTS[0]}"
+  export RUSTFS_NODES="${NODES[*]}" RUSTFS_ADMIN_ENDPOINT="${ADMIN_ENDPOINT}"
   export POOL_VALIDATION_RUN_ID="${case_id}-$(date +%s)-$$"
   mkdir -p "${artifacts}/cases" "${artifacts}/evidence/${case_id}/pool"
   local evidence="${artifacts}/evidence/${case_id}" harness="${artifacts}/evidence/${case_id}/pool"

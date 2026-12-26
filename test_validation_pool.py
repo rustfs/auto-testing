@@ -14,7 +14,9 @@ from unittest.mock import Mock, create_autospec, patch
 from urllib.parse import parse_qsl
 
 from scripts.validation_pool.case_plan import POOL_CASE_IDS, pool_harness_scored_cases
-from scripts.validation_pool.pool_helpers import active_endpoint_indices, active_fixture_bytes, active_rebalance_fixture_bytes
+from scripts.validation_pool.pool_helpers import (
+    active_endpoint_indices, active_fixture_bytes, active_rebalance_fixture_bytes, paired_admin_endpoints,
+)
 
 sys.path.insert(0, str(Path(__file__).parent / "scripts/validation_pool"))
 from pool_behavior import PoolHarness
@@ -27,6 +29,59 @@ from pool_status import (
 
 
 class PoolContractTest(unittest.TestCase):
+    def test_management_origins_follow_the_data_node_after_retirement(self) -> None:
+        nodes = ["http://data1:8700", "http://data2:8900"]
+        admins = ["http://admin1:9605", "http://admin2:9743"]
+        spec = f"node2={admins[1]} node1={admins[0]}"
+        self.assertEqual(paired_admin_endpoints(nodes, ""), dict(zip(nodes, nodes)))
+        self.assertEqual(paired_admin_endpoints(nodes, spec), dict(zip(nodes, admins)))
+        for invalid in [spec.split()[0], spec + " node1=http://other:9003",
+                        f"node1={nodes[1]} node2={admins[1]}", f"node1={admins[0]} node2={admins[0]}",
+                        "node1=http://user@admin1:9090 node2=http://admin2:9090",
+                        "node1=http://admin1:9090/path node2=http://admin2:9090"]:
+            with self.subTest(invalid=invalid), self.assertRaises(ValueError):
+                paired_admin_endpoints(nodes, invalid)
+        with tempfile.TemporaryDirectory() as temp, patch.object(PoolHarness, "s3_client", side_effect=lambda url: url):
+            harness = PoolHarness(SimpleNamespace(
+                endpoint=nodes[0], node_endpoint=nodes, node_admin_endpoints=spec, evidence_dir=Path(temp),
+                rc_bin="rc", run_id="split", access_key="example", secret_key="example-secret", region="us-east-1",
+            ))
+            self.addCleanup(harness.close)
+            harness.rc_configured = True
+            with patch("pool_behavior.subprocess.run", return_value=SimpleNamespace(returncode=0)) as command:
+                harness.select_control_endpoint("retired")
+            self.assertEqual(harness.client, nodes[1])
+            argv = command.call_args.args[0]
+            self.assertIn(nodes[1], argv)
+            self.assertEqual(argv[argv.index("--admin-endpoint") + 1], admins[1])
+            with patch("pool_behavior.urllib.request.build_opener") as opener:
+                harness.signed_request(harness.args.endpoint, "GET", "/rustfs/admin/v3/pools/list")
+                request = opener.return_value.open.call_args.args[0]
+                self.assertEqual(request.full_url, admins[1] + "/rustfs/admin/v3/pools/list")
+                self.assertIn("AWS4-HMAC-SHA256", request.get_header("Authorization"))
+
+    def test_layout_keeps_node_pairs_and_legacy_fallback_before_deployment(self) -> None:
+        root = Path(__file__).parent
+        script = (root / "scripts/validation_pool/run_case.sh").read_text()
+        layout = script[script.index("configure_pool_layout() {"):script.index("MARKER=")]
+        harness = 'RUSTFS_POOL_SCRIPT_SOURCE_ONLY=1 source ./rustfs_pool_expand.sh\n' + layout + """
+configure_pool_layout pool.status
+echo "$ADMIN_ENDPOINT|$S3_ENDPOINT|${NODE_ADMIN_ENDPOINTS[*]}|${RUSTFS_POOL_ADMIN_ENDPOINTS:-}"
+"""
+        data = ["http://localhost:8100", "http://localhost:8102", "http://localhost:8104", "http://localhost:8106"]
+        admin = ["http://localhost:9510", "http://localhost:9513", "http://localhost:9516", "http://localhost:9519"]
+        full = " ".join(f"node{i+1}={admin[i]}" for i in reversed(range(4)))
+        selected = " ".join(f"node{i+1}={admin[i]}" for i in range(2))
+        for spec, expected in [("", data), (selected, admin), (full, admin)]:
+            with self.subTest(spec=spec):
+                result = subprocess.run(
+                    ["bash", "-c", harness], cwd=root, text=True, capture_output=True, timeout=10,
+                    env={**os.environ, "RUSTFS_NODE_ENDPOINTS": " ".join(data), "RUSTFS_NODES": "one two three four",
+                         "RUSTFS_CONTROL_ENDPOINT": "", "RUSTFS_ADMIN_ENDPOINT": "", "RUSTFS_POOL_ADMIN_ENDPOINTS": spec},
+                )
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertEqual(result.stdout.strip(), f"{expected[0]}|{data[0]}|{' '.join(expected[:2])}|{selected if spec else ''}")
+
     def test_expansion_hook_seeds_checks_and_removes_its_own_probe(self) -> None:
         script = (Path(__file__).parent / "scripts/validation_pool/run_case.sh").read_text()
         hook = script[script.index("check_marker() {"):script.index("\nhook_json() {")]
@@ -45,11 +100,11 @@ step5_expand_pool2() {
     [ "$MODE" != corrupt ] || exit 38
     touch "$TRACE/verified"
 }
-admin_api() {
+s3_api() {
     [ "$1" = DELETE ] && [ -f "$TRACE/verified" ] || exit 39
     printf '%s\n' "$2" >> "$TRACE/deleted"
 }
-admin_api_code() { if [ "$MODE" = cleanup-error ]; then echo 503; else echo 204; fi; }
+s3_api_code() { if [ "$MODE" = cleanup-error ]; then echo 503; else echo 204; fi; }
 '''
         for mode in ("healthy", "corrupt", "cleanup-error"):
             with self.subTest(mode=mode), tempfile.TemporaryDirectory() as temp:

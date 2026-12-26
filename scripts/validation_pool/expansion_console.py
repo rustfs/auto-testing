@@ -206,11 +206,18 @@ def _submit_response(
     *,
     sent: dict,
     require_ok: bool = True,
+    admin_endpoint: str | None = None,
 ) -> tuple[int, dict]:
+    # These four Console mutations still use v3. Pin the authority before the
+    # click so a redirect cannot change the expected management origin.
+    origin = _origin(admin_endpoint or page.url)
+
     def matching(response):
+        target = urlsplit(response.url)
         return (
-            _origin(response.url) == _origin(page.url)
-            and urlsplit(response.url).path == f"/rustfs/admin/v3/pools/{path}"
+            _origin(response.url) == origin
+            and target.path == f"/rustfs/admin/v3/pools/{path}"
+            and not target.query and not target.fragment
             and response.request.method == "POST"
         )
 
@@ -229,8 +236,8 @@ def _submit_response(
     return getattr(response, "status", 200 if response.ok else 400), result if isinstance(result, dict) else {}
 
 
-def _submit(page, path: str, click: Callable[[], None], *, sent: dict) -> dict:
-    _, result = _submit_response(page, path, click, sent=sent, require_ok=True)
+def _submit(page, path: str, click: Callable[[], None], *, sent: dict, admin_endpoint: str | None = None) -> dict:
+    _, result = _submit_response(page, path, click, sent=sent, require_ok=True, admin_endpoint=admin_endpoint)
     return result
 
 
@@ -283,6 +290,7 @@ def _check_invalid_candidate(
     page,
     invalid_volumes: str,
     *,
+    admin_endpoint: str | None = None,
     expected_diagnostic=CONSOLE_GEOMETRY_REJECTION,
     expect_fn=None,
 ) -> dict:
@@ -293,6 +301,7 @@ def _check_invalid_candidate(
         "config/check",
         _button(page, "Check Configuration").click,
         sent={"mode": "expand", "volumesSpec": invalid_volumes},
+        admin_endpoint=admin_endpoint,
         require_ok=False,
     )
     if status == 200:
@@ -366,6 +375,7 @@ def _wait_for_console_preflight(
     page,
     candidate: dict,
     *,
+    admin_endpoint: str | None = None,
     deadline_seconds: float = 45.0,
     poll_interval: float = 1.0,
 ) -> dict:
@@ -377,6 +387,7 @@ def _wait_for_console_preflight(
             "preflight",
             _button(page, "Run Preflight Check").click,
             sent=candidate,
+            admin_endpoint=admin_endpoint,
             require_ok=False,
         )
         if status == 200 and preflight.get("readyForHotReload") is True:
@@ -404,12 +415,12 @@ def _abort_maintenance_request(
     mode: str = "expand",
     timeout: float = 15.0,
 ) -> tuple[int, str]:
-    """Submit a SigV4-signed maintenance/exit (apply=false) cleanup request to the Console origin."""
+    """Submit a SigV4-signed maintenance/exit (apply=false) cleanup request to the trusted management origin."""
     from botocore.auth import S3SigV4Auth
     from botocore.awsrequest import AWSRequest
     from botocore.credentials import Credentials
 
-    scheme, netloc = _origin(base)
+    scheme, netloc = _origin(_target(base))
     exit_url = f"{scheme}://{netloc}/rustfs/admin/v3/pools/maintenance/exit"
     body = json.dumps({"mode": mode, "apply": False}).encode("utf-8")
     headers = {"Content-Type": "application/json"}
@@ -436,11 +447,13 @@ def apply_via_console(
     expanded_pools: Sequence[tuple[int, int, int]] | None = None,
     invalid_volumes: str | None = None,
     abort_maintenance: Callable[[], None] | None = None,
+    admin_endpoint: str | None = None,
 ) -> dict:
     """Submit the literal expansion candidate through the shipped Console and verify all 3 pool pages."""
     from playwright.sync_api import sync_playwright
 
     base = _target(url)
+    management = _target(admin_endpoint) if admin_endpoint else base
     initial_count = len(initial_pools) if initial_pools else 1
     checks: dict[str, object] = {}
     maintenance_active = False
@@ -471,6 +484,7 @@ def apply_via_console(
             entered = _submit(
                 page, "maintenance/enter", _dialog_button(page, "Enter Maintenance Mode").click,
                 sent={"mode": "expand"},
+                admin_endpoint=management,
             )
             if entered.get("active") is True:
                 maintenance_active = True
@@ -484,20 +498,23 @@ def apply_via_console(
             page.locator("#target-volumes-expand").wait_for()
 
             if invalid_volumes:
-                checks["invalidCandidateAlert"] = _check_invalid_candidate(page, invalid_volumes)
+                checks["invalidCandidateAlert"] = _check_invalid_candidate(page, invalid_volumes, admin_endpoint=management)
 
             prepare()
             page.locator("#target-volumes-expand").fill(target_volumes)
             candidate = {"mode": "expand", "volumesSpec": target_volumes}
-            config = _submit(page, "config/check", _button(page, "Check Configuration").click, sent=candidate)
+            config = _submit(
+                page, "config/check", _button(page, "Check Configuration").click, sent=candidate, admin_endpoint=management,
+            )
             if config.get("valid") is not True or config.get("canExitMaintenance") is not True:
                 raise ValueError("Console candidate did not pass the configuration check")
-            _wait_for_console_preflight(page, candidate)
+            _wait_for_console_preflight(page, candidate, admin_endpoint=management)
             _button(page, "Exit Maintenance & Hot-Reload").click()
             cutover_started = time.monotonic()
             result = _submit(
                 page, "maintenance/exit", _dialog_button(page, "Hot-Reload Now").click,
                 sent={**candidate, "apply": True},
+                admin_endpoint=management,
             )
             cutover_finished = time.monotonic()
             if result.get("maintenanceExited") is True:
@@ -524,7 +541,7 @@ def apply_via_console(
                     if abort_maintenance is not None:
                         abort_maintenance()
                     else:
-                        _abort_maintenance_request(base, access_key, secret_key, mode="expand")
+                        _abort_maintenance_request(management, access_key, secret_key, mode="expand")
                 except Exception:
                     pass
             raise

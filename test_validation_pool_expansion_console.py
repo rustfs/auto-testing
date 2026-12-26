@@ -90,6 +90,13 @@ class ExpansionConsoleTests(TestCase):
         click.assert_called_once()
         matches = page.expect_response.call_args.args[0]
         self.assertTrue(matches(response))
+        _submit(page, "preflight", click, sent={"mode": "expand"}, admin_endpoint="http://127.0.0.1:19347")
+        split = page.expect_response.call_args.args[0]
+        self.assertFalse(split(response))
+        managed = response.url.replace(":9001/", ":19347/")
+        self.assertTrue(split(SimpleNamespace(url=managed, request=response.request)))
+        self.assertFalse(split(SimpleNamespace(url=managed + "?apply=true", request=response.request)))
+        self.assertFalse(split(SimpleNamespace(url=managed, request=SimpleNamespace(method="GET"))))
         self.assertFalse(matches(SimpleNamespace(url=response.url.replace("127.0.0.1", "127.0.0.2"))))
         with self.assertRaisesRegex(ValueError, "different preflight"):
             _submit(page, "preflight", click, sent={"mode": "expand", "volumesSpec": "wrong"})
@@ -545,8 +552,9 @@ class ExpansionConsoleTests(TestCase):
              ), \
              self.assertRaisesRegex(RuntimeError, "rejected candidate fatally"):
             apply_via_console(
-                console_url, "test-ak", "test-sk", "pool0 pool1", lambda: None,
+                "http://127.0.0.1:18008", "test-ak", "test-sk", "pool0 pool1", lambda: None,
                 initial_pools=((1, 4, 2),), expanded_pools=((1, 4, 2), (1, 4, 2)),
+                admin_endpoint=console_url,
             )
         browser.close.assert_called_once()
         self.assertEqual(len(recorded_aborts), 1)

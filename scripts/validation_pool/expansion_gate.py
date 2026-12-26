@@ -797,6 +797,7 @@ class Fixture:
         self.evidence = evidence
         self.nodes = tuple(nodes)
         self.console = console
+        self.admin_ports: dict[int, int] = {}
         self.node_drives = (
             {node: tuple(node_drives[node]) for node in self.nodes}
             if node_drives is not None
@@ -893,11 +894,14 @@ class Fixture:
     def start_new(self, nodes, *, binary: Path | None = None) -> None:
         # The minimal Ubuntu image has no CA bundle for the internode HTTP client.
         ca_bundle = Path(ssl.get_default_verify_paths().cafile or httpsession.get_cert_path(True)).resolve(strict=True)
-        console_args = (
-            ("--publish", "127.0.0.1::9001", "--env", "RUSTFS_CONSOLE_ADDRESS=0.0.0.0:9001",
-             "--env", "RUSTFS_CONSOLE_ENABLE=true")
-            if self.console else ("--env", "RUSTFS_CONSOLE_ENABLE=false")
-        )
+        # In an upgrade, only the legacy source binary shares the S3 listener.
+        # Docker assigns both host ports independently, even with the UI off.
+        legacy = binary is not None and binary != self.binary
+        console_args = ["--env", f"RUSTFS_CONSOLE_ENABLE={str(self.console).lower()}"]
+        if not legacy and "RUSTFS_ADMIN_LEGACY_ON_S3" not in self.server_env:
+            console_args.extend(["--env", "RUSTFS_ADMIN_LEGACY_ON_S3=false"])
+        if self.console or not legacy:
+            console_args.extend(["--publish", "127.0.0.1::9001", "--env", "RUSTFS_CONSOLE_ADDRESS=0.0.0.0:9001"])
         for node in nodes:
             env = os.environ | self.server_env | {
                 "RUSTFS_ACCESS_KEY": self.credentials.access_key,
@@ -927,6 +931,7 @@ class Fixture:
                 f"set -a; . {CONFIG_PATH}; set +a; exec /opt/rustfs server",
                 env=env,
             )
+            self.admin_ports[node] = 9000 if legacy else 9001
             self.started.append(node)
 
     def replace_binary(self, nodes: tuple[int, ...], binary: Path, label: str) -> None:
@@ -958,6 +963,9 @@ class Fixture:
 
     def endpoint(self, node: int, port: int = 9000) -> str:
         return "http://" + run("docker", "port", self.name(node), f"{port}/tcp")
+
+    def admin_endpoint(self, node: int) -> str:
+        return self.endpoint(node, self.admin_ports[node])
 
     def request(self, endpoint: str, method: str, path: str, payload=None):
         url = endpoint + path
@@ -1000,7 +1008,7 @@ class Fixture:
         wait_for(f"S3 readiness on nodes {nodes}", all_ready)
 
     def admin(self, node: int, method: str, path: str, body=None):
-        code, raw = self.request(self.endpoint(node), method, ADMIN + path, body)
+        code, raw = self.request(self.admin_endpoint(node), method, ADMIN + path, body)
         try:
             document = json.loads(raw)
         except ValueError:
@@ -4321,6 +4329,7 @@ def positive_trial(cluster, scenario: ExpansionScenario, mode: str, inspector) -
                         cluster.secret,
                         target_volumes,
                         prepare_console_joiners,
+                        admin_endpoint=cluster.admin_endpoint(1),
                         initial_pools=tuple((p.set_count, p.stripe_width, p.parity) for p in active_profiles),
                         expanded_pools=tuple((p.set_count, p.stripe_width, p.parity) for p in next_profiles),
                         invalid_volumes=_invalid_mixed_width_candidate(active_volumes, first_pool.stripe_width),

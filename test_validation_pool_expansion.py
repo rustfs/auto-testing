@@ -1167,6 +1167,27 @@ class ExpansionGateTests(unittest.TestCase):
                     time.sleep(0.05)
                     window["end"] = time.monotonic()
 
+    def test_upgrade_uses_the_node_management_port_after_replacement_even_without_console(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            bundle = root / "ca.pem"
+            bundle.touch()
+            fixture = gate.Fixture(root, root / "target", "image", root, (1, 2), False)
+            with patch("ssl.get_default_verify_paths", return_value=Mock(cafile=str(bundle))), \
+                 patch.object(gate, "run") as invoke:
+                fixture.start_new((1,), binary=root / "source")
+                self.assertNotIn("127.0.0.1::9001", invoke.call_args.args)
+                fixture.start_new((2,))
+                self.assertIn("127.0.0.1::9001", invoke.call_args.args)
+                self.assertIn("RUSTFS_CONSOLE_ENABLE=false", invoke.call_args.args)
+                self.assertIn("RUSTFS_ADMIN_LEGACY_ON_S3=false", invoke.call_args.args)
+            with patch.object(fixture, "endpoint", side_effect=lambda node, port=9000: f"node{node}:{port}"), \
+                 patch.object(fixture, "request", return_value=(200, "[]")) as request:
+                fixture.admin(1, "GET", "/pools/list")
+                self.assertEqual(request.call_args.args[0], "node1:9000")
+                fixture.admin(2, "GET", "/pools/list")
+                self.assertEqual(request.call_args.args[0], "node2:9001")
+
     def test_fixture_start_new_raises_nofile_ulimit_and_put_fixtures_exceeds_w16_inline_limit(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
