@@ -14,6 +14,7 @@ PERF_CASES: tuple[str, ...] = (
     "perf.scanner-speed-budget-compliance",
     "perf.scanner-soak-6h",
     "perf.scanner-soak-24h",
+    "perf.chaos-degraded-foreground-abba",
 )
 
 # Maps each canonical perf case to (source_assertion, evaluation assertion_group key).
@@ -72,6 +73,20 @@ PERF_CASE_ASSERTIONS: dict[str, tuple[tuple[str, str], ...]] = {
         (
             "All six ScannerWorkSource duties advance continuously and all soak buckets finish with usage_value_state == certified and clean resource teardown.",
             "certification_and_anti_vacuity",
+        ),
+    ),
+    "perf.chaos-degraded-foreground-abba": (
+        (
+            "Interleaved A-B-B-A chaos-degraded foreground matrix across PUT, GET, HEAD, and LIST retains throughput ratio >= 0.92 (warn < 0.95) with error rate == 0.0 and zero HTTP 503 responses.",
+            "throughput_and_errors",
+        ),
+        (
+            "Foreground P99 latency ratio remains <= 1.15 flash / 1.25 hdd (P99.9 <= 1.25 flash / 1.40 hdd) and foreground I/O stalls never exceed max_stall_secs under concurrent background chaos.",
+            "tail_latency_and_stalls",
+        ),
+        (
+            "Anti-vacuity telemetry proves concurrent active Scanner, >= 20-way Admin snapshot polling, and active EC Heal under degraded-pool fault all ran without vacuity or leaked faults.",
+            "concurrent_chaos_anti_vacuity",
         ),
     ),
 }
@@ -203,6 +218,19 @@ def render_markdown_summary(
                 lines.append(
                     f"| {wl} | {r['tput_b_over_a']:.3f} | {r['tput_c_over_a']:.3f} | "
                     f"{r['p99_b_over_a']:.3f}x | {r['p99_c_over_a']:.3f}x | {r['p999_c_over_a']:.3f}x |"
+                )
+        elif case_id == "perf.chaos-degraded-foreground-abba" and ev.get("comparisons"):
+            lines.extend(
+                [
+                    "| Workload | Chaos/Base Tput | Chaos/Base P95 | Chaos/Base P99 | Chaos/Base P99.9 |",
+                    "| --- | --- | --- | --- | --- |",
+                ]
+            )
+            for wl, data in sorted(ev["comparisons"].items()):
+                r = data["ratios"]
+                lines.append(
+                    f"| {wl} | {r['tput_b_over_a']:.3f} | {r['p95_b_over_a']:.3f}x | "
+                    f"{r['p99_b_over_a']:.3f}x | {r['p999_b_over_a']:.3f}x |"
                 )
         elif case_id == "perf.scanner-speed-budget-compliance" and ev.get("speed_rates"):
             lines.extend(["| Speed Profile | Scan Throughput (obj/s) |", "| --- | --- |"])

@@ -12541,6 +12541,33 @@
             ],
             "case_ids": []
           }
+        },
+        {
+          "id": "perf.chaos-degraded-foreground-abba",
+          "source_status": "implemented",
+          "priority": "P0",
+          "channels": [
+            "admin-api",
+            "s3-api",
+            "ssh",
+            "prometheus"
+          ],
+          "assertions": [
+            "Interleaved A-B-B-A chaos-degraded foreground matrix across PUT, GET, HEAD, and LIST retains throughput ratio >= 0.92 (warn < 0.95) with error rate == 0.0 and zero HTTP 503 responses.",
+            "Foreground P99 latency ratio remains <= 1.15 flash / 1.25 hdd (P99.9 <= 1.25 flash / 1.40 hdd) and foreground I/O stalls never exceed max_stall_secs under concurrent background chaos.",
+            "Anti-vacuity telemetry proves concurrent active Scanner, >= 20-way Admin snapshot polling, and active EC Heal under degraded-pool fault all ran without vacuity or leaked faults."
+          ],
+          "probes": {
+            "executionMode": "configured-endpoint",
+            "runner": "scripts/perf_gate/run_case.sh",
+            "matrix": "A-B-B-A"
+          },
+          "reuse_candidates": {
+            "suites": [
+              "rustfs-scanner-perf-gate.sh"
+            ],
+            "case_ids": []
+          }
         }
       ]
     }

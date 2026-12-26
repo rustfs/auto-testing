@@ -5,11 +5,13 @@ from __future__ import annotations
 import argparse
 from collections import Counter
 import json
+import math
 import os
 from pathlib import Path
 import re
 import sys
 import tempfile
+import threading
 import time
 from typing import Any, Callable, Mapping
 
@@ -18,10 +20,13 @@ if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
 from scripts.perf_gate.gates import (
+    CHAOS_MIN_ADMIN_POLL_CONCURRENCY,
     SPEED_PROFILES,
     PerfGateThresholds,
     abba_schedule,
+    chaos_abba_schedule,
     evaluate_abba_matrix,
+    evaluate_chaos_degraded_foreground_abba,
     evaluate_soak_stability,
     evaluate_speed_budget_compliance,
 )
@@ -112,7 +117,106 @@ def evaluate_perf_case(
             duration_hours_target=24.0,
             thresholds=thresholds,
         )
+    if case_id == "perf.chaos-degraded-foreground-abba":
+        return evaluate_chaos_degraded_foreground_abba(
+            observations.get("phases") or [],
+            thresholds=thresholds,
+            media=media,
+            historical_baseline=historical_baseline,
+        )
     raise ValueError(f"unsupported perf gate case: {case_id}")
+
+
+class AdminSnapshotPoller:
+    """Runs N-way concurrent Admin snapshot polling (/datausageinfo & /scanner/status)."""
+
+    def __init__(
+        self,
+        admin: Any,
+        *,
+        concurrency: int = CHAOS_MIN_ADMIN_POLL_CONCURRENCY,
+        interval_seconds: float = 0.05,
+        join_timeout_seconds: float = 5.0,
+        clock_fn: Callable[[], float] = time.monotonic,
+        sleep_fn: Callable[[float], None] = time.sleep,
+    ) -> None:
+        if concurrency < 1:
+            raise ValueError("AdminSnapshotPoller requires concurrency >= 1")
+        if join_timeout_seconds <= 0:
+            raise ValueError("AdminSnapshotPoller requires join_timeout_seconds > 0")
+        self._admin = admin
+        self.concurrency = concurrency
+        self._interval_seconds = interval_seconds
+        self._join_timeout_seconds = float(join_timeout_seconds)
+        self._clock_fn = clock_fn
+        self._sleep_fn = sleep_fn
+        self._stop = threading.Event()
+        self._lock = threading.Lock()
+        self._threads: list[threading.Thread] = []
+        self._requests_completed = 0
+        self._error_count = 0
+        self._max_poll_latency_ms = 0.0
+        self._max_stall_secs = 0.0
+
+    @property
+    def alive_threads(self) -> tuple[threading.Thread, ...]:
+        return tuple(thread for thread in self._threads if thread.is_alive())
+
+    def _worker(self, worker_idx: int) -> None:
+        paths = ("/rustfs/admin/v3/datausageinfo", "/rustfs/admin/v3/scanner/status")
+        step = 0
+        while not self._stop.is_set():
+            path = paths[(worker_idx + step) % len(paths)]
+            t0 = self._clock_fn()
+            try:
+                self._admin.admin(path)
+                elapsed_s = max(0.0, self._clock_fn() - t0)
+                with self._lock:
+                    self._requests_completed += 1
+                    self._max_poll_latency_ms = max(self._max_poll_latency_ms, elapsed_s * 1000.0)
+                    self._max_stall_secs = max(self._max_stall_secs, elapsed_s)
+            except Exception:  # noqa: BLE001
+                elapsed_s = max(0.0, self._clock_fn() - t0)
+                with self._lock:
+                    self._error_count += 1
+                    self._max_stall_secs = max(self._max_stall_secs, elapsed_s)
+            step += 1
+            if self._interval_seconds > 0 and not self._stop.is_set():
+                self._stop.wait(self._interval_seconds)
+
+    def start(self) -> None:
+        leftover = self.alive_threads
+        if leftover:
+            raise RuntimeError(
+                f"AdminSnapshotPoller cannot start while {len(leftover)} prior worker thread(s) are still alive"
+            )
+        self._stop.clear()
+        self._threads = [
+            threading.Thread(target=self._worker, args=(idx,), daemon=True, name=f"admin-snapshot-poll-{idx}")
+            for idx in range(self.concurrency)
+        ]
+        for thread in self._threads:
+            thread.start()
+
+    def stop(self) -> dict[str, Any]:
+        self._stop.set()
+        deadline = time.monotonic() + self._join_timeout_seconds
+        for thread in self._threads:
+            remaining = max(0.0, deadline - time.monotonic())
+            thread.join(timeout=remaining)
+        alive = [thread for thread in self._threads if thread.is_alive()]
+        self._threads = alive
+        with self._lock:
+            return {
+                "concurrency": self.concurrency,
+                "requests_completed": self._requests_completed,
+                "error_count": self._error_count,
+                "max_poll_latency_ms": self._max_poll_latency_ms,
+                "max_stall_secs": self._max_stall_secs,
+                "dangling_threads": len(alive),
+                "dangling_thread_names": [thread.name for thread in alive],
+                "stopped_cleanly": len(alive) == 0,
+            }
 
 
 def _flatten_node_proc(node_snap: Mapping[str, Any]) -> dict[str, Any]:
@@ -148,6 +252,8 @@ class LivePerfGateDriver:
         readiness_waiter: Callable[[], None] | None = None,
         readiness_timeout: float = 90.0,
         ssh_runner: Callable[[str, str], dict[str, Any]] | None = None,
+        fault_controller: Callable[[str, dict[str, Any]], dict[str, Any]] | None = None,
+        poller_join_timeout_seconds: float = 5.0,
     ) -> None:
         self.hosts = hosts
         self.nodes = nodes
@@ -164,6 +270,8 @@ class LivePerfGateDriver:
         self._readiness_waiter = readiness_waiter
         self.readiness_timeout = readiness_timeout
         self._ssh_runner = ssh_runner
+        self._fault_controller = fault_controller
+        self._poller_join_timeout_seconds = float(poller_join_timeout_seconds)
         self.created_buckets: set[str] = set()
         self._dropin_written = False
 
@@ -627,6 +735,126 @@ class LivePerfGateDriver:
                     "cleanup": cleanup_report,
                 }
 
+            if case_id == "perf.chaos-degraded-foreground-abba":
+                if self._fault_controller is None:
+                    raise ProbeError(
+                        "perf.chaos-degraded-foreground-abba requires a degraded-pool fault controller hook in live mode",
+                        "BLOCKED",
+                        cleanup_status="PASS",
+                    )
+                phases: list[dict[str, Any]] = []
+                current_mode: str | None = None
+                fg_methods = ("put", "get", "head", "list")
+                for spec in chaos_abba_schedule(self.profile.abba_groups):
+                    mode = str(spec["mode"]).upper()
+                    if mode != current_mode:
+                        env_cfg = (
+                            self._env_for_abba_mode("A") if mode == "A" else self._env_for_abba_mode("C")
+                        )
+                        self._apply_cluster_env(env_cfg, admin)
+                        current_mode = mode
+                    snap_start = collector.collect_once()
+                    status_before = (
+                        admin.admin("/rustfs/admin/v3/scanner/status") if mode == "B" else {}
+                    )
+                    poller: AdminSnapshotPoller | None = None
+                    fault_active = False
+                    fault_info: dict[str, Any] = {}
+                    workloads: list[dict[str, Any]] = []
+                    progress_samples: list[dict[str, Any]] = []
+                    phase_start = self._clock_fn()
+                    completed_ops = 0
+                    try:
+                        if mode == "B":
+                            fault_info = dict(self._fault_controller("inject", dict(spec)) or {})
+                            fault_active = True
+                            poller = AdminSnapshotPoller(
+                                admin,
+                                concurrency=CHAOS_MIN_ADMIN_POLL_CONCURRENCY,
+                                interval_seconds=0.02,
+                                join_timeout_seconds=self._poller_join_timeout_seconds,
+                                clock_fn=self._clock_fn,
+                                sleep_fn=self._sleep_fn,
+                            )
+                            poller.start()
+                        for method in fg_methods:
+                            sizes = ("default",) if method in {"head", "list"} else (self.profile.object_sizes[0],)
+                            for size in sizes:
+                                wl = self._run_tracked_warp(
+                                    method,
+                                    hosts=self.hosts,
+                                    bucket=f"perf-chaos-{mode.lower()}-g{spec['group']}p{spec['phase']}",
+                                    output_dir=self.evidence.root / f"chaos-g{spec['group']}-p{spec['phase']}-{mode}-{method}",
+                                    object_size="4KiB" if size == "default" else size,
+                                    concurrency=self.profile.concurrency,
+                                    duration=self.profile.duration,
+                                    objects=self.profile.get_objects,
+                                    warp_bin=self.warp_bin,
+                                )
+                                workloads.append(wl)
+                                sample: dict[str, Any] = {
+                                    "elapsed_secs": max(0.0, self._clock_fn() - phase_start),
+                                }
+                                raw_sample_count = wl.get("sample_count")
+                                if (
+                                    isinstance(raw_sample_count, int)
+                                    and not isinstance(raw_sample_count, bool)
+                                    and raw_sample_count >= 0
+                                ):
+                                    completed_ops += raw_sample_count
+                                    sample["completed_ops"] = completed_ops
+                                raw_stall = wl.get("max_stall_secs")
+                                if raw_stall is None:
+                                    raw_stall = wl.get("stall_secs")
+                                if (
+                                    isinstance(raw_stall, (int, float))
+                                    and not isinstance(raw_stall, bool)
+                                    and math.isfinite(float(raw_stall))
+                                    and float(raw_stall) >= 0.0
+                                ):
+                                    sample["stall_secs"] = float(raw_stall)
+                                if "completed_ops" in sample or "stall_secs" in sample:
+                                    progress_samples.append(sample)
+                    finally:
+                        poll_summary = poller.stop() if poller is not None else None
+                        if fault_active:
+                            rec_info = dict(self._fault_controller("recover", dict(spec)) or {})
+                            fault_info.update(rec_info)
+                    if poll_summary is not None and int(poll_summary.get("dangling_threads", 0)) > 0:
+                        dangling_names = ", ".join(poll_summary.get("dangling_thread_names") or [])
+                        raise ProbeError(
+                            f"AdminSnapshotPoller left {poll_summary['dangling_threads']} live thread(s) "
+                            f"after {self._poller_join_timeout_seconds:.2f}s stop timeout ({dangling_names}); "
+                            "aborting phase to prevent Mode A contamination",
+                            "FAIL",
+                            cleanup_status="FAIL",
+                        )
+                    status_after = (
+                        admin.admin("/rustfs/admin/v3/scanner/status") if mode == "B" else {}
+                    )
+                    snap_end = collector.collect_once()
+                    measured_stalls = [
+                        float(pt["stall_secs"]) for pt in progress_samples if pt.get("stall_secs") is not None
+                    ]
+                    phase_entry: dict[str, Any] = {
+                        **spec,
+                        "workloads": workloads,
+                        "host_telemetry": self._summarize_host_window(snap_start, snap_end),
+                        "progress_samples": progress_samples,
+                    }
+                    if measured_stalls:
+                        phase_entry["foreground_stall_secs"] = max(measured_stalls)
+                    if mode == "B":
+                        phase_entry["scanner_status_before"] = status_before
+                        phase_entry["scanner_status_after"] = status_after
+                        phase_entry["admin_polling"] = poll_summary
+                        phase_entry["ec_heal_fault"] = fault_info
+                    phases.append(phase_entry)
+                collector.stop()
+                cleanup_report = self._cleanup_cluster(admin)
+                cleanup_done = True
+                return {"phases": phases, "cleanup": cleanup_report}
+
             raise ValueError(f"unsupported perf gate case: {case_id}")
         finally:
             collector.stop()
@@ -766,7 +994,7 @@ def execute_perf_case(
 
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--validation-case", help="Canonical perf.scanner-* case ID")
+    parser.add_argument("--validation-case", help="Canonical perf.scanner-* or perf.chaos-* case ID")
     parser.add_argument("--cases", default="perf.scanner-impact-abba", help="Comma-separated case IDs or 'all'")
     parser.add_argument("--candidate-manifest", type=Path, help="Candidate manifest JSON")
     parser.add_argument("--testing-commit", help="40-hex auto-testing commit SHA")
@@ -826,6 +1054,7 @@ def main(argv: list[str] | None = None) -> int:
                             fanout=wl_profile.namespace_fanout,
                         ),
                         "abba_schedule": abba_schedule(wl_profile.abba_groups),
+                        "chaos_abba_schedule": chaos_abba_schedule(wl_profile.abba_groups),
                         "speed_profiles": list(SPEED_PROFILES),
                         "thresholds": thresholds.to_dict(),
                     },
