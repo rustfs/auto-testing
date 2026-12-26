@@ -14,6 +14,7 @@ from scripts.validation_replication.case_plan import (
     BUCKET_CASE_IDS, SITE_CASE_IDS, SITE_GROUP_ACTIVE_CASE_IDS,
 )
 from scripts.validation_replication.verify_result import verify
+from scripts.validation_replication.verify_management_rotation import verify as verify_rotation
 from scripts.validation_replication.oracles import require_version_ids, version_inventory
 
 
@@ -48,15 +49,28 @@ class ReplicationContractTest(unittest.TestCase):
         baseline = [{"Key": "outage-retry", "Value": "before-disconnect"}]
         updated = [{"Key": "outage-retry", "Value": "during-disconnect"}]
         with replication_behavior() as rb:
-            for wrong_arn in (False, True):
-                with self.subTest(wrong_arn=wrong_arn):
+            errors = {
+                "unchanged": None,
+                "wrong-arn": "target ARNs changed",
+                "rotated": None,
+                "stale-route": "deferred replay",
+                "skipped-revision": "deferred replay",
+                "early-drain": "deferred replay",
+                "late-rotation": "registration changed",
+                "late-arn": "target ARNs changed during replay",
+            }
+            for scenario, error in errors.items():
+                with self.subTest(scenario=scenario):
+                    rotation = scenario not in ("unchanged", "wrong-arn")
                     harness = rb.ReplicationHarness.__new__(rb.ReplicationHarness)
                     harness.args = types.SimpleNamespace(
                         site_outage_mode="management-only",
                         management_disconnect_hook='["disconnect"]',
                         management_restore_hook='["restore"]',
+                        management_rotation_check_hook='["check"]' if rotation else None,
                     )
-                    harness.site_a, harness.site_b = object(), object()
+                    harness.site_a = object()
+                    harness.site_b = types.SimpleNamespace(endpoint="http://b:9000", admin_endpoint="http://b:9001")
                     harness.client_a, harness.client_b = mock.Mock(), mock.Mock()
                     harness.create_site_bucket = mock.Mock(return_value="case-bucket")
                     harness.enable_versioning = mock.Mock()
@@ -72,16 +86,35 @@ class ReplicationContractTest(unittest.TestCase):
                     harness.wait_until = wait_once
                     pending = {"retryStats": {"pending": 1}}
                     replayed = {"retryStats": {"pending": 0, "lastError": "snapshot replayed"}}
-                    harness.site_info = mock.Mock(side_effect=[
-                        {}, {}, urllib.error.URLError("offline"), pending,
-                        urllib.error.URLError("offline"), {}, replayed,
-                    ])
+                    peer = {"sites": [{"deploymentID": "peer-b", "endpoint": harness.site_b.endpoint}]}
+                    snapshots = [
+                        {}, peer, urllib.error.URLError("offline"), pending,
+                        urllib.error.URLError("offline"), {},
+                    ]
+                    if rotation:
+                        original = {
+                            "deploymentId": "peer-b", "dataEndpoint": harness.site_b.endpoint,
+                            "adminEndpoint": harness.site_b.admin_endpoint, "revision": 2,
+                        }
+                        rotated = dict(original, adminEndpoint="http://b:9010", revision=3)
+                        if scenario == "stale-route":
+                            rotated["adminEndpoint"] = original["adminEndpoint"]
+                        if scenario == "skipped-revision":
+                            rotated["revision"] = 4
+                        final = original if scenario == "late-rotation" else rotated
+                        harness.admin_request = mock.Mock(side_effect=[
+                            (200, {}, json.dumps(binding).encode()) for binding in (original, rotated, final)
+                        ])
+                        snapshots.append({**peer, **(replayed if scenario == "early-drain" else pending)})
+                    harness.site_info = mock.Mock(side_effect=[*snapshots, replayed, peer])
 
                     def config(arn):
                         return {"ReplicationConfiguration": {"Rules": [{"Destination": {"Bucket": arn}}]}}
 
                     harness.client_a.get_bucket_replication.side_effect = [
-                        config("arn:target-b"), config("arn:changed" if wrong_arn else "arn:target-b"),
+                        config("arn:target-b"),
+                        config("arn:changed" if scenario == "wrong-arn" else "arn:target-b"),
+                        config("arn:changed" if scenario == "late-arn" else "arn:target-b"),
                     ]
                     harness.client_b.get_bucket_replication.return_value = config("arn:target-a")
                     harness.client_a.get_bucket_tagging.return_value = {"TagSet": updated}
@@ -96,25 +129,73 @@ class ReplicationContractTest(unittest.TestCase):
                     harness.client_b.get_object.return_value = {
                         "VersionId": "version-a", "Body": io.BytesIO(b"management outage a-to-b"),
                     }
-                    if wrong_arn:
-                        with self.assertRaisesRegex(AssertionError, "target ARNs changed"):
+                    if error:
+                        with self.assertRaisesRegex(AssertionError, error):
                             harness.case_site_outage_recovery(case_id)
                     else:
                         evidence = harness.case_site_outage_recovery(case_id)
                         self.assertIn("management-recovery-replay.json", evidence)
+                        if rotation:
+                            self.assertIn("management-rotation.json", evidence)
+                            self.assertIn("management-rotation-check", evidence)
+                            self.assertEqual(harness.admin_request.call_args_list, [
+                                mock.call(harness.site_a, "GET", "site-replication/admin-endpoint",
+                                          query="deploymentId=peer-b")
+                            ] * 3)
                         harness.client_a.get_object.assert_called_once_with(
                             Bucket="case-bucket", Key="outage/b-to-a.txt", VersionId="version-b",
                         )
                     harness.client_b.get_object.assert_called_once_with(
                         Bucket="case-bucket", Key="outage/a-to-b.txt", VersionId="version-a",
                     )
-                    self.assertEqual(
-                        harness.hook.call_args_list,
-                        [
-                            mock.call(case_id, "management-disconnect", '["disconnect"]'),
-                            mock.call(case_id, "management-restore", '["restore"]'),
-                        ],
-                    )
+                    hooks = [
+                        mock.call(case_id, "management-disconnect", '["disconnect"]'),
+                        mock.call(case_id, "management-restore", '["restore"]'),
+                    ]
+                    if rotation and not error:
+                        hooks.append(mock.call(case_id, "management-rotation-check", '["check"]'))
+                    self.assertEqual(harness.hook.call_args_list, hooks)
+
+    def test_management_rotation_counts_only_successful_metadata_puts_per_origin(self) -> None:
+        request = '127.0.0.1 - - [11/Jul/2026:13:14:15 +0000] "PUT /rustfs/admin/v3/site-replication/peer/bucket-meta HTTP/1.1" 200 0\n'
+        with tempfile.TemporaryDirectory() as folder:
+            old, new = Path(folder) / "old", Path(folder) / "new"
+            old.write_text(request + request.replace("PUT", "GET"))
+            replay = request + request.replace("/rustfs/", "/minio/").replace(" HTTP/", "?x=1 HTTP/")
+            new.write_text(replay)
+            self.assertEqual(verify_rotation(old, new), (1, 2))
+            with self.assertRaisesRegex(ValueError, "independent"):
+                verify_rotation(old, old)
+            for previous, replacement in (
+                (request * 2, replay), ("", replay), (request, request),
+                (request + request.replace(" 200 ", " 503 "), replay), (request, "malformed"),
+            ):
+                with self.subTest(previous=len(previous), replacement=len(replacement)):
+                    old.write_text(previous)
+                    new.write_text(replacement)
+                    with self.assertRaises(ValueError):
+                        verify_rotation(old, new)
+
+    def test_management_rotation_guard_is_bounded_and_fails_on_stale_traffic(self) -> None:
+        import subprocess
+
+        with replication_behavior() as rb:
+            harness = rb.ReplicationHarness.__new__(rb.ReplicationHarness)
+            harness.args = types.SimpleNamespace(management_rotation_check_hook='["check"]')
+            harness.save_text = mock.Mock()
+            with mock.patch.object(rb.subprocess, "run") as run:
+                run.side_effect = subprocess.TimeoutExpired(["restore"], 660)
+                with self.assertRaisesRegex(RuntimeError, "management-restore hook timed out"):
+                    harness.hook("case", "management-restore", '["restore"]')
+                self.assertEqual(run.call_args.kwargs["timeout"], 660)
+                run.side_effect = None
+                run.return_value = subprocess.CompletedProcess(["check"], 1, "extra delivery to old route")
+                with self.assertRaisesRegex(RuntimeError, "management-rotation-check hook exited 1"):
+                    harness.hook("case", "management-rotation-check", '["check"]')
+                self.assertEqual(run.call_args.kwargs["timeout"], 30)
+                harness.save_text.assert_called_once_with(
+                    "case", "management-rotation-check.log", "extra delivery to old route",
+                )
 
     def test_catalog_and_fixture_selection(self) -> None:
         self.assertEqual(18, len(BUCKET_CASE_IDS))

@@ -499,13 +499,20 @@ class ReplicationHarness:
         command = json.loads(raw)
         if not isinstance(command, list) or not command or not all(isinstance(x, str) and x for x in command):
             raise RuntimeError(f"{name} hook must be a JSON command array")
-        result = subprocess.run(
-            command,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.STDOUT,
-            text=True,
-            check=False,
-        )
+        timeout = None
+        if name.startswith("management-") and self.args.management_rotation_check_hook:
+            timeout = 660 if name == "management-restore" else 30
+        try:
+            result = subprocess.run(
+                command,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.STDOUT,
+                text=True,
+                check=False,
+                timeout=timeout,
+            )
+        except subprocess.TimeoutExpired:
+            raise RuntimeError(f"{name} hook timed out") from None
         path = self.save_text(case_id, f"{name}.log", result.stdout)
         if result.returncode != 0:
             raise RuntimeError(f"{name} hook exited {result.returncode}")
@@ -3145,6 +3152,28 @@ class ReplicationHarness:
         evidence.append(self.save_json(case_id, "retry-cleared.json", cleared))
         return evidence
 
+    def management_registration(self, info: dict[str, Any]) -> dict[str, Any]:
+        peer = self.site_peer(info, self.site_b.endpoint)
+        deployment = peer.get("deploymentID")
+        if not deployment:
+            raise AssertionError("site B has no deployment ID")
+        status, _, body = self.admin_request(
+            self.site_a, "GET", "site-replication/admin-endpoint",
+            query=urllib.parse.urlencode({"deploymentId": deployment}),
+        )
+        if status != 200:
+            raise AssertionError(f"management registration returned HTTP {status}")
+        binding = self.required_json_object(body, "management registration")
+        revision = binding.get("revision")
+        origin = binding.get("adminEndpoint")
+        if (
+            binding.get("deploymentId") != deployment or binding.get("dataEndpoint") != self.site_b.endpoint
+            or type(revision) is not int or revision < 1 or _site_endpoint_identity(origin) is None
+            or urllib.parse.urlsplit(origin).username is not None
+        ):
+            raise AssertionError("invalid site B management registration")
+        return {"deploymentId": deployment, "adminEndpoint": origin, "revision": revision}
+
     def site_management_outage(self, case_id: str) -> list[str]:
         bucket = self.create_site_bucket(case_id, "management-outage")
         self.enable_versioning(self.client_a, bucket)
@@ -3186,7 +3215,13 @@ class ReplicationHarness:
         self.client_a.put_bucket_tagging(Bucket=bucket, Tagging={"TagSet": baseline})
         if tags(self.client_b) != baseline:
             raise AssertionError("baseline bucket tags did not replicate before the management outage")
-        initial_retry = self.site_info(self.site_a).get("retryStats") or {}
+        source_info = self.site_info(self.site_a)
+        rotation_check = self.args.management_rotation_check_hook
+        if rotation_check:
+            original = self.management_registration(source_info)
+            if original["adminEndpoint"] != self.site_b.admin_endpoint:
+                raise AssertionError("management outage does not target the registered origin")
+        initial_retry = source_info.get("retryStats") or {}
         if initial_retry.get("pending", 0):
             raise AssertionError(f"source already has pending site retries: {initial_retry}")
 
@@ -3249,6 +3284,19 @@ class ReplicationHarness:
         recovery_timeout = 660
         restored_at = time.monotonic()
         self.site_info(self.site_b)
+        if rotation_check:
+            source_info = self.site_info(self.site_a)
+            rotated = self.management_registration(source_info)
+            if (
+                rotated["deploymentId"] != original["deploymentId"]
+                or rotated["revision"] != original["revision"] + 1
+                or _site_endpoint_identity(rotated["adminEndpoint"]) == _site_endpoint_identity(original["adminEndpoint"])
+                or (source_info.get("retryStats") or {}).get("pending") != 1
+            ):
+                raise AssertionError("expected one deferred replay after switching management origins")
+            evidence.append(self.save_json(case_id, "management-rotation.json", {
+                "before": original, "after": rotated, "pending": 1,
+            }))
 
         def replay_probe() -> tuple[bool, Any]:
             target_tags = tags(self.client_b)
@@ -3270,6 +3318,13 @@ class ReplicationHarness:
             replay_probe, timeout=max(0.001, recovery_timeout - (time.monotonic() - restored_at)),
         )
         evidence.append(self.save_json(case_id, "management-recovery-replay.json", final))
+        if rotation_check:
+            if self.management_registration(self.site_info(self.site_a)) != rotated:
+                raise AssertionError("management registration changed during replay")
+            for direction, source, _ in fixtures:
+                if config_arns(source) != original_arns[direction]:
+                    raise AssertionError(f"{direction} replication target ARNs changed during replay")
+            evidence.append(self.hook(case_id, "management-rotation-check", rotation_check))
         return evidence
 
     def site_smoke(self, case_id: str, prefix: str) -> dict[str, Any]:
@@ -3941,6 +3996,7 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--admin-endpoint-b", help="site B management origin affected by the hooks")
     parser.add_argument("--management-disconnect-hook", help="JSON command array that disconnects site B management")
     parser.add_argument("--management-restore-hook", help="JSON command array that restores site B management")
+    parser.add_argument("--management-rotation-check-hook", help="Verify old and new route traffic after a mid-replay switch")
     parser.add_argument(
         "--case",
         action="append",
@@ -3980,7 +4036,10 @@ def parse_args() -> argparse.Namespace:
                 parser.error("management-only mode requires two distinct HTTP(S) management origins separate from S3")
             endpoint_identities.append(identity)
             setattr(args, name, origin.rstrip("/"))
-        for name in ("management_disconnect_hook", "management_restore_hook"):
+        hooks = ["management_disconnect_hook", "management_restore_hook"]
+        if args.management_rotation_check_hook is not None:
+            hooks.append("management_rotation_check_hook")
+        for name in hooks:
             try:
                 command = json.loads(getattr(args, name) or "null")
             except ValueError:
@@ -3988,8 +4047,9 @@ def parse_args() -> argparse.Namespace:
             if not isinstance(command, list) or not command or not all(
                 isinstance(arg, str) and arg for arg in command
             ):
-                parser.error("management-only mode requires disconnect and restore hooks as JSON command arrays")
-    elif any((args.admin_endpoint_a, args.admin_endpoint_b, args.management_disconnect_hook, args.management_restore_hook)):
+                parser.error("management-only mode requires hooks as JSON command arrays")
+    elif any((args.admin_endpoint_a, args.admin_endpoint_b, args.management_disconnect_hook, args.management_restore_hook,
+              args.management_rotation_check_hook)):
         parser.error("management origins and hooks require management-only mode")
     if args.timeout <= 0 or args.poll_interval <= 0 or args.negative_window <= 0:
         parser.error("timing values must be positive")

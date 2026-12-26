@@ -197,6 +197,19 @@ python3 scripts/validation_replication/replication_behavior.py \
 
 Set `RUSTFS_ACCESS_KEY` and `RUSTFS_SECRET_KEY` for the two sites. Use a disposable replication group with the management origins registered before running this mode.
 
+### Switch the management origin during replay
+
+To exercise an in-flight change, use the same management-only case with two independent routes to site B's management listener. Keep the original origin registered at startup. Replace the restore command in the example above and add the final check, for example
+
+```bash
+  --management-restore-hook '["./management-route", "restore-and-rotate"]' \
+  --management-rotation-check-hook '["python3", "scripts/validation_replication/verify_management_rotation.py", "artifacts/old.log", "artifacts/new.log"]'
+```
+
+`./management-route` is a deployment-provided driver. On restore, start fresh Common or Combined access logs for both routes and leave the old one reachable for status checks. Hold the first successful `PUT …/site-replication/peer/bucket-meta` response on the old route. While the response is held, use site A's existing `PUT /rustfs/admin/v3/site-replication/admin-endpoint` with the new `adminEndpoint`, unchanged site B `dataEndpoint` and `expectedDeploymentId`, and the current `expectedRevision`. Read credentials from the environment. Keep headers, bodies and credentials out of hook output. Release the response even on failure or timeout. The restore command also runs on failed setup, so restore connectivity immediately if no delivery is pending.
+
+Return from restore after the first batch, with one pending replay and no further metadata PUT on either route. The case checks the deployment, revision increment and original target ARNs, then waits for the next replay to deliver the tags and clear the retry. Allow 660 seconds for restore and another 660 for replay. Flush the logs before the final check, which has 30 seconds. The bundled checker requires exactly one successful metadata PUT on the original route and at least two on the replacement for the versioned, tagged bucket. For other log formats, supply a command with the same checks and a nonzero exit code on failure. Omitting the check hook keeps the ordinary outage scenario unchanged.
+
 ## Site replication warp dual-write network partition
 
 Case `site-replication.warp-dual-write-partition` (`scripts/site_replication_warp_partition.py`) pairs two independent RustFS sites (for example, two single-node 4-disk hosts) in bidirectional site replication, runs `warp put` (`1KiB` objects, `--noclear`) continuously against site 1 for 10 minutes, severs inter-site connectivity after 1 minute while starting a 5-minute `warp put` against site 2, restores connectivity after 5 minutes, waits for both `warp` runs to finish, and polls until both sites converge with identical full `(key, size, ETag)` manifests and SHA-256 digests:
