@@ -92,7 +92,7 @@
     "scripts/validation_replication/replication_behavior.py": "a8104bb33f860cc05eeca87e133b673a8d865de6f51294fbd89763b3921eeb53",
     "scripts/validation_scanner_usage/cycle.py": "f8ec961e3760ca9ee7d7fe0477f21b256f7a00d3765a6a009fcdf5629450bfe5",
     "scripts/validation_scanner_usage/helm_checkpoint.py": "d789d21e1c046c94afbd4c5873c22ae0d812a7758c2df2c385f886654e0f72f4",
-    "scripts/validation_scanner_usage/runner.py": "210c0ee327642e3d8799fe72064cbfb60a50ec87a0474f24eab42e07a9d25e03",
+    "scripts/validation_scanner_usage/runner.py": "a684372e9be04b4a2a1ae839376b2f2d21353ca021987be1230e241c6bfbacc6",
     "scripts/validation_topology.py": "317fe76b691e1cd7028c221bd5206d95528af5741fbca7b118d00818034be973",
     "test_source_procedure_catalog.py": "b4963f20f92070068d72fcd9d3a9a09e2f28261b2f5b1e83bf4dac3efc6b16a7",
     "test_source_test_migration_inventory.py": "5c0122c6940ea224e7bde57fa1159536ab9ef132cf9d34517fe27c053a56b972",
@@ -138,7 +138,7 @@
     "test_validation_pool.py": "7af8f2d92de0ea2832cf5909afc379892b8889b6378806e6ee5f5ee8327a899e",
     "test_validation_replication.py": "7b748e0a6260e44a44d041cce59535659a7f16f3ad943dcfc4d6cd2f0e0658f9",
     "test_validation_s3_compatibility.py": "c9de9fd4108eb19f424b6dcf8d50231099a04904f6c9b7877ff6e4bb9749de06",
-    "test_validation_scanner_usage.py": "53df63c0ff938e06b8218e911fc4f73580e92edf3a130bdd8acfefb01f3009a1",
+    "test_validation_scanner_usage.py": "fb40e7a70a0dbc8e6aa058a2f80ae02e4d129921b19acb83d321eea1203d8151",
     "validation-cases.json": "89a6a30a6ed2ec63637679da2163f030785e1712c615aa2a7e24a7f2b48eb5ea",
     "scripts/s3_sigv2_delete.py": "480ad47aa65f26eaad9322426bd743618ba0bb5a287294c2123091e31dd6ba03"
   },

@@ -410,6 +410,32 @@ class PublicProbe:
         require(len(entries) == 1, "Account snapshot did not return one bucket entry", "FAIL")
         return account, entries[0]
 
+    def _validate_measured_account_snapshot(self, bucket, view):
+        require(integer(view["count"]) and integer(view["size"]),
+                "Strict usage snapshot certified counters must be non-negative integers", "FAIL")
+        cert_ms = (view["certificate"]["certified_at"]["secs_since_epoch"] * 1000
+                   + view["certificate"]["certified_at"]["nanos_since_epoch"] // 1_000_000)
+        _account, info = self._account_snapshot_entry(bucket)
+        info_incarnation = self._optional_incarnation(info.get("bucket_incarnation"), "Account snapshot")
+        if view.get("incarnation") is not None and info_incarnation is not None:
+            require(info_incarnation == view["incarnation"],
+                    "Bucket incarnation mismatched between usage snapshot and account snapshot", "FAIL")
+        require(info.get("initial_scan") is False, "Measured bucket was marked as an initial scan", "FAIL")
+        row_objects, row_size = info.get("objects"), info.get("size")
+        require(integer(row_objects) and integer(row_size), "Account snapshot measured counters must be non-negative integers", "FAIL")
+        require(info.get("usage_value_state") in {"certified", "carried"}, "Account snapshot measured row lost its provenance", "FAIL")
+        usage_updated_at = info.get("usage_updated_at")
+        require(integer(usage_updated_at) and usage_updated_at > 0, "Account snapshot measured row lost its certificate time", "FAIL")
+        require(usage_updated_at >= cert_ms,
+                "Account snapshot certificate timestamp moved backwards across admin reads", "FAIL")
+        matched = usage_updated_at == cert_ms
+        if matched:
+            # The two reads can straddle a publication; compare only when both describe the same certificate.
+            # Certified and carried are both certified values: mark_carried preserves the certificate and totals.
+            require((row_objects, row_size) == (view["count"], view["size"]),
+                    "Account snapshot changed certified bucket totals", "FAIL")
+        return info, matched, cert_ms
+
     def snapshot_estimate(self, bucket):
         """Validate a separate verified estimate beside a measured snapshot row."""
         _snapshot, observed, view = self._snapshot_observed_entry(bucket)
@@ -421,22 +447,7 @@ class PublicProbe:
         if estimate is None:
             return None
         objects, size, completed_ms = self._validate_observed_estimate(estimate)
-        cert_ms = (view["certificate"]["certified_at"]["secs_since_epoch"] * 1000
-                   + view["certificate"]["certified_at"]["nanos_since_epoch"] // 1_000_000)
-        _account, info = self._account_snapshot_entry(bucket)
-        require(info.get("initial_scan") is False, "Measured bucket was marked as an initial scan", "FAIL")
-        row_objects, row_size = info.get("objects"), info.get("size")
-        require(integer(row_objects) and integer(row_size), "Account snapshot measured counters must be non-negative integers", "FAIL")
-        require(info.get("usage_value_state") in {"certified", "carried"}, "Account snapshot measured row lost its provenance", "FAIL")
-        usage_updated_at = info.get("usage_updated_at")
-        require(integer(usage_updated_at) and usage_updated_at > 0, "Account snapshot measured row lost its certificate time", "FAIL")
-        require(usage_updated_at >= cert_ms,
-                "Account snapshot certificate timestamp moved backwards across admin reads", "FAIL")
-        if usage_updated_at == cert_ms:
-            # The two reads can straddle a publication; compare only when both describe the same certificate.
-            # Certified and carried are both certified values: mark_carried preserves the certificate and totals.
-            require((row_objects, row_size) == (view["count"], view["size"]),
-                    "Account snapshot changed certified bucket totals", "FAIL")
+        info, _matched, _cert_ms = self._validate_measured_account_snapshot(bucket, view)
         progress = info.get("scan_progress")
         if progress is None:
             # Between the two Admin reads, a baseline publication, a companion
@@ -626,10 +637,23 @@ class PublicProbe:
         next_completed = None
         complete_info_sample = None
         complete_namespace_seen = False
+        certified_tail_seen = False
+        certified_tail_sample = None
+        certified_account_mismatch_seen = False
+        certified_inventory_mismatch_seen = False
+        last_certified_totals = None
+        final_values = None
+        final_oracle = None
         writes = 0
         deadline = time.monotonic() + self.options.convergence_timeout
-        while (time.monotonic() < deadline
-               and not (initial and retained_partial and next_completed and complete_info_sample)):
+
+        def done():
+            return bool(
+                initial and retained_partial and next_completed and complete_info_sample
+                and (not certified_tail_seen or certified_tail_sample is not None)
+            )
+
+        while time.monotonic() < deadline and not done():
             if not (initial and retained_partial and next_completed):
                 self.fixture.put(bucket, "range-0/nested/key-000000", 8291 + writes % 2,
                                  endpoint_index=writes % len(self.client.endpoints))
@@ -645,18 +669,47 @@ class PublicProbe:
                     require(view.get("incarnation") == initial["incarnation"],
                             "Bucket incarnation changed when transitioning from uncertified estimate to certified row",
                             "FAIL")
-                if retained_partial is not None and next_completed is None:
-                    cert = view["certificate"]
-                    cert_ms = (cert["certified_at"]["secs_since_epoch"] * 1000
-                               + cert["certified_at"]["nanos_since_epoch"] // 1_000_000)
-                    if integer(cert.get("cycle")) and integer(retained_partial.get("scanner_cycle")):
-                        require(cert["cycle"] >= retained_partial["scanner_cycle"],
-                                "Certified completion used a cycle older than the retained partial cycle", "FAIL")
-                    else:
-                        require(cert_ms >= initial["observed"]["completed_at_ms"],
-                                "Certified completion timestamp moved backwards relative to initial estimate", "FAIL")
-                    next_completed = {"kind": "certified", "row": view, "scanner_cycle": snap_cycle,
-                                      "namespace_complete": namespace_complete}
+                if initial is None:
+                    self.observed.append({"collected_at": utc_now(), "bucket": bucket, "view": view,
+                                          "scanner_cycle": snap_cycle, "scanner_epoch": snapshot.get("scanner_epoch"),
+                                          "namespace_complete": namespace_complete})
+                    break
+                acct_info, acct_matched, cert_ms = self._validate_measured_account_snapshot(bucket, view)
+                if retained_partial is not None:
+                    certified_tail_seen = True
+                    if next_completed is None:
+                        cert = view["certificate"]
+                        if integer(cert.get("cycle")) and integer(retained_partial.get("scanner_cycle")):
+                            require(cert["cycle"] >= retained_partial["scanner_cycle"],
+                                    "Certified completion used a cycle older than the retained partial cycle", "FAIL")
+                        else:
+                            require(cert_ms >= initial["observed"]["completed_at_ms"],
+                                    "Certified completion timestamp moved backwards relative to initial estimate", "FAIL")
+                        next_completed = {"kind": "certified", "row": view, "scanner_cycle": snap_cycle,
+                                          "namespace_complete": namespace_complete}
+                    if final_values is None:
+                        final_values, final_oracle = self.fixture.oracle(bucket)
+                    last_certified_totals = {"count": view["count"], "size": view["size"]}
+                    inventory_matched = (view["count"], view["size"]) == (final_values["count"], final_values["size"])
+                    if not acct_matched:
+                        certified_account_mismatch_seen = True
+                    if not inventory_matched:
+                        certified_inventory_mismatch_seen = True
+                    if acct_matched and inventory_matched:
+                        certified_tail_sample = {
+                            "bucket": bucket,
+                            "scanner_cycle": snap_cycle,
+                            "certificate_ms": cert_ms,
+                            "row": view,
+                            "account": {
+                                "objects": acct_info["objects"],
+                                "size": acct_info["size"],
+                                "usage_value_state": acct_info["usage_value_state"],
+                                "usage_updated_at": acct_info["usage_updated_at"],
+                                "initial_scan": acct_info["initial_scan"],
+                            },
+                            "expected_inventory": final_values,
+                        }
                 info_available = None
                 if namespace_complete:
                     complete_namespace_seen = True
@@ -667,8 +720,9 @@ class PublicProbe:
                 self.observed.append({"collected_at": utc_now(), "bucket": bucket, "view": view,
                                       "scanner_cycle": snap_cycle, "scanner_epoch": snapshot.get("scanner_epoch"),
                                       "namespace_complete": namespace_complete,
+                                      "account_certificate_matched": acct_matched,
                                       "server_info_available": info_available})
-                if initial is None or (retained_partial is None and not (namespace_complete and complete_info_sample is None)):
+                if retained_partial is None and not (namespace_complete and complete_info_sample is None):
                     break
             elif sample is not None:
                 if sample["namespace_complete"]:
@@ -689,6 +743,8 @@ class PublicProbe:
                             or sample["observed"]["completed_at_ms"] > retained_partial["observed"]["completed_at_ms"]
                             or sample["account_observed"]["completed_at"] > retained_partial["account_observed"]["completed_at"]):
                         next_completed = {"kind": "unmeasured", **sample}
+                        if final_values is None:
+                            final_values, final_oracle = self.fixture.oracle(bucket)
                 self.observed.append({"collected_at": utc_now(), "bucket": bucket, "view": view,
                                       "scanner_cycle": sample["scanner_cycle"],
                                       "scanner_epoch": sample["scanner_epoch"],
@@ -703,10 +759,19 @@ class PublicProbe:
                 self.observed.append({"collected_at": utc_now(), "bucket": bucket, "view": view,
                                       "scanner_cycle": snap_cycle, "scanner_epoch": snapshot.get("scanner_epoch"),
                                       "namespace_complete": namespace_complete, "observed": None})
-            if not (initial and retained_partial and next_completed and complete_info_sample):
+            if not done():
                 time.sleep(min(self.options.poll_interval, max(0, deadline - time.monotonic())))
         if complete_namespace_seen and complete_info_sample is None:
             raise ProbeError("Server info remained unavailable after namespace coverage became complete", "FAIL")
+        if certified_tail_seen and certified_tail_sample is None:
+            if certified_account_mismatch_seen and not certified_inventory_mismatch_seen:
+                raise ProbeError("Account snapshot certificate never matched datausageinfo before deadline", "FAIL")
+            if certified_inventory_mismatch_seen:
+                raise ProbeError(
+                    f"Certified bucket totals {last_certified_totals} did not match independent S3 inventory "
+                    f"{final_values} within the configured deadline",
+                    "FAIL")
+            raise ProbeError("Certified tail did not converge to matching account snapshot and inventory", "FAIL")
         require(initial is not None,
                 "No uncertified full-source snapshot estimate was observed during this sampling window", "BLOCKED")
         require(retained_partial is not None,
@@ -715,16 +780,18 @@ class PublicProbe:
                 "No independently observed new completion followed the retained partial cycle", "BLOCKED")
         require(complete_info_sample is not None,
                 "No error-free server info sample was observed with complete namespace coverage", "BLOCKED")
-        values, oracle = self.fixture.oracle(bucket)
+        if final_oracle is None:
+            final_values, final_oracle = self.fixture.oracle(bucket)
         self.check(0, {
             "bucket": bucket,
             "writes": writes,
             "initial_estimate": initial,
             "retained_partial": retained_partial,
             "next_completed": next_completed,
+            "certified_tail": certified_tail_sample,
             "complete_info_sample": complete_info_sample,
-            "final_inventory": oracle,
-            "expected_inventory": values,
+            "final_inventory": final_oracle,
+            "expected_inventory": final_values,
             "limits": "Cross-request admin reads are not atomic snapshots; longitudinal checks compare stable identities, cycles, and monotonic completion timestamps.",
         })
 

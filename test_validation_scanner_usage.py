@@ -931,7 +931,12 @@ class RunnerTests(unittest.TestCase):
                                                       completed_secs=1800000001, updated_at=1800000002000,
                                                       incarnation=inc, partial=True,
                                                       namespace_complete=False, info_available=False)
-                    return self._unmeasured_frame(bucket, cycle=2 + n, objects=26, size=260,
+                    if certified_tail:
+                        rows = _c.buckets[bucket]
+                        objects, size = len({row["Key"] for row in rows}), sum(len(row["payload"]) for row in rows)
+                    else:
+                        objects, size = 26, 260
+                    return self._unmeasured_frame(bucket, cycle=2 + n, objects=objects, size=size,
                                                   completed_secs=1800000003 + n, updated_at=1800000003500 + n * 1000,
                                                   incarnation=inc, partial=False,
                                                   progress_stage=None if certified_tail else "completed",
@@ -976,8 +981,11 @@ class RunnerTests(unittest.TestCase):
                 snap["usage_snapshot_pending_buckets"] = [bucket]
                 return snap, acct, info
             # After writes pause, bucket certifies and leaves unmeasured/pending buckets; /info is error-free.
+            rows = _c.buckets[bucket]
             snap, acct, info = self._unmeasured_frame(
-                bucket, cycle=2, objects=120, size=130020,
+                bucket, cycle=2,
+                objects=len({row["Key"] for row in rows}),
+                size=sum(len(row["payload"]) for row in rows),
                 completed_secs=1800000030, updated_at=1800000030500,
                 incarnation=inc, partial=False, certified=True,
                 namespace_complete=True, info_available=True)
@@ -993,7 +1001,142 @@ class RunnerTests(unittest.TestCase):
         self.assertEqual(payload["writes"], 3)
         self.assertEqual(payload["retained_partial"]["account_progress"]["stage"], "scanning")
         self.assertEqual(payload["next_completed"]["kind"], "unmeasured")
+        self.assertEqual(payload["certified_tail"]["account"]["initial_scan"], False)
+        self.assertEqual(payload["certified_tail"]["expected_inventory"], {"count": 3, "size": 10342})
         self.assertEqual(payload["complete_info_sample"]["kind"], "certified")
+
+    def test_usage_26_dispatch_fails_on_missing_or_invalid_certified_accountinfo(self):
+        mutations = (
+            ("missing_account_row", "did not return one bucket entry",
+             lambda s, a, i, b, inc: a["buckets"].clear()),
+            ("stale_initial_scan", "marked as an initial scan",
+             lambda s, a, i, b, inc: a["buckets"][0].update(initial_scan=True)),
+            ("wrong_provenance", "lost its provenance",
+             lambda s, a, i, b, inc: a["buckets"][0].update(usage_value_state="observed")),
+            ("wrong_objects", "changed certified bucket totals",
+             lambda s, a, i, b, inc: a["buckets"][0].update(objects=99)),
+            ("wrong_size", "changed certified bucket totals",
+             lambda s, a, i, b, inc: a["buckets"][0].update(size=1)),
+            ("missing_cert_time", "lost its certificate time",
+             lambda s, a, i, b, inc: a["buckets"][0].update(usage_updated_at=0)),
+            ("cert_time_backwards", "certificate timestamp moved backwards",
+             lambda s, a, i, b, inc: a["buckets"][0].update(usage_updated_at=a["buckets"][0]["usage_updated_at"] - 1)),
+            ("permanent_cert_time_skew", "never matched datausageinfo before deadline",
+             lambda s, a, i, b, inc: a["buckets"][0].update(
+                 usage_updated_at=a["buckets"][0]["usage_updated_at"] + 1000, objects=99, size=99999)),
+            ("incarnation_mismatch", "Bucket incarnation mismatched",
+             lambda s, a, i, b, inc: a["buckets"][0].update(
+                 bucket_incarnation=str(uuid5(NAMESPACE_DNS, b + "-other")))),
+        )
+        for name, expected, mutate in mutations:
+            with self.subTest(name=name):
+                def frame_fn(bucket, n, client, mutate=mutate):
+                    inc = str(uuid5(NAMESPACE_DNS, bucket))
+                    if n == 1:
+                        return self._unmeasured_frame(bucket, cycle=1, objects=25, size=250,
+                                                      completed_secs=1800000001, incarnation=inc,
+                                                      namespace_complete=False, info_available=False)
+                    if n == 2:
+                        return self._unmeasured_frame(bucket, cycle=2, objects=25, size=250,
+                                                      completed_secs=1800000001, updated_at=1800000002000,
+                                                      incarnation=inc, partial=True,
+                                                      namespace_complete=False, info_available=False)
+                    rows = client.buckets[bucket]
+                    snap, acct, info = self._unmeasured_frame(
+                        bucket, cycle=2 + n,
+                        objects=len({row["Key"] for row in rows}),
+                        size=sum(len(row["payload"]) for row in rows),
+                        completed_secs=1800000030, updated_at=1800000030500,
+                        incarnation=inc, partial=False, certified=True,
+                        namespace_complete=True, info_available=True)
+                    mutate(snap, acct, info, bucket, inc)
+                    return snap, acct, info
+
+                result = self._dispatch_usage_26(frame_fn, convergence_timeout=0.5)
+                self.assertEqual(result["verdict"], "FAIL", result)
+                self.assertIn(expected, result["reason"], name)
+                self.assertEqual(result["cleanup_status"], "PASS")
+
+    def test_usage_26_dispatch_fails_on_consistent_but_wrong_certified_totals(self):
+        for delta_count, delta_size in ((1, 0), (0, -1)):
+            with self.subTest(delta_count=delta_count, delta_size=delta_size):
+                def frame_fn(bucket, n, client, delta_count=delta_count, delta_size=delta_size):
+                    inc = str(uuid5(NAMESPACE_DNS, bucket))
+                    if n == 1:
+                        return self._unmeasured_frame(bucket, cycle=1, objects=25, size=250,
+                                                      completed_secs=1800000001, incarnation=inc,
+                                                      namespace_complete=False, info_available=False)
+                    if n == 2:
+                        return self._unmeasured_frame(bucket, cycle=2, objects=25, size=250,
+                                                      completed_secs=1800000001, updated_at=1800000002000,
+                                                      incarnation=inc, partial=True,
+                                                      namespace_complete=False, info_available=False)
+                    rows = client.buckets[bucket]
+                    return self._unmeasured_frame(
+                        bucket, cycle=2 + n,
+                        objects=len({row["Key"] for row in rows}) + delta_count,
+                        size=sum(len(row["payload"]) for row in rows) + delta_size,
+                        completed_secs=1800000030, updated_at=1800000030500,
+                        incarnation=inc, partial=False, certified=True,
+                        namespace_complete=True, info_available=True)
+
+                result = self._dispatch_usage_26(frame_fn, convergence_timeout=0.5)
+                self.assertEqual(result["verdict"], "FAIL", result)
+                self.assertIn("did not match independent S3 inventory", result["reason"])
+                self.assertEqual(result["cleanup_status"], "PASS")
+
+    def test_usage_26_dispatch_retries_certified_account_timestamp_skew_until_match(self):
+        def frame_fn(bucket, n, client):
+            inc = str(uuid5(NAMESPACE_DNS, bucket))
+            if n == 1:
+                return self._unmeasured_frame(bucket, cycle=1, objects=25, size=250,
+                                              completed_secs=1800000001, incarnation=inc,
+                                              namespace_complete=False, info_available=False)
+            if n == 2:
+                return self._unmeasured_frame(bucket, cycle=2, objects=25, size=250,
+                                              completed_secs=1800000001, updated_at=1800000002000,
+                                              incarnation=inc, partial=True,
+                                              namespace_complete=False, info_available=False)
+            rows = client.buckets[bucket]
+            count = len({row["Key"] for row in rows})
+            size = sum(len(row["payload"]) for row in rows)
+            if n == 3:
+                # Cross-request race: accountinfo already moved to a newer certificate timestamp/counters.
+                snap, acct, info = self._unmeasured_frame(
+                    bucket, cycle=3, objects=count, size=size,
+                    completed_secs=1800000030, updated_at=1800000030500,
+                    incarnation=inc, partial=False, certified=True,
+                    namespace_complete=True, info_available=True)
+                acct["buckets"][0].update(
+                    objects=count + 1, size=size + 512,
+                    usage_updated_at=acct["buckets"][0]["usage_updated_at"] + 1000)
+                return snap, acct, info
+            if n == 4:
+                # Stale pre-pause certified totals consistent between datausageinfo and accountinfo.
+                return self._unmeasured_frame(
+                    bucket, cycle=4, objects=count, size=size + 1,
+                    completed_secs=1800000031, updated_at=1800000031500,
+                    incarnation=inc, partial=False, certified=True,
+                    namespace_complete=True, info_available=True)
+            # Poll 5: datausageinfo, accountinfo, /info, and independent inventory all match.
+            return self._unmeasured_frame(
+                bucket, cycle=5, objects=count, size=size,
+                completed_secs=1800000032, updated_at=1800000032500,
+                incarnation=inc, partial=False, certified=True,
+                namespace_complete=True, info_available=True)
+
+        result = self._dispatch_usage_26(frame_fn, convergence_timeout=0.5)
+        self.assertEqual(result["verdict"], "PASS", result)
+        self.assertEqual(result["cleanup_status"], "PASS")
+        assertion_path, = (self.directory / "evidence" / "scanner.usage-26-unmeasured-snapshot-estimate").glob("*-assertion.json")
+        payload = json.loads(assertion_path.read_text())
+        self.assertEqual(payload["certified_tail"]["scanner_cycle"], 5)
+        self.assertEqual(payload["certified_tail"]["account"]["usage_updated_at"],
+                         payload["certified_tail"]["certificate_ms"])
+        self.assertEqual((payload["certified_tail"]["account"]["objects"],
+                          payload["certified_tail"]["account"]["size"]),
+                         (payload["expected_inventory"]["count"],
+                          payload["expected_inventory"]["size"]))
 
     @staticmethod
     def snapshot_estimate_payloads():
