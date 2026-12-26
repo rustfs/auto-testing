@@ -306,7 +306,7 @@ def aws(endpoint: str, credentials: dict, *arguments: str, denied: bool = False,
     return result.stdout
 
 
-def test(directory: Path, endpoint: str) -> None:
+def test(directory: Path, endpoint: str, admin_endpoint: str | None = None) -> None:
     state = json.loads((directory / "oidc-state.json").read_text())
     root = {"AWS_ACCESS_KEY_ID": os.environ["RUSTFS_ACCESS_KEY"], "AWS_SECRET_ACCESS_KEY": os.environ["RUSTFS_SECRET_KEY"]}
     prefix = "val-oidc-" + secrets.token_hex(8)
@@ -322,7 +322,7 @@ def test(directory: Path, endpoint: str) -> None:
             aws(endpoint, root, "create-bucket", "--bucket", bucket)
             created.append(bucket)
             aws(endpoint, root, "put-object", "--bucket", bucket, "--key", "object.bin", "--body", str(source))
-        browser_login(state, endpoint)
+        browser_login(state, admin_endpoint or endpoint)
         observations["checks"]["browser_state_cookie_set_and_cleared"] = True
         encoded, claims = token(state, "rustfs-validation", "client_secret")
         observations["identity"] = claims
@@ -430,12 +430,18 @@ def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("mode", choices=("setup", "test", "teardown"))
     parser.add_argument("--directory", type=Path, required=True)
-    parser.add_argument("--endpoint")
+    parser.add_argument("--endpoint", help="S3 and STS origin")
+    parser.add_argument("--admin-endpoint", default=os.environ.get("RUSTFS_ADMIN_ENDPOINT"),
+                        help="RustFS authorization and callback origin (defaults to --endpoint)")
     args = parser.parse_args()
     if args.mode in ("setup", "test") and not args.endpoint:
         parser.error("--endpoint is required for setup and test")
-    {"setup": lambda: setup(args.directory, args.endpoint), "test": lambda: test(args.directory, args.endpoint),
-     "teardown": lambda: teardown(args.directory)}[args.mode]()
+    if args.mode == "setup":
+        setup(args.directory, args.admin_endpoint or args.endpoint)
+    elif args.mode == "test":
+        test(args.directory, args.endpoint, args.admin_endpoint)
+    else:
+        teardown(args.directory)
 
 
 if __name__ == "__main__":

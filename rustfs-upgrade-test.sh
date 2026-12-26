@@ -39,6 +39,8 @@
 #
 # Environment:
 #   RUSTFS_ACCESS_KEY / RUSTFS_SECRET_KEY   admin credentials
+#   RUSTFS_API_ENDPOINT                     S3 and old-version bootstrap origin
+#   RUSTFS_ADMIN_ENDPOINT                   management origin after upgrade (defaults to S3)
 #   RUSTFS_NODES / RUSTFS_SSH_USER          shared test VMs (default vm000..003 / azureuser)
 set -Eeuo pipefail
 
@@ -607,6 +609,7 @@ install_deb_on_nodes() {
 env_setup_old() {
   local topo="$1"
   resolve_topology "${topo}"
+  ENDPOINT="${RUSTFS_API_ENDPOINT:-${ENDPOINT}}"
   read -r -a nodes <<<"$(topology_nodes "${topo}")"
   local from_url
   from_url="$(resolve_from_url)"
@@ -1083,8 +1086,13 @@ admin_api() {
   # is rejected with SignatureDoesNotMatch on some versions.
   local payload_hash="UNSIGNED-PAYLOAD"
 
-  host_port="${API_ENDPOINT#*://}"
-  host_port="${host_port%%/*}"
+  local origin="${API_ENDPOINT%/}"
+  if [[ ! "${origin}" =~ ^https?://[^/@?#[:space:]]+$ ]]; then
+    echo "Expected an HTTP(S) admin origin without credentials, path, query or fragment" >&2
+    printf '000' > "${ADMIN_API_CODE_FILE}"
+    return 1
+  fi
+  host_port="${origin#*://}"
   amz_date="$(date -u +%Y%m%dT%H%M%SZ)"
   date_stamp="${amz_date:0:8}"
   query="$(canonical_query "${query}")"
@@ -1119,7 +1127,7 @@ $(sha256_hex "${canonical_request}")"
   signature="$(hmac_sha256_hex "${k_signing}" "${string_to_sign}")"
   auth="AWS4-HMAC-SHA256 Credential=${ACCESS_KEY}/${scope}, SignedHeaders=${signed_headers}, Signature=${signature}"
 
-  url="http://${host_port}${path}${query:+?${query}}"
+  url="${origin}${path}${query:+?${query}}"
   tmp="$(mktemp)"
   local curl_args=()
   [ -n "${body}" ] && curl_args+=(--data-binary "${body}" -H 'Content-Type: application/json')
@@ -1128,7 +1136,7 @@ $(sha256_hex "${canonical_request}")"
     -H "x-amz-content-sha256: ${payload_hash}" \
     -H "x-amz-date: ${amz_date}" \
     -H "Authorization: ${auth}" \
-    "${curl_args[@]}" \
+    ${curl_args[@]+"${curl_args[@]}"} \
     -X "${method}" "${url}")" || code="000"
   printf '%s' "${code}" > "${ADMIN_API_CODE_FILE}"
   cat "${tmp}"
@@ -1692,6 +1700,9 @@ verify_kms_config() {
   body="$(admin_api GET /rustfs/admin/v3/kms/status "")"; code="$(admin_api_code)"
   [ "${code}" = "200" ] || { echo "KMS status -> HTTP ${code}: ${body}"; return 1; }
   printf '%s' "${body}" | grep -qiE 'running|ready|ok|healthy' || { echo "KMS not running after upgrade: ${body}"; return 1; }
+  if [ -n "${RUSTFS_ADMIN_ENDPOINT:-}" ]; then
+    local -x RC_ADMIN_ENDPOINT_local="${API_ENDPOINT}"
+  fi
   rc_run admin kms key list local --json
   assert_rc_ok || return 1
   local kid
@@ -2219,12 +2230,14 @@ main() {
       else
         upgrade_rolling_ha "${topo}"
       fi
+      # The old release seeds through its original S3-compatible admin routes.
+      API_ENDPOINT="${RUSTFS_ADMIN_ENDPOINT:-${ENDPOINT}}"
       if [ -n "${VALIDATION_CASE}" ]; then
         VALIDATION_BINARY_SHA256="$(ssh "${SSH_OPTS[@]}" "${SSH_USER}@${NODES[0]}" 'sudo -n sha256sum /proc/$(systemctl show -p MainPID --value rustfs)/exe' | awk '{print $1}')"
         [[ "${VALIDATION_BINARY_SHA256}" =~ ^[0-9a-f]{64}$ ]] || die "installed binary SHA-256 unavailable"
         if [[ "${VALIDATION_CASE}" == source-procedure.* ]]; then
           RUSTFS_ACCESS_KEY="${ACCESS_KEY}" RUSTFS_SECRET_KEY="${SECRET_KEY}" python3 "${SCRIPT_DIR}/scripts/validation_topology.py" \
-            --endpoint="${ENDPOINT}" --case-id "${VALIDATION_CASE}" --binary-sha256 "${VALIDATION_BINARY_SHA256}" \
+            --endpoint="${ENDPOINT}" --admin-endpoint="${API_ENDPOINT}" --case-id "${VALIDATION_CASE}" --binary-sha256 "${VALIDATION_BINARY_SHA256}" \
             --output "${VALIDATION_ARTIFACTS_DIR}/evidence/${VALIDATION_CASE}/topology.json" || warn "running topology could not be verified"
         fi
       fi

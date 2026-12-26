@@ -234,8 +234,33 @@ vault_stop() {
   if [ "$TEST_MODE" = vault-cleanup ] && [ "$CURRENT_PHASE" = CLEANUP ]; then return 1; fi
 }
 vault_start() { :; }
-env_setup_old() { OLD_VERSION_ACTUAL=old; }
+if [ "$TEST_MODE" = endpoints ]; then
+  install_deb_on_nodes() { :; }
+  write_rustfs_config() { :; }
+  ensure_volume_dirs() { :; }
+  start_and_wait_nodes() { :; }
+  wait_cluster_ready() { :; }
+  node_rustfs_version() { echo old; }
+  rc() {
+    if [ "$1 $2 $3 $4" = 'admin kms key list' ]; then
+      echo "origin rc ${RC_ADMIN_ENDPOINT_local:-}" >> "$TEST_TRACE"
+      echo fixture-key
+    fi
+  }
+  golden_get() { echo fixture-key; }
+  curl() {
+    printf 'origin %s %s\n' "$ENDPOINT" "${!#}" >> "$TEST_TRACE"
+    while [ "$#" -gt 0 ]; do
+      if [ "$1" = -o ]; then echo ready > "$2"; fi
+      shift
+    done
+    printf 200
+  }
+else
+  env_setup_old() { OLD_VERSION_ACTUAL=old; }
+fi
 seed_golden() {
+  if [ "$TEST_MODE" = endpoints ]; then echo "origin old $ENDPOINT $API_ENDPOINT" >> "$TEST_TRACE"; fi
   if [ "$TEST_MODE" = prepare ] && [ "$KMS_BACKEND" = vault-kv2 ]; then die 'fixture seed failure'; fi
   if [ "$TEST_MODE" = interrupted ]; then kill -TERM "$$"; fi
 }
@@ -264,6 +289,7 @@ fixture_verify() {
   [ "$TEST_MODE" != verify ] || [ "$CURRENT_CASE" != UPG-101 ]
 }
 run_verify_cases() {
+  if [ "$TEST_MODE" = endpoints ]; then verify_kms_config; fi
   local topo="${1:-${CURRENT_TOPO:-}}" i
   populate_topo_cases "${topo}"
   for i in "${!ACTIVE_UPGRADE_IDS[@]}"; do
@@ -287,6 +313,37 @@ main --all-topologies -y --artifacts-dir "$TEST_ARTIFACTS" "$@"
                 self.assertNotIn(CANARY, path.read_text())
         results = json.loads((artifacts / "results.json").read_text()) if (artifacts / "results.json").exists() else None
         return result, results, trace.read_text() if trace.exists() else ""
+
+    def test_only_upgraded_nodes_use_the_management_origin(self):
+        data = "http://s3.example.test:9010"
+        admin = "https://admin.example.test:9443"
+        with mock.patch.dict(os.environ, RUSTFS_API_ENDPOINT=data, RUSTFS_ADMIN_ENDPOINT=admin):
+            run, _, trace = self.lifecycle("endpoints", ("--backends", "local", "--mode", "rolling-ha"))
+        self.assertEqual(run.returncode, 0, run.stdout + run.stderr)
+        self.assertEqual([line for line in trace.splitlines() if line.startswith("origin ")], [
+            f"origin old {data} {data}",
+            f"origin {data} {admin}/rustfs/admin/v3/kms/status",
+            f"origin rc {admin}",
+        ] * 3)
+
+    def test_topology_preserves_data_identity_when_querying_management(self):
+        from scripts import validation_topology as topology
+
+        data = "http://s3.example.test:9010"
+        admin = "https://admin.example.test:9443"
+        report = self.directory / "topology.json"
+        args = ["validation_topology.py", "--case-id", "source-procedure.security.iam",
+                "--endpoint", data, "--binary-sha256", "c" * 64, "--output", str(report)]
+        for options, expected in (([], data), (["--admin-endpoint", admin + "/"], admin)):
+            with self.subTest(origin=expected), mock.patch.object(topology, "Client") as client, \
+                    mock.patch.object(sys, "argv", args + options):
+                client.return_value.admin.return_value = {"servers": [
+                    {"endpoint": "node", "drives": [{"state": "ok", "path": "/data"}]},
+                ]}
+                topology.main()
+                client.assert_called_once_with([data], [expected], mock.ANY)
+                client.return_value.admin.assert_called_once_with("/rustfs/admin/v3/info")
+                self.assertEqual(json.loads(report.read_text())["endpoint"], data)
 
     def test_complete_matrix_and_preparation_failure(self):
         result, data, trace = self.lifecycle("pass")

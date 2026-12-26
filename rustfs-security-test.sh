@@ -37,7 +37,8 @@
 # Environment:
 #   RUSTFS_ACCESS_KEY / RUSTFS_SECRET_KEY   admin credentials
 #   RUSTFS_NODES / RUSTFS_SSH_USER          shared test VMs (default vm000..002 / azureuser)
-#   RUSTFS_API_ENDPOINT                     override the topology endpoint
+#   RUSTFS_API_ENDPOINT                     S3 and STS origin (defaults to the topology endpoint)
+#   RUSTFS_ADMIN_ENDPOINT                   management origin (defaults to the S3 origin)
 #   REPORT_FILE                             markdown report path (default /tmp/rustfs-security-report.md)
 #   LOG_FILE                                append suite output to this file
 set -Eeuo pipefail
@@ -98,7 +99,7 @@ VOLUMES_MULTI_MULTI="http://rustfs-node{1...4}:9000/data/rustfs{1...4}/mnmd"
 
 SERVICE_TIMEOUT=300
 
-API_ENDPOINT="${ENDPOINT_SINGLE_SINGLE}"
+API_ENDPOINT="${RUSTFS_ADMIN_ENDPOINT:-${ENDPOINT_SINGLE_SINGLE}}"
 SIGV4_REGION="${REGION}"
 SIGV4_SERVICE="s3"
 API_REQUEST_TIMEOUT=120
@@ -314,7 +315,7 @@ env_setup() {
   url="$(resolve_package_url)"
   read -r -a nodes <<<"$(topology_nodes "${topo}")"
   log "environment setup: topology=${topo} nodes=${nodes[*]} endpoint=${ENDPOINT}"
-  API_ENDPOINT="${ENDPOINT}"
+  API_ENDPOINT="${RUSTFS_ADMIN_ENDPOINT:-${ENDPOINT}}"
 
   # Clean slate on all three nodes (even if only some are used by this topology).
   for node in "${NODES[@]}"; do cleanup_node "${node}"; done
@@ -432,8 +433,13 @@ admin_api() {
   # form on the functional nightlies; body-hash signing is rejected.
   local payload_hash="UNSIGNED-PAYLOAD"
 
-  host_port="${API_ENDPOINT#*://}"
-  host_port="${host_port%%/*}"
+  local origin="${API_ENDPOINT%/}"
+  if [[ ! "${origin}" =~ ^https?://[^/@?#[:space:]]+$ ]]; then
+    echo "Expected an HTTP(S) admin origin without credentials, path, query or fragment" >&2
+    printf '000' > "${ADMIN_API_CODE_FILE}"
+    return 1
+  fi
+  host_port="${origin#*://}"
   amz_date="$(date -u +%Y%m%dT%H%M%SZ)"
   date_stamp="${amz_date:0:8}"
   query="$(canonical_query "${query}")"
@@ -468,7 +474,7 @@ $(sha256_hex "${canonical_request}")"
   signature="$(hmac_sha256_hex "${k_signing}" "${string_to_sign}")"
   auth="AWS4-HMAC-SHA256 Credential=${ACCESS_KEY}/${scope}, SignedHeaders=${signed_headers}, Signature=${signature}"
 
-  url="http://${host_port}${path}${query:+?${query}}"
+  url="${origin}${path}${query:+?${query}}"
   tmp="$(mktemp)"
   headers="$(mktemp)"
   local curl_args=()
@@ -1611,7 +1617,7 @@ main() {
       [[ "${VALIDATION_BINARY_SHA256}" =~ ^[0-9a-f]{64}$ ]] || die "installed RustFS binary SHA-256 unavailable"
       if [[ "${VALIDATION_CASE}" == source-procedure.* ]]; then
         RUSTFS_ACCESS_KEY="${ACCESS_KEY}" RUSTFS_SECRET_KEY="${SECRET_KEY}" python3 "${SCRIPT_DIR}/scripts/validation_topology.py" \
-          --endpoint="${ENDPOINT}" --case-id "${VALIDATION_CASE}" --binary-sha256 "${VALIDATION_BINARY_SHA256}" \
+          --endpoint="${ENDPOINT}" --admin-endpoint="${API_ENDPOINT}" --case-id "${VALIDATION_CASE}" --binary-sha256 "${VALIDATION_BINARY_SHA256}" \
           --output "${VALIDATION_ARTIFACTS_DIR}/evidence/${VALIDATION_CASE}/topology.json" || warn "running topology could not be verified"
       fi
     fi

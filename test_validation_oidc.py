@@ -13,6 +13,34 @@ from scripts.validation_oidc import aws, sts
 
 
 class OidcBoundaryTest(unittest.TestCase):
+    def test_admin_origin_only_applies_to_registration_and_browser_login(self):
+        from scripts import validation_oidc as oidc
+
+        data = "https://s3.example.test"
+        for configured, option, admin in (("", [], data), ("https://admin.example.test", [], "https://admin.example.test"),
+                                          ("https://unused.example.test", ["--admin-endpoint", "https://ui.example.test"],
+                                           "https://ui.example.test")):
+            with self.subTest(admin=admin), tempfile.TemporaryDirectory() as tmp:
+                folder = Path(tmp)
+                args = ["--directory", tmp, "--endpoint", data, *option]
+                env = {"RUSTFS_ADMIN_ENDPOINT": configured, "RUSTFS_ACCESS_KEY": "fixture", "RUSTFS_SECRET_KEY": "fixture"}
+                with patch.dict(os.environ, env), patch("sys.argv", ["validation_oidc.py", "setup", *args]), \
+                        patch.object(oidc, "docker", side_effect=RuntimeError("stop before Docker")):
+                    with self.assertRaisesRegex(RuntimeError, "stop before Docker"):
+                        oidc.main()
+                state = json.loads((folder / "oidc-state.json").read_text())
+                self.assertEqual(state["callback"], admin + oidc.CALLBACK)
+                claims = {"preferred_username": "fixture", oidc.VALIDATION_ALLOWED_GROUPS_CLAIM: oidc.VALIDATION_ALLOWED_GROUP}
+                with patch.dict(os.environ, env), patch("sys.argv", ["validation_oidc.py", "test", *args]), \
+                        patch.object(oidc, "aws") as s3, patch.object(oidc, "browser_login") as login, \
+                        patch.object(oidc, "token", return_value=("fixture", claims)), \
+                        patch.object(oidc, "sts", side_effect=RuntimeError("stop at STS")) as exchange:
+                    with self.assertRaisesRegex(RuntimeError, "stop at STS"):
+                        oidc.main()
+                login.assert_called_once_with(state, admin)
+                exchange.assert_called_once_with(data, "fixture", "fixture")
+                self.assertEqual({call.args[0] for call in s3.call_args_list}, {data})
+
     def test_only_validation_client_can_redirect_to_the_registered_callback(self):
         from scripts.validation_oidc import realm_fixture
 

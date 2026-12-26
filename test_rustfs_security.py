@@ -16,6 +16,43 @@ def shell_function(name):
     return re.search(rf"(?ms)^{name}\(\) \{{.*?^\}}", SCRIPT).group(0)
 
 
+class ListenerRoutingTest(unittest.TestCase):
+    def test_admin_and_sts_keep_separate_origins_without_replaying_a_denial(self):
+        script = Path(__file__).with_name("rustfs-security-test.sh")
+        data = "http://objects.example.test:9050"
+        for admin in ("", "https://management.example.test:9443/"):
+            with self.subTest(admin=admin), tempfile.TemporaryDirectory() as directory:
+                log = Path(directory) / "requests"
+                harness = r'''
+RUSTFS_SECURITY_SCRIPT_SOURCE_ONLY=1 source "$1"
+DRY_RUN=1
+env_setup single-single >/dev/null
+DRY_RUN=0
+curl() {
+    printf '%s\n' "${!#}" >> "$TRACE"
+    while [ "$#" -gt 0 ]; do
+        if [ "$1" = -H ] && [[ "$2" = "Host: "* ]]; then printf '%s\n' "$2" >> "$TRACE"; fi
+        shift
+    done
+    printf 403
+}
+aws() { echo "$2 $5" >> "$TRACE"; }
+admin_api PUT '/rustfs/admin/v3/add-user?accessKey=fixture@example.test' '' '{}'
+test "$(admin_api_code)" = 403
+aws_run sts get-caller-identity
+aws_run s3api list-buckets
+'''
+                result = subprocess.run(["bash", "-c", harness, "test", str(script)], text=True, capture_output=True,
+                                        timeout=10, env={**os.environ, "TRACE": str(log), "RUSTFS_API_ENDPOINT": data,
+                                                         "RUSTFS_ADMIN_ENDPOINT": admin, "TMPDIR": directory})
+                self.assertEqual(result.returncode, 0, result.stderr)
+                origin = (admin or data).rstrip("/")
+                self.assertEqual(log.read_text().splitlines(), [
+                    origin + "/rustfs/admin/v3/add-user?accessKey=fixture%40example.test",
+                    "Host: " + origin.split("://")[1], data + " sts", data + " s3api",
+                ])
+
+
 class StsRevocationTest(unittest.TestCase):
     def run_case(self, scenario, response='{"revoked":1}'):
         harness = r'''

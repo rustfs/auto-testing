@@ -100,11 +100,13 @@ def verify_observation(root, case_id, profile, digest):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--endpoint", required=True)
+    parser.add_argument("--admin-endpoint", help="Management origin for ServerInfo (defaults to --endpoint)")
     parser.add_argument("--case-id", required=True)
     parser.add_argument("--binary-sha256", required=True)
     parser.add_argument("--output", type=Path, required=True)
     args = parser.parse_args()
     endpoint = endpoint_url(args.endpoint)
+    admin_endpoint = endpoint_url(args.admin_endpoint or endpoint)
     if not re.fullmatch(r"[a-f0-9]{64}", args.binary_sha256):
         parser.error("running executable digest is missing")
     profile = profile_for(args.case_id)
@@ -114,7 +116,7 @@ def main():
     result = {"case_id": args.case_id, "endpoint": endpoint, "profile": profile,
               "binary_sha256": args.binary_sha256, "observed_at": utc_now()}
     try:
-        client = Client([endpoint], [endpoint], evidence)
+        client = Client([endpoint], [admin_endpoint], evidence)
         result["servers"] = observe(client.admin("/rustfs/admin/v3/info"), profile, args.case_id)
         result["status"] = "PASS"
     except (ProbeError, ValueError) as exc:
