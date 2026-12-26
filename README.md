@@ -269,6 +269,18 @@ Run `python3 scripts/heal_timeout_followup.py --rustfs-bin /absolute/path/to/rus
 
 Run `python3 -B scripts/heal_delete_residue_upgrade.py --beta7-bin /path/to/rustfs-beta7 --rustfs-bin /path/to/candidate` with Python 3.10+ and the standard library. The candidate runs with `RUSTFS_SCANNER_ENABLED=false` so the startup scanner cannot initialize the bucket before its first admin request. Case `admin.delete-residue-legacy-upgrade` covers [rustfs/rustfs#10307](https://github.com/rustfs/rustfs/issues/10307). It creates four buckets on a temporary single drive with RustFS 1.0.0-beta.7. Both plain and versioned buckets receive independent list-first and inspect-first requests after upgrade. The first request must persist a non-nil incarnation, both operations must return the same UUID across restart, and discard without a matching fingerprint must return HTTP 412. The case checks the original bytes, version IDs and versioning configuration after the refused discard and after restart. Run `python3 -B -m unittest test_heal_delete_residue_upgrade.py` to test these checks without binaries.
 
+## Rebalance with stale scanner snapshots
+
+Case `pool.rebalance-stale-usage` covers [rustfs/rustfs#10829](https://github.com/rustfs/rustfs/issues/10829). Use Linux, Python 3.10+ and eight equal-size filesystems on independent dedicated drives with at least 1 GiB free each. The runner creates private temporary directories on these drives and starts four local RustFS processes on 127.0.0.1 through 127.0.0.4 using the same port. It needs no mount privileges. Keep unrelated writes off all eight drives for the duration of the test.
+
+```bash
+python3 -B -m scripts.validation_pool.rebalance_stale_usage \
+  --binary /path/to/rustfs --drives /mnt/xfs{1..8}/rebalance-test \
+  --evidence /path/to/report --port-base 19300
+```
+
+The runner seeds each pool through S3 and waits for complete per-set snapshots. It restarts with scanning disabled and writes or deletes objects until the two pools contain 24 and 12 objects. It checks that the cached counts still match the original snapshot. The four scenarios cover reversed direction (`direction`, 1 and 2), excessive movement (`overshoot`, 0 and 2), a false no-op (`equal`, 2 and 2) and an inversion after deleting 14 objects from the second pool (`deletes`, 24 and 26). It checks source selection, physical usage, individual object placement, LIST and every payload across four nodes. It repeats the inventory checks after a second restart and verifies the persisted operation ID. Each scenario writes a JSON report. Use `--scenario` with one of the four names to isolate a failure. Run `python3 -B -m unittest test_validation_pool_rebalance_stale_usage.py` to check the assertions without a cluster.
+
 ## Isolated storage regressions
 
 These checks use fresh local data and Python 3.10+ with the standard library. Run them from the repository root with a candidate you built. They supplement the endpoint and fleet checks. A local pass only covers the named fixtures.
