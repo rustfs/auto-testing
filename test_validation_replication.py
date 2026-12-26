@@ -132,6 +132,30 @@ class ReplicationContractTest(unittest.TestCase):
     def test_rotation_replay_requires_a_disposable_local_pair(self) -> None:
         self.check_local_outage_arguments("rotation-replay")
 
+    def test_repair_history_requires_a_disposable_local_pair(self) -> None:
+        self.check_local_outage_arguments("repair-history")
+
+    def test_repair_history_requires_the_same_receipt_once_and_respects_filters(self) -> None:
+        from urllib.parse import parse_qs
+        from scripts.validation_replication.repair_history import check_history
+
+        receipt = {"name": "operations/repair-site-replication-id", "metadata": {"target": "siteReplication/repairStatus"}}
+
+        def request(resource, *, query=""):
+            if resource == receipt["name"]:
+                return receipt
+            self.assertEqual(resource, "operations")
+            params = parse_qs(query)
+            if params.get("target") == ["tiers"] or params.get("filter") == ['state = "FAILED"']:
+                return {"operations": []}
+            return {"operations": scoped if params.get("target") == ["siteReplication"] else [receipt]}
+
+        scoped = [receipt]
+        check_history(request, receipt)
+        for scoped in ([], [receipt, receipt], [dict(receipt, metadata={"target": "siteReplication"})]):
+            with self.subTest(scoped=scoped), self.assertRaisesRegex(AssertionError, "listing mismatch"):
+                check_history(request, receipt)
+
     def test_rotation_keeps_the_first_failure_on_the_management_origin(self) -> None:
         from scripts.validation_replication.rotation_replay import RotationReplay
 

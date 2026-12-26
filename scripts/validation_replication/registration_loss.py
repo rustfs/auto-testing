@@ -76,6 +76,17 @@ class LocalSites:
                 port=data.port,
             ))
 
+    def request(self, resource, payload=None, *, query=""):
+        source, _ = self.sites
+        status, _, raw = self.harness.signed_request(
+            source, "GET" if payload is None else "POST", "/rustfs/admin/v5/" + resource, query=query,
+            body=None if payload is None else json.dumps(payload).encode(),
+            content_type=None if payload is None else "application/json", endpoint=source.admin_endpoint,
+        )
+        if status != 200:
+            raise AssertionError(f"{resource} returned HTTP {status}")
+        return self.harness.required_json_object(raw, resource)
+
     def deployment_id(self, site):
         status, _, raw = self.harness.admin_request(site, "GET", "info")
         if status != 200:

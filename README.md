@@ -242,6 +242,19 @@ python3 scripts/validation_replication/replication_behavior.py \
 
 The first v5 POST must return HTTP 200 and a completed rotation. Four concurrent replays with the original request ID and etag, plus a lookup by operation name, must return the same receipt. The site revision must change only once and the relay must see exactly one successful signed peer handoff. The case then checks both directions for matching object versions and bytes. See `cases/site-replication.outage-recovery/rotation-replay.json` for the result.
 
+### Find a completed site repair after a restart
+
+Use a local binary with `RepairSiteReplication` and `ListOperations` enabled. This mode starts two disposable sites and repairs one bucket on the peer through the management endpoint.
+
+```bash
+python3 scripts/validation_replication/replication_behavior.py \
+  --module site --case site-replication.outage-recovery \
+  --site-outage-mode repair-history --rustfs-bin ./rustfs \
+  --run-id repair-history --evidence-dir ./artifacts/repair-history
+```
+
+Before and after restarting both sites on the same disks, the operation lookup, unfiltered list, and `target=siteReplication` list must return the same receipt. The receipt keeps its `siteReplication/repairStatus` target. Filtering by `SUCCEEDED` must include it exactly once, while `FAILED` or another collection must exclude it.
+
 ### Recover a queued bucket creation in order
 
 Use the same local-only setup as above. The `retry-order` mode adds an empty replacement site and a loopback relay on the management path. Allow about 11 minutes for a real retry cycle and an extra 30-second check for duplicates.

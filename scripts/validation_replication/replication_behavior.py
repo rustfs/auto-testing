@@ -57,7 +57,7 @@ except ImportError as exc:  # pragma: no cover - dependency guidance
 
 
 ADMIN_PREFIX = "/rustfs/admin/v3"
-LOCAL_OUTAGE_MODES = ("missing-registration", "retry-order", "rotation-replay")
+LOCAL_OUTAGE_MODES = ("missing-registration", "retry-order", "rotation-replay", "repair-history")
 EXTRA_BUCKET_CASE_IDS = ("bucket-replication.delete-cancel-retry-convergence",)
 ALL_BUCKET_CASE_IDS = BUCKET_CASE_IDS + EXTRA_BUCKET_CASE_IDS
 INFRA_EXCEPTIONS = (ConnectTimeoutError, EndpointConnectionError, ReadTimeoutError)
@@ -4006,6 +4006,10 @@ class ReplicationHarness:
                     from rotation_replay import RotationReplay
 
                     self.local_registration = RotationReplay(self)
+                elif self.args.site_outage_mode == "repair-history":
+                    from repair_history import RepairHistory
+
+                    self.local_registration = RepairHistory(self)
                 else:
                     from registration_loss import RegistrationLoss
 
