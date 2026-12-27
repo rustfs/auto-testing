@@ -923,6 +923,52 @@ class RunnerTests(unittest.TestCase):
         self.assertEqual(certified_first["verdict"], "BLOCKED", certified_first)
         self.assertIn("No uncertified full-source snapshot estimate", certified_first["reason"])
 
+        # Bucket exposes an initial uncertified estimate and then certifies directly
+        # without an intervening partial cycle while /info is healthy -> BLOCKED (not false FAIL).
+        def certified_without_partial(bucket, n, client):
+            inc = str(uuid5(NAMESPACE_DNS, bucket))
+            rows = client.buckets[bucket]
+            count = len({row["Key"] for row in rows})
+            size = sum(len(row["payload"]) for row in rows)
+            if n == 1:
+                return self._unmeasured_frame(
+                    bucket, cycle=1, objects=count, size=size,
+                    completed_secs=1800000001, incarnation=inc,
+                    partial=False, certified=False,
+                    namespace_complete=False, info_available=False)
+            return self._unmeasured_frame(
+                bucket, cycle=n, objects=count, size=size,
+                completed_secs=1800000001 + n, updated_at=1800000001500 + n * 1000,
+                incarnation=inc, partial=False, certified=True,
+                namespace_complete=True, info_available=True)
+
+        no_partial = self._dispatch_usage_26(certified_without_partial, convergence_timeout=0.2)
+        self.assertEqual(no_partial["verdict"], "BLOCKED", no_partial)
+        self.assertIn("No later distinct partial cycle", no_partial["reason"])
+
+        # Control: if /info genuinely stays unavailable after direct certification without a partial
+        # cycle, USAGE-26 must still report FAIL rather than masking the broken /info route as BLOCKED.
+        def certified_without_partial_broken_info(bucket, n, client):
+            inc = str(uuid5(NAMESPACE_DNS, bucket))
+            rows = client.buckets[bucket]
+            count = len({row["Key"] for row in rows})
+            size = sum(len(row["payload"]) for row in rows)
+            if n == 1:
+                return self._unmeasured_frame(
+                    bucket, cycle=1, objects=count, size=size,
+                    completed_secs=1800000001, incarnation=inc,
+                    partial=False, certified=False,
+                    namespace_complete=False, info_available=False)
+            return self._unmeasured_frame(
+                bucket, cycle=n, objects=count, size=size,
+                completed_secs=1800000001 + n, updated_at=1800000001500 + n * 1000,
+                incarnation=inc, partial=False, certified=True,
+                namespace_complete=True, info_available=False)
+
+        no_partial_bad_info = self._dispatch_usage_26(certified_without_partial_broken_info, convergence_timeout=0.08)
+        self.assertEqual(no_partial_bad_info["verdict"], "FAIL", no_partial_bad_info)
+        self.assertIn("Server info remained unavailable", no_partial_bad_info["reason"])
+
         # Missing snapshot_view stays UNSUPPORTED.
         unsupported = self._dispatch_usage_26(
             lambda b, n, _c: ({"scanner_cycle": n, "buckets_usage": {}}, {"buckets": []}, {}),

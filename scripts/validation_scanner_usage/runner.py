@@ -717,7 +717,7 @@ class PublicProbe:
                 if namespace_complete:
                     complete_namespace_seen = True
                     server_info, info_available = self._validate_server_info(view["count"], view["size"])
-                    if info_available and certified_tail_sample is not None:
+                    if info_available and (certified_tail_sample is not None or retained_partial is None):
                         complete_info_sample = {"kind": "certified", "scanner_cycle": snap_cycle,
                                                 "server_info": server_info, "row": view}
                     elif not info_available:
