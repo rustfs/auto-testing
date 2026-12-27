@@ -61,7 +61,7 @@ test.describe("Bucket management", { tag: ["@console", "@environment:local"] }, 
     await bucketsPage.open();
     await bucketsPage.createBucket(bucketName, true);
 
-    await bucketSettingsPage.open(bucketName);
+    await bucketSettingsPage.openFromBucketList(bucketName);
     await expect(bucketSettingsPage.versioningSwitch).toHaveAttribute("aria-checked", "true");
   });
 
@@ -84,16 +84,20 @@ test.describe("Bucket management", { tag: ["@console", "@environment:local"] }, 
       null,
       2,
     );
-    const saves = new Set<string>();
+    await bucketsPage.open();
+    await bucketsPage.createBucket(bucketName);
+    await bucketSettingsPage.openFromBucketList(bucketName);
+    const dialog = await bucketSettingsPage.openCustomPolicyEditor();
+    const policyInput = dialog.locator("textarea");
+    await policyInput.fill(policyText);
 
-    await consolePage.route("**/*", async (route) => {
-      const request = route.request();
-      const url = request.url();
-      if (
-        request.method() === "PUT" &&
-        url.includes(`/${bucketName}`) &&
-        /[?&]policy(?:=|&|$)/.test(url)
-      ) {
+    // Intercept only this bucket's policy after the editor has loaded.
+    const saves = new Set<string>();
+    await consolePage.route(
+      (url) => url.pathname.replace(/\/$/, "") === `/${bucketName}` && url.searchParams.has("policy"),
+      async (route) => {
+        const request = route.request();
+        if (request.method() !== "PUT") return route.fallback();
         // A 500 can trigger several SDK attempts for one Save click.
         const invocation = request.headers()["amz-sdk-invocation-id"];
         expect(invocation).toBeTruthy();
@@ -104,17 +108,8 @@ test.describe("Bucket management", { tag: ["@console", "@environment:local"] }, 
           contentType: "application/xml",
           body: "<Error><Message>forced policy save failure</Message></Error>",
         });
-        return;
-      }
-      await route.fallback();
-    });
-
-    await bucketsPage.open();
-    await bucketsPage.createBucket(bucketName);
-    await bucketSettingsPage.open(bucketName);
-    const dialog = await bucketSettingsPage.openCustomPolicyEditor();
-    const policyInput = dialog.locator("textarea");
-    await policyInput.fill(policyText);
+      },
+    );
     await dialog.getByRole("button", { name: /save policy/i }).click();
 
     await expect(consolePage.locator("body")).toContainText(/forced policy save failure|edit failed/i);
