@@ -409,6 +409,8 @@ It exits 0 when the case holds and 1 when it does not, an unreachable endpoint i
 
 The standalone OIDC regression runs three RustFS processes with a local Keycloak issuer. It checks STS at every node during a provider outage and after signing-key rotation, then uses the issued credentials for S3 operations. [Run the OIDC regression](docs/oidc-jwks-rotation.md).
 
+For the local OIDC-103 diagnostic check, run `python3 scripts/validation_oidc.py check-logs --rustfs /path/to/rustfs --keycloak-home /path/to/keycloak --directory ./oidc-results` with the same Keycloak and Java prerequisites. It signs in once through each of two independent management listeners and checks RustFS stdout, OTLP traces and metrics for the actual login values. Only field names and counts are retained in `oidc-103.json`. The regular Security fleet login case is unchanged.
+
 ## Bulk-delete regressions
 
 The complete S3 topology suite includes bulk-delete regressions `S3C-213`, `S3C-214`, `S3C-1306` and `S3C-1307`. They cover batch boundaries, duplicate keys, immutable GET load and finite same-key PUT contention in off/on/suspended versioning modes. Python boto3 is required. Each subcase retains JSON, phase/request timing, HTTP 503 and per-object error counts, version/marker cleanup receipts and a Chinese Markdown summary under `--bulk-delete-results-dir`. The standalone runner accepts existing endpoints and does not deploy nodes; its caller must hold the environment lock. S3C-213 and S3C-1306 distinguish per-key S3 results from the historical ten-second client timeout and can compare short and long keys at controlled depths. See [the case contracts and usage](docs/s3-bulk-delete-regressions.zh-CN.md).

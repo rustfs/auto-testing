@@ -74,6 +74,7 @@ on:
       - docs/validation-heal-*.md
       - rustfs_heal_test.sh
       - test_validation_oidc.py
+      - scripts/oidc_log_redaction.py
       - scripts/validation_oidc.py
       - scripts/validation_oidc/**
       - test_validation_webhooks.py
@@ -183,6 +184,7 @@ on:
       - docs/validation-heal-*.md
       - rustfs_heal_test.sh
       - test_validation_oidc.py
+      - scripts/oidc_log_redaction.py
       - scripts/validation_oidc.py
       - scripts/validation_oidc/**
       - test_validation_webhooks.py

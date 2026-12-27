@@ -101,8 +101,9 @@ def realm_fixture(state: dict) -> dict:
                   "standardFlowEnabled": False, "directAccessGrantsEnabled": True}
         if client_id == "rustfs-validation":
             client["protocolMappers"] = [mapper]
-            if "callback" in state:
-                client.update(standardFlowEnabled=True, redirectUris=[state["callback"]])
+            callbacks = state.get("callbacks") or ([state["callback"]] if "callback" in state else [])
+            if callbacks:
+                client.update(standardFlowEnabled=True, redirectUris=callbacks)
         fixture["clients"].append(client)
     return fixture
 
@@ -145,12 +146,12 @@ def check_cookie(headers, expected: str, max_age: int, secure: bool) -> None:
         raise RuntimeError("invalid OIDC state cookie value or attributes")
 
 
-def browser_login(state: dict, endpoint: str) -> None:
+def browser_login(state: dict, endpoint: str, *, capture=None, cookie_policy=None) -> None:
     origin = endpoint.rstrip("/")
     callback = origin + CALLBACK
     secure = parse.urlsplit(origin).scheme == "https"
     issuer = state["issuer"]
-    jar = CookieJar()
+    jar = CookieJar(policy=cookie_policy)
     browser = request.build_opener(request.ProxyHandler({}), request.HTTPCookieProcessor(jar), RedirectResponse())
 
     def visit(url, status, fields=None):
@@ -187,6 +188,8 @@ def browser_login(state: dict, endpoint: str) -> None:
     location = parse.urlsplit(headers.get("Location", ""))
     if not location.path.endswith("/auth/oidc-callback/") or not location.fragment:
         raise RuntimeError("missing Console login redirect")
+    if capture is not None:
+        capture(query, result, parse.parse_qs(location.fragment))
 
 
 def setup(directory: Path, endpoint: str) -> None:
@@ -428,12 +431,23 @@ def teardown(directory: Path) -> None:
 
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("mode", choices=("setup", "test", "teardown"))
+    parser.add_argument("mode", choices=("setup", "test", "teardown", "check-logs"))
     parser.add_argument("--directory", type=Path, required=True)
+    parser.add_argument("--rustfs", type=Path, help="Local RustFS binary for check-logs")
+    parser.add_argument("--keycloak-home", type=Path, help="Local Keycloak distribution for check-logs")
     parser.add_argument("--endpoint", help="S3 and STS origin")
     parser.add_argument("--admin-endpoint", default=os.environ.get("RUSTFS_ADMIN_ENDPOINT"),
                         help="RustFS authorization and callback origin (defaults to --endpoint)")
     args = parser.parse_args()
+    if args.mode == "check-logs":
+        if not args.rustfs or not args.keycloak_home:
+            parser.error("check-logs requires --rustfs and --keycloak-home")
+        if __package__:
+            from .oidc_log_redaction import run
+        else:
+            from oidc_log_redaction import run
+        run(args.rustfs, args.keycloak_home, args.directory)
+        return
     if args.mode in ("setup", "test") and not args.endpoint:
         parser.error("--endpoint is required for setup and test")
     if args.mode == "setup":

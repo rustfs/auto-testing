@@ -50,6 +50,63 @@ class OidcBoundaryTest(unittest.TestCase):
         self.assertTrue(clients["rustfs-validation"]["standardFlowEnabled"])
         self.assertEqual(clients["rustfs-validation"]["redirectUris"], [state["callback"]])
         self.assertFalse(clients["wrong-audience"]["standardFlowEnabled"])
+        state["callbacks"] = ["http://127.0.0.1:17500/oidc", "http://127.0.0.1:17504/oidc"]
+        clients = {client["clientId"]: client for client in realm_fixture(state)["clients"]}
+        self.assertEqual(clients["rustfs-validation"]["redirectUris"], state["callbacks"])
+        self.assertNotIn("redirectUris", clients["wrong-audience"])
+
+    def test_diagnostics_require_both_login_samples_and_never_emit_login_values(self):
+        from scripts import oidc_log_redaction as logs
+
+        query = {"nonce": ["fixture-nonce"], "state": ["fixture-state"], "code_challenge": ["fixture-pkce"],
+                 "code_challenge_method": ["S256"]}
+        fields = {name: ["fixture-" + name] for name in ("accessKey", "secretKey", "sessionToken", "logoutToken")}
+        first = logs.login_values(query, {"code": ["fixture+code"]}, fields)
+        for invalid in (dict(query, nonce=[]), dict(query, state=["one", "two"]), dict(query, code_challenge_method=["plain"])):
+            with self.assertRaises(RuntimeError):
+                logs.login_values(invalid, {"code": ["fixture+code"]}, fields)
+        with self.assertRaises(RuntimeError):
+            logs.login_values(query, {"code": ["fixture+code"]}, dict(fields, sessionToken=[]))
+
+        routes = b"/oidc/authorize /oidc/callback"
+
+        def sample():
+            return {"stdout": bytearray(routes), "metrics": b"metrics", "traces": routes}
+
+        def verify(logins, samples):
+            report = {"nodes": [logs.summarize(channels, logins) for channels in samples]}
+            self.assertNotIn("fixture", json.dumps(report))
+            return logs.verified(logins, report["nodes"])
+
+        pair = [first, {"accessKey": "fixture-other"}]
+        self.assertTrue(verify(pair, [sample(), sample()]))
+        self.assertFalse(verify([first], [sample(), sample()]))
+        for channel, value in (("metrics", b""), ("traces", b"/oidc/authorize"), ("traces", routes + b" fixture%2Bcode"),
+                               ("metrics", b"fixture-accessKey"), ("stdout", routes + b" fixture-other")):
+            with self.subTest(channel=channel):
+                self.assertFalse(verify(pair, [sample(), {**sample(), channel: value}]))
+        node = sample()
+        logs.append(node["stdout"], b"fixture-")
+        logs.append(node["stdout"], b"state")
+        self.assertFalse(verify(pair, [node, sample()]))
+        with patch.object(logs, "LIMIT", 40):
+            node = sample()
+            logs.append(node["stdout"], b"x" * 32)
+            self.assertEqual(len(node["stdout"]), 41)
+            self.assertFalse(verify(pair, [node, sample()]))
+
+    def test_diagnostic_setup_error_only_retains_the_phase(self):
+        from scripts import oidc_log_redaction as logs
+
+        with tempfile.TemporaryDirectory() as folder:
+            base = Path(folder)
+            home = base / "home"
+            home.mkdir()
+            with patch.object(logs, "check", side_effect=RuntimeError("fixture-sensitive-value")):
+                with self.assertRaisesRegex(RuntimeError, "^OIDC-103 failed during setup$"):
+                    logs.run(base / "binary", home, base)
+            report = json.loads((base / "oidc-103.json").read_text())
+            self.assertEqual(report, {"case": "OIDC-103", "status": "FAIL", "phase": "setup", "logins": 0})
 
     def test_browser_redirects_require_both_state_cookie_headers(self):
         from http.server import BaseHTTPRequestHandler, HTTPServer
