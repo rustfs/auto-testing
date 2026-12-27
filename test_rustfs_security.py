@@ -54,6 +54,86 @@ aws_run s3api list-buckets
                 ])
 
 
+class ZipTicketOwnershipTest(unittest.TestCase):
+    def test_only_the_recreated_owners_previous_tickets_are_invalidated(self):
+        import io
+        import zipfile
+
+        def archive(payload):
+            buffer = io.BytesIO()
+            with zipfile.ZipFile(buffer, "w") as output:
+                output.writestr("photo.txt", payload)
+            return buffer.getvalue()
+
+        valid = archive(b"iam-103-photo")
+        different = archive(b"iam-103-other")
+        requests = []
+
+        class Handler(BaseHTTPRequestHandler):
+            def do_GET(self):
+                token = self.path.split("?token=")[-1]
+                requests.append(token)
+                status = 403 if token.startswith("old") and len(requests) > 2 else 200
+                corrupt = len(requests) == fault_at and fault_status == "wrong-body"
+                if len(requests) == fault_at and not corrupt:
+                    status = fault_status
+                self.send_response(status)
+                if status == 307:
+                    self.send_header("Location", "/unexpected")
+                self.end_headers()
+                self.wfile.write(different if corrupt else valid if status == 200 else b"denied")
+
+            def log_message(self, *_args):
+                pass
+
+        harness = r'''
+RUSTFS_SECURITY_SCRIPT_SOURCE_ONLY=1 source "$1"
+assertion_failed=0
+new_bucket() { :; }
+aws_run() { AWS_CODE=0; }
+aws_run_as() {
+  AWS_CODE=0
+  if [ -e "$TEST_TMP/deleted" ]; then
+    AWS_CODE=1
+    AWS_OUT="An error occurred (AccessDenied) when calling GetBucketLocation"
+  fi
+}
+admin_user_add() { [ "$1" != "$user" ] || [ "$2" = "$secret" ] || exit 2; }
+admin_policy_attach() { [ "$2" = readonly ] || exit 2; }
+admin_user_remove() { touch "$TEST_TMP/deleted"; }
+assert_admin_ok() { :; }
+admin_api() {
+  local owner=old field=download_url version=v3
+  if [ "$ACCESS_KEY" = "$peer" ]; then owner=peer
+  elif [ -e "$TEST_TMP/deleted" ]; then owner=fresh; fi
+  if [[ "$2" == */v5/objectZipDownloads ]]; then field=artifact; version=v5; fi
+  printf '{"%s":"/rustfs/admin/v3/object-zip-downloads/11111111-1111-1111-1111-111111111111.zip?token=%s-%s"}' "$field" "$owner" "$version"
+}
+if case_iam_103_delete_invalidates && [ "$assertion_failed" = 0 ]; then exit 0; fi
+exit 1
+'''
+        server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        try:
+            for enabled, fault_at, fault_status in [(0, 0, 0), (1, 0, 0), (1, 3, 200), (1, 4, 200), (1, 5, 403),
+                                                     (1, 8, 307), (1, 3, "wrong-body"), (1, 7, "wrong-body")]:
+                with self.subTest(enabled=enabled, fault_at=fault_at), tempfile.TemporaryDirectory() as folder:
+                    requests.clear()
+                    result = subprocess.run(["bash", "-c", harness, "test", str(Path(__file__).with_name("rustfs-security-test.sh"))],
+                                            env={**os.environ, "RUSTFS_SECURITY_IAM_103_ZIP": str(enabled), "TMPDIR": folder,
+                                                 "RUSTFS_ADMIN_ENDPOINT": f"http://127.0.0.1:{server.server_port}"},
+                                            capture_output=True, text=True, timeout=10)
+                    self.assertEqual(result.returncode, int(bool(fault_at)), result.stderr)
+                    self.assertNotIn("?token=", result.stdout + result.stderr)
+                    self.assertEqual(requests, [f"{who}-{version}" for who in ("old", "old", "peer", "fresh")
+                                                for version in ("v3", "v5")] if enabled else [])
+        finally:
+            server.shutdown()
+            server.server_close()
+            thread.join()
+
+
 class IamAttachDetachTest(unittest.TestCase):
     steps = [
         "add-user", "add-canned-policy", "create-bucket", "attach", "list-buckets",

@@ -701,6 +701,8 @@ python3 -B -m unittest -v test_node_replacement.py
 
 ## Security suite diagnostics
 
+Set `RUSTFS_SECURITY_IAM_103_ZIP=1` when running IAM-103 against a candidate with v3 and v5 ZIP support. The case issues both ZIP tickets before deleting a user, then recreates the same user with the same secret and policy. Both original downloads must return 403. New tickets and a second user's existing tickets must still return the exact file. Older releases keep the default credential deletion check.
+
 `rustfs-security-test.sh` includes STS-105 request timing, the full revoke
 response headers/body, and the subsequent S3 result in its console output and
 each topology's Markdown report. The existing security workflow uploads both

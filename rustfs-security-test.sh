@@ -39,6 +39,7 @@
 #   RUSTFS_NODES / RUSTFS_SSH_USER          shared test VMs (default vm000..002 / azureuser)
 #   RUSTFS_API_ENDPOINT                     S3 and STS origin (defaults to the topology endpoint)
 #   RUSTFS_ADMIN_ENDPOINT                   management origin (defaults to the S3 origin)
+#   RUSTFS_SECURITY_IAM_103_ZIP=1           include v3/v5 ZIP ticket ownership checks in IAM-103
 #   REPORT_FILE                             markdown report path (default /tmp/rustfs-security-report.md)
 #   LOG_FILE                                append suite output to this file
 set -Eeuo pipefail
@@ -431,9 +432,11 @@ admin_api() {
     path="${path_only}"
   fi
 
-  # The S3-compatible admin channel accepts only the UNSIGNED-PAYLOAD signing
-  # form on the functional nightlies; body-hash signing is rejected.
+  # Keep legacy requests on UNSIGNED-PAYLOAD. V5 ZIP creation requires signed JSON.
   local payload_hash="UNSIGNED-PAYLOAD"
+  if [ "${path}" = /rustfs/admin/v5/objectZipDownloads ]; then
+    payload_hash="$(sha256_hex "${body}")" || return 1
+  fi
 
   local origin="${API_ENDPOINT%/}"
   if [[ ! "${origin}" =~ ^https?://[^/@?#[:space:]]+$ ]]; then
@@ -711,16 +714,96 @@ case_iam_102_user_disable() {
   aws_run s3api delete-bucket --bucket "${bucket}"; assert_aws_ok "cleanup location bucket"
 }
 
+iam_103_zip_tickets() {
+  local ACCESS_KEY="$1" SECRET_KEY="$2" bucket="$3" legacy current
+  legacy="$(admin_api POST /rustfs/admin/v3/object-zip-downloads "" "{\"bucket\":\"${bucket}\",\"objects\":[\"photo.txt\"]}")"
+  assert_admin_ok 200 "issue v3 ZIP" || return 1
+  current="$(admin_api POST /rustfs/admin/v5/objectZipDownloads "" "{\"bucket\":\"${bucket}\",\"objects\":[{\"object\":\"photo.txt\"}]}")"
+  assert_admin_ok 200 "issue v5 ZIP" || return 1
+  printf '%s\n' "${legacy}" "${current}" | jq -cs '[.[0].download_url, .[1].artifact]'
+}
+
+iam_103_redeem_zip() {
+  # Tickets stay on stdin and at the original management origin, even on redirects.
+  python3 -c '
+import io, json, re, sys, zipfile
+from urllib import request
+
+class NoRedirect(request.HTTPErrorProcessor):
+    def http_response(self, req, response):
+        return response
+    https_response = http_response
+
+client = request.build_opener(request.ProxyHandler({}), NoRedirect())
+origin, expected, label = sys.argv[1:]
+payload = b"iam-103-photo"
+failed = False
+try:
+    links = json.load(sys.stdin)
+    if not isinstance(links, list) or len(links) != 2:
+        raise ValueError
+    for version, link in zip(("v3", "v5"), links):
+        if not re.fullmatch(r"/rustfs/admin/v3/object-zip-downloads/[a-f0-9-]{36}\.zip\?token=[^&#\s]+", link):
+            raise ValueError
+        with client.open(origin.rstrip("/") + link, timeout=20) as response:
+            body = response.read(65537)
+            print("IAM-103 ZIP", label, version, response.status)
+            if response.status != int(expected) or len(body) > 65536:
+                failed = True
+            elif response.status == 403:
+                failed |= body.startswith(b"PK") or payload in body
+            else:
+                with zipfile.ZipFile(io.BytesIO(body)) as archive:
+                    failed |= (archive.namelist() != ["photo.txt"] or archive.getinfo("photo.txt").file_size != len(payload)
+                               or archive.read("photo.txt") != payload)
+except Exception:
+    sys.exit("IAM-103 invalid ZIP response")
+sys.exit(int(failed))
+' "${API_ENDPOINT}" "$1" "$2"
+}
+
 case_iam_103_delete_invalidates() {
   local user="sec103u" secret="sec103secret" out bucket
+  local zip="${RUSTFS_SECURITY_IAM_103_ZIP:-0}" peer="" peer_secret old unrelated fresh result=0
+  if [ "${zip}" = 1 ]; then
+    user="sec103-$(openssl rand -hex 6)"
+    peer="${user}-peer"
+    secret="$(openssl rand -hex 16)"
+    peer_secret="$(openssl rand -hex 16)"
+  elif [ "${zip}" != 0 ]; then
+    echo "RUSTFS_SECURITY_IAM_103_ZIP must be 0 or 1"
+    return 1
+  fi
   bucket="sec103-location-$(openssl rand -hex 8)"
   new_bucket "${bucket}" || return 1
   out="$(admin_user_add "${user}" "${secret}")"; assert_admin_ok 200 "add-user"
   admin_policy_attach "${user}" readonly >/dev/null; assert_admin_ok 200 "grant read access"
   aws_run_as "${user}" "${secret}" -- s3api get-bucket-location --bucket "${bucket}"; assert_aws_ok "user works before delete"
+  if [ "${zip}" = 1 ]; then
+    printf 'iam-103-photo' > "${TEST_TMP}/iam-103-photo"
+    aws_run s3api put-object --bucket "${bucket}" --key photo.txt --body "${TEST_TMP}/iam-103-photo"
+    assert_aws_ok "create ZIP source"
+    admin_user_add "${peer}" "${peer_secret}" >/dev/null; assert_admin_ok 200 "add peer"
+    admin_policy_attach "${peer}" readonly >/dev/null; assert_admin_ok 200 "grant peer read access"
+    old="$(iam_103_zip_tickets "${user}" "${secret}" "${bucket}")" || result=1
+    unrelated="$(iam_103_zip_tickets "${peer}" "${peer_secret}" "${bucket}")" || result=1
+    iam_103_redeem_zip 200 before-delete <<<"${old}" || result=1
+  fi
   out="$(admin_user_remove "${user}")"; assert_admin_ok 200 "remove-user"
   aws_run_as "${user}" "${secret}" -- s3api get-bucket-location --bucket "${bucket}"; assert_aws_denied "deleted user denied" InvalidAccessKeyId AccessDenied
+  if [ "${zip}" = 1 ]; then
+    admin_user_add "${user}" "${secret}" >/dev/null; assert_admin_ok 200 "recreate same user"
+    admin_policy_attach "${user}" readonly >/dev/null; assert_admin_ok 200 "restore identical access"
+    fresh="$(iam_103_zip_tickets "${user}" "${secret}" "${bucket}")" || result=1
+    iam_103_redeem_zip 403 previous-owner <<<"${old}" || result=1
+    iam_103_redeem_zip 200 unchanged-peer <<<"${unrelated}" || result=1
+    iam_103_redeem_zip 200 current-owner <<<"${fresh}" || result=1
+    admin_user_remove "${user}" >/dev/null; assert_admin_ok 200 "cleanup recreated user"
+    admin_user_remove "${peer}" >/dev/null; assert_admin_ok 200 "cleanup peer"
+    aws_run s3api delete-object --bucket "${bucket}" --key photo.txt; assert_aws_ok "cleanup ZIP source"
+  fi
   aws_run s3api delete-bucket --bucket "${bucket}"; assert_aws_ok "cleanup location bucket"
+  return "${result}"
 }
 
 case_iam_105_readonly_boundary() {
