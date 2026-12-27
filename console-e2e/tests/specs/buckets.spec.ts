@@ -1,7 +1,7 @@
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { test, expect } from "../fixtures";
+import { bucketTest as test, expect } from "../fixtures";
 import { BucketsPage } from "../pages/buckets-page";
 import { BucketSettingsPage } from "../pages/bucket-settings-page";
 import { createTestData } from "../test-data";
@@ -84,7 +84,7 @@ test.describe("Bucket management", { tag: ["@console", "@environment:local"] }, 
       null,
       2,
     );
-    let policySaveCount = 0;
+    const saves = new Set<string>();
 
     await consolePage.route("**/*", async (route) => {
       const request = route.request();
@@ -94,7 +94,11 @@ test.describe("Bucket management", { tag: ["@console", "@environment:local"] }, 
         url.includes(`/${bucketName}`) &&
         /[?&]policy(?:=|&|$)/.test(url)
       ) {
-        policySaveCount += 1;
+        // A 500 can trigger several SDK attempts for one Save click.
+        const invocation = request.headers()["amz-sdk-invocation-id"];
+        expect(invocation).toBeTruthy();
+        expect(request.postData()).toBe(policyText);
+        saves.add(invocation);
         await route.fulfill({
           status: 500,
           contentType: "application/xml",
@@ -113,9 +117,9 @@ test.describe("Bucket management", { tag: ["@console", "@environment:local"] }, 
     await policyInput.fill(policyText);
     await dialog.getByRole("button", { name: /save policy/i }).click();
 
-    await expect.poll(() => policySaveCount).toBe(1);
+    await expect(consolePage.locator("body")).toContainText(/forced policy save failure|edit failed/i);
+    expect(saves.size).toBe(1);
     await expect(dialog).toBeVisible();
     await expect(policyInput).toHaveValue(policyText);
-    await expect(consolePage.locator("body")).toContainText(/forced policy save failure|edit failed|failed/i);
   });
 });
