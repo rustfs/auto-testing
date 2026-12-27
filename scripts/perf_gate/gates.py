@@ -1112,35 +1112,123 @@ def _canonical_foreground_method(method: Any) -> str:
     return raw
 
 
+_SUMMARY_ONLY_SOURCE_FORMATS: frozenset[str] = frozenset(
+    {"summary", "text-summary", "warp-summary-json"}
+)
+
+
 def _extract_progress_stall_secs(
     samples: Sequence[Mapping[str, Any]],
     label: str,
     failures: list[str],
-) -> tuple[float, bool]:
+    *,
+    max_sample_interval_secs: float | None = None,
+    workload_duration_secs: float | None = None,
+) -> tuple[float, bool, bool]:
+    """Extract stall duration from timestamped progress samples.
+
+    Returns ``(max_stall_secs, stall_signal_observed, adequate_for_coverage)``.
+    ``adequate_for_coverage`` is True only when samples carry direct measured
+    ``stall_secs`` or >= 2 monotonic ``(elapsed_secs, completed_ops)`` points
+    spanning positive elapsed time without gaps exceeding
+    ``max_sample_interval_secs``.
+    """
+
     max_stall = 0.0
     observed = False
+    explicit_stall_observed = False
+    count_points = 0
+    first_ts: float | None = None
+    prev_ts: float | None = None
     last_ops: float | None = None
     stall_start_s: float | None = None
+    series_valid = True
+    cadence_adequate = True
+
     for idx, pt in enumerate(samples):
         if not isinstance(pt, Mapping):
             failures.append(f"{label} progress sample #{idx}: expected mapping")
+            series_valid = False
             continue
         if "stall_secs" in pt and pt["stall_secs"] is not None:
             st_v = _finite_float(pt["stall_secs"], f"{label} progress sample #{idx} stall_secs", failures)
             if st_v is not None:
                 max_stall = max(max_stall, st_v)
                 observed = True
+                explicit_stall_observed = True
         if "completed_ops" in pt and "elapsed_secs" in pt:
             ops_v = _finite_float(pt["completed_ops"], f"{label} progress sample #{idx} completed_ops", failures)
             ts_v = _finite_float(pt["elapsed_secs"], f"{label} progress sample #{idx} elapsed_secs", failures)
-            if ops_v is not None and ts_v is not None:
+            if ops_v is None or ts_v is None:
+                series_valid = False
+                continue
+            count_points += 1
+            if first_ts is None:
+                first_ts = ts_v
+                prev_ts = ts_v
+                last_ops = ops_v
+                stall_start_s = ts_v
+                continue
+            assert prev_ts is not None and last_ops is not None and stall_start_s is not None
+            dt = ts_v - prev_ts
+            if dt < 0:
+                failures.append(
+                    f"{label} progress sample #{idx}: non-monotonic elapsed_secs ({prev_ts:.2f} -> {ts_v:.2f})"
+                )
+                series_valid = False
+            if ops_v < last_ops:
+                failures.append(
+                    f"{label} progress sample #{idx}: regressing completed_ops ({last_ops:.0f} -> {ops_v:.0f})"
+                )
+                series_valid = False
+            if ops_v > last_ops:
+                gap_since_progress = ts_v - stall_start_s
+                if (
+                    max_sample_interval_secs is not None
+                    and gap_since_progress > max_sample_interval_secs
+                ):
+                    cadence_adequate = False
+                    failures.append(
+                        f"{label} progress sample #{idx}: sampling interval {gap_since_progress:.2f}s exceeds "
+                        f"max_stall_secs {max_sample_interval_secs:.2f}s and cannot bound completion gaps"
+                    )
+                last_ops = ops_v
+                stall_start_s = ts_v
+            else:
+                stall_span = max(0.0, ts_v - stall_start_s)
+                max_stall = max(max_stall, stall_span)
                 observed = True
-                if last_ops is None or ops_v > last_ops:
-                    last_ops = ops_v
-                    stall_start_s = ts_v
-                elif stall_start_s is not None:
-                    max_stall = max(max_stall, max(0.0, ts_v - stall_start_s))
-    return max_stall, observed
+            prev_ts = ts_v
+
+    if (
+        series_valid
+        and count_points >= 2
+        and first_ts is not None
+        and prev_ts is not None
+        and workload_duration_secs is not None
+        and max_sample_interval_secs is not None
+    ):
+        observed_span = max(0.0, prev_ts - first_ts)
+        unobserved = workload_duration_secs - observed_span
+        if unobserved > max_sample_interval_secs:
+            cadence_adequate = False
+            failures.append(
+                f"{label} progress_samples span {observed_span:.2f}s of {workload_duration_secs:.2f}s workload; "
+                f"unobserved gap {unobserved:.2f}s exceeds max_stall_secs {max_sample_interval_secs:.2f}s"
+            )
+
+    adequate_counts = (
+        series_valid
+        and cadence_adequate
+        and count_points >= 2
+        and first_ts is not None
+        and prev_ts is not None
+        and prev_ts > first_ts
+    )
+    if adequate_counts:
+        observed = True
+    adequate = explicit_stall_observed or adequate_counts
+    return max_stall, observed, adequate
 
 
 def evaluate_chaos_degraded_foreground_abba(
@@ -1197,7 +1285,8 @@ def evaluate_chaos_degraded_foreground_abba(
     methods_seen_by_mode: dict[str, set[str]] = {"A": set(), "B": set()}
 
     max_observed_stall_secs = 0.0
-    mode_b_stall_observed = False
+    any_stall_signal_observed = False
+    all_mode_b_stall_complete = True
 
     scanner_objects_delta_total = 0
     scanner_active_ops_total = 0
@@ -1215,23 +1304,50 @@ def evaluate_chaos_degraded_foreground_abba(
             throughput_failures.append(f"phase #{idx + 1}: unknown chaos ABBA mode {mode!r}")
             continue
         phase_ctx = f"Mode {mode} group={phase.get('group')} phase={phase.get('phase')}"
-        phase_stall_seen = False
 
+        # Phase-level stall fields are checked for ceiling violations, but cannot
+        # substitute for per-workload timestamped stall evidence in Mode B.
         for field_name in ("foreground_stall_secs", "max_stall_secs", "stall_secs"):
             if field_name in phase and phase[field_name] is not None:
                 st_val = _finite_float(phase[field_name], f"{phase_ctx} {field_name}", latency_stall_failures)
                 if st_val is not None:
                     max_observed_stall_secs = max(max_observed_stall_secs, st_val)
-                    phase_stall_seen = True
+                    any_stall_signal_observed = True
 
-        if phase.get("progress_samples"):
-            prog_stall, prog_seen = _extract_progress_stall_secs(
-                phase["progress_samples"], phase_ctx, latency_stall_failures
+        method_progress_samples: dict[str, list[Mapping[str, Any]]] = {}
+        untagged_progress_samples: list[Mapping[str, Any]] = []
+        for pt in phase.get("progress_samples") or []:
+            if isinstance(pt, Mapping) and pt.get("method"):
+                method_progress_samples.setdefault(_canonical_foreground_method(pt.get("method")), []).append(pt)
+            else:
+                untagged_progress_samples.append(pt)
+
+        if untagged_progress_samples:
+            prog_stall, prog_obs, _ = _extract_progress_stall_secs(
+                untagged_progress_samples,
+                phase_ctx,
+                latency_stall_failures,
+                max_sample_interval_secs=effective_max_stall,
             )
-            if prog_seen:
+            if prog_obs:
                 max_observed_stall_secs = max(max_observed_stall_secs, prog_stall)
-                phase_stall_seen = True
+                any_stall_signal_observed = True
 
+        phase_method_progress_adequate: set[str] = set()
+        for prog_method, m_samples in method_progress_samples.items():
+            m_stall, m_obs, m_adequate = _extract_progress_stall_secs(
+                m_samples,
+                f"{phase_ctx} {prog_method}",
+                latency_stall_failures,
+                max_sample_interval_secs=effective_max_stall,
+            )
+            if m_obs:
+                max_observed_stall_secs = max(max_observed_stall_secs, m_stall)
+                any_stall_signal_observed = True
+            if m_adequate:
+                phase_method_progress_adequate.add(prog_method)
+
+        phase_mode_b_stall_by_method: dict[str, list[bool]] = {}
         for wl in phase.get("workloads") or []:
             canon_method = _canonical_foreground_method(wl.get("method"))
             key = f"{canon_method}:{wl.get('object_size', 'default')}"
@@ -1254,12 +1370,50 @@ def evaluate_chaos_degraded_foreground_abba(
             if http_503_f is not None and int(http_503_f) > 0:
                 throughput_failures.append(f"{ctx}: HTTP 503 observed during foreground workload")
 
+            source_fmt = str(wl.get("source_format") or "").strip().lower()
+            is_summary_only = source_fmt in _SUMMARY_ONLY_SOURCE_FORMATS
+            wl_stall_adequate = False
             for wl_stall_key in ("max_stall_secs", "stall_secs"):
                 if wl_stall_key in wl and wl[wl_stall_key] is not None:
+                    if is_summary_only:
+                        latency_stall_failures.append(
+                            f"{ctx}: summary-only workload ({source_fmt}) cannot provide per-operation {wl_stall_key}"
+                        )
+                        continue
                     wl_st = _finite_float(wl[wl_stall_key], f"{ctx} {wl_stall_key}", latency_stall_failures)
                     if wl_st is not None:
                         max_observed_stall_secs = max(max_observed_stall_secs, wl_st)
-                        phase_stall_seen = True
+                        any_stall_signal_observed = True
+                        wl_stall_adequate = True
+
+            if wl.get("progress_samples"):
+                raw_wl_dur = wl.get("duration_seconds")
+                wl_dur = (
+                    float(raw_wl_dur)
+                    if isinstance(raw_wl_dur, (int, float))
+                    and not isinstance(raw_wl_dur, bool)
+                    and math.isfinite(float(raw_wl_dur))
+                    and float(raw_wl_dur) > 0.0
+                    else None
+                )
+                wl_prog_stall, wl_prog_obs, wl_prog_adequate = _extract_progress_stall_secs(
+                    wl["progress_samples"],
+                    ctx,
+                    latency_stall_failures,
+                    max_sample_interval_secs=effective_max_stall,
+                    workload_duration_secs=wl_dur,
+                )
+                if wl_prog_obs:
+                    max_observed_stall_secs = max(max_observed_stall_secs, wl_prog_stall)
+                    any_stall_signal_observed = True
+                if wl_prog_adequate:
+                    wl_stall_adequate = True
+
+            if canon_method in phase_method_progress_adequate:
+                wl_stall_adequate = True
+
+            if mode == "B":
+                phase_mode_b_stall_by_method.setdefault(canon_method, []).append(wl_stall_adequate)
 
             if tput_check is not None and all(v is not None for v in lat_vals):
                 by_mode_workloads[mode].setdefault(key, []).append(wl)
@@ -1267,11 +1421,16 @@ def evaluate_chaos_degraded_foreground_abba(
 
         if mode == "B":
             mode_b_phase_count += 1
-            if phase_stall_seen:
-                mode_b_stall_observed = True
-            else:
+            missing_stall_methods = [
+                m
+                for m in CHAOS_REQUIRED_FOREGROUND_METHODS
+                if m not in phase_mode_b_stall_by_method or not all(phase_mode_b_stall_by_method[m])
+            ]
+            if missing_stall_methods:
+                all_mode_b_stall_complete = False
                 latency_stall_failures.append(
-                    f"{phase_ctx}: missing foreground stall telemetry (max_stall_secs or progress_samples required)"
+                    f"{phase_ctx}: missing foreground stall telemetry (adequate timestamped completion timing "
+                    f"required) for workload(s): {', '.join(missing_stall_methods)}"
                 )
 
             # 1) Concurrent active Scanner anti-vacuity
@@ -1473,7 +1632,8 @@ def evaluate_chaos_degraded_foreground_abba(
                     )
 
     # Check foreground stall ceiling globally across observed phases
-    if mode_b_phase_count > 0 and mode_b_stall_observed and max_observed_stall_secs > effective_max_stall:
+    mode_b_stall_observed = mode_b_phase_count > 0 and all_mode_b_stall_complete
+    if mode_b_phase_count > 0 and any_stall_signal_observed and max_observed_stall_secs > effective_max_stall:
         latency_stall_failures.append(
             f"foreground I/O stalled for {max_observed_stall_secs:.2f}s > max_stall_secs {effective_max_stall:.2f}s"
         )

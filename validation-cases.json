@@ -12544,7 +12544,7 @@
         },
         {
           "id": "perf.chaos-degraded-foreground-abba",
-          "source_status": "implemented",
+          "source_status": "planned",
           "priority": "P0",
           "channels": [
             "admin-api",
@@ -12559,7 +12559,8 @@
           ],
           "probes": {
             "executionMode": "configured-endpoint",
-            "runner": "scripts/perf_gate/run_case.sh",
+            "liveExecution": "blocked-pending-fault-controller",
+            "offlineEvaluator": "scripts.perf_gate.gates:evaluate_chaos_degraded_foreground_abba",
             "matrix": "A-B-B-A"
           },
           "reuse_candidates": {

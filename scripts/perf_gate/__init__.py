@@ -16,8 +16,10 @@ from .gates import (
     linear_regression_slope,
 )
 from .report import (
+    ALL_PERF_CASES,
     PERF_CASES,
     PERF_CASE_ASSERTIONS,
+    PLANNED_PERF_CASES,
     build_dashboard_report,
     build_validation_receipt,
     render_markdown_summary,
@@ -52,9 +54,11 @@ from .warp_runner import (
 
 __all__ = [
     "ABBA_GROUP_ORDER",
+    "ALL_PERF_CASES",
     "CHAOS_ABBA_GROUP_ORDER",
     "PERF_CASES",
     "PERF_CASE_ASSERTIONS",
+    "PLANNED_PERF_CASES",
     "PerfGateThresholds",
     "SCANNER_WORK_SOURCES",
     "SPEED_PROFILES",

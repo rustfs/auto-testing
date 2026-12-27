@@ -28,7 +28,7 @@ from scripts.perf_gate.gates import (
     evaluate_speed_budget_compliance,
     linear_regression_slope,
 )
-from scripts.perf_gate.report import PERF_CASES
+from scripts.perf_gate.report import ALL_PERF_CASES, PERF_CASES, PLANNED_PERF_CASES
 from scripts.perf_gate.runner import AdminSnapshotPoller, LivePerfGateDriver, main as perf_runner_main
 from scripts.perf_gate.telemetry import (
     SCANNER_WORK_SOURCES,
@@ -329,15 +329,18 @@ def _healthy_chaos_degraded_phases(
             )
             if mode == "B" and method == "get":
                 entry["http_503_count"] = b_http_503
+            if include_stall_telemetry:
+                entry["max_stall_secs"] = 0.2 if mode == "A" else b_stall_secs
             wls.append(entry)
 
         phase: dict = {**spec, "workloads": wls}
         if include_stall_telemetry:
             phase["foreground_stall_secs"] = 0.2 if mode == "A" else b_stall_secs
             phase["progress_samples"] = [
-                {"elapsed_secs": 0.0, "completed_ops": 100},
-                {"elapsed_secs": 10.0, "completed_ops": 1200},
-                {"elapsed_secs": 20.0, "completed_ops": 2400},
+                {"method": m, "elapsed_secs": float(step * 2), "completed_ops": (step + 1) * 200}
+                for m in ("put", "get", "head", "list")
+                if m != omit_method
+                for step in range(3)
             ]
         if mode == "B":
             phase["scanner_status_before"] = _scanner_status_fixture(multiplier=1)
@@ -836,10 +839,6 @@ class PerfGateReceiptAndCliTests(unittest.TestCase):
             "perf.scanner-speed-budget-compliance": {"speed_runs": _healthy_speed_runs(), "cleanup": {"status": "PASS"}},
             "perf.scanner-soak-6h": _healthy_soak_data(duration_hours=6.0),
             "perf.scanner-soak-24h": _healthy_soak_data(duration_hours=24.0),
-            "perf.chaos-degraded-foreground-abba": {
-                "phases": _healthy_chaos_degraded_phases(),
-                "cleanup": {"status": "PASS"},
-            },
         }
         obs_file = self.root / "perf-obs.json"
         obs_file.write_text(json.dumps(obs_map), encoding="utf-8")
@@ -1597,33 +1596,32 @@ class ChaosDegradedForegroundPerfGateTests(unittest.TestCase):
             self.assertFalse(ev_a["stall_summary"]["stall_telemetry_present"])
             self.assertTrue(any("missing foreground stall telemetry" in f for f in ev_a["failures"]), ev_a["failures"])
 
-            # Subcase B: sample_count == 0 on later methods after an initial workload must NOT be clamped to 1,
-            # so a >5s zero-progress freeze trips the stall gate.
+            # Subcase B: Summary-only workloads with positive total_requests (sample_count=500) and
+            # NO completion timing must NOT emit fake completed_ops progress samples and must NOT qualify.
             clock_b = {"now": 200.0}
-
-            def warp_zero_progress(method: str, **_kwargs: object) -> dict:
-                clock_b["now"] += 3.0
-                return {
-                    "method": method,
-                    "object_size": "4KiB",
-                    "sample_count": 100 if method == "put" else 0,
-                    "throughput_mib_s": 0.0 if method in {"head", "list"} else 100.0,
-                    "ops_per_sec": 25000.0,
-                    "error_count": 0,
-                    "error_rate": 0.0,
-                    "http_503_count": 0,
-                    "latency_ms": {"p50": 1.0, "p90": 2.0, "p95": 2.5, "p99": 3.0, "p999": 4.5},
+            summary_payload = json.dumps(
+                {
+                    "total": {
+                        "throughput": {"obj_per_sec": 25000.0, "bytes_per_sec": 100.0 * 1024 * 1024},
+                        "latencies": {"avg_ms": 2.0, "p50_ms": 1.0, "p90_ms": 2.0, "p95_ms": 2.5, "p99_ms": 3.0, "p999_ms": 4.5},
+                        "total_requests": 500,
+                    }
                 }
+            )
+
+            def warp_summary_only_positive_counts(method: str, **_kwargs: object) -> dict:
+                clock_b["now"] += 30.0
+                return parse_warp_summary_json(summary_payload, method=method, object_size="4KiB", concurrency=16)
 
             driver_b = LivePerfGateDriver(
                 hosts=["127.0.0.1:9000"],
                 nodes=["vm000"],
                 workload_profile="smoke",
                 ssh_user="azureuser",
-                evidence=Evidence(troot / "ev-zero-samples"),
+                evidence=Evidence(troot / "ev-summary-only-counts"),
                 admin_client=_make_admin(),
                 mode_switcher=lambda _env: None,
-                warp_executor=warp_zero_progress,
+                warp_executor=warp_summary_only_positive_counts,
                 collector_factory=lambda p: TelemetryCollector(["vm000"], p, interval_seconds=60.0, node_fetcher=lambda _n: {}),
                 clock_fn=lambda: clock_b["now"],
                 sleep_fn=lambda _s: None,
@@ -1631,13 +1629,288 @@ class ChaosDegradedForegroundPerfGateTests(unittest.TestCase):
                 fault_controller=_fake_fault,
             )
             obs_b = driver_b.run_case("perf.chaos-degraded-foreground-abba")
-            mode_b_zero = next(p for p in obs_b["phases"] if p["mode"] == "B")
-            self.assertEqual([pt["completed_ops"] for pt in mode_b_zero["progress_samples"]], [100, 100, 100, 100])
-            self.assertNotIn("foreground_stall_secs", mode_b_zero)
+            mode_b_summary = next(p for p in obs_b["phases"] if p["mode"] == "B")
+            self.assertEqual(mode_b_summary["progress_samples"], [])
+            self.assertNotIn("foreground_stall_secs", mode_b_summary)
+            self.assertTrue(all(wl["sample_count"] == 500 for wl in mode_b_summary["workloads"]))
             ev_b = evaluate_chaos_degraded_foreground_abba(obs_b["phases"])
             self.assertFalse(ev_b["passed"])
-            self.assertGreater(ev_b["stall_summary"]["max_observed_stall_secs"], 5.0)
-            self.assertTrue(any("stalled" in f for f in ev_b["failures"]), ev_b["failures"])
+            self.assertFalse(ev_b["stall_summary"]["stall_telemetry_present"])
+            self.assertTrue(any("missing foreground stall telemetry" in f for f in ev_b["failures"]), ev_b["failures"])
+
+    def test_chaos_degraded_abba_rejects_summary_counts_without_completion_timing(self) -> None:
+        # 1. Offline evaluator: positive summary counts across all 4 workloads with NO completion timing must fail.
+        summary_phases = _healthy_chaos_degraded_phases(include_stall_telemetry=False)
+        for p in summary_phases:
+            for wl in p["workloads"]:
+                wl["sample_count"] = 500
+                wl["source_format"] = "warp-summary-json"
+        res_summary = evaluate_chaos_degraded_foreground_abba(summary_phases)
+        self.assertFalse(res_summary["passed"])
+        self.assertFalse(res_summary["stall_summary"]["stall_telemetry_present"])
+        for method in ("put", "get", "head", "list"):
+            self.assertTrue(any(method in f and "missing foreground stall telemetry" in f for f in res_summary["failures"]))
+
+        # 2. Partial coverage: 3 workloads have measured max_stall_secs and phase foreground_stall_secs is set,
+        # but `list` only has positive summary counts -> must NOT qualify.
+        partial_phases = _healthy_chaos_degraded_phases(include_stall_telemetry=True)
+        for p in partial_phases:
+            if p["mode"] == "B":
+                p["progress_samples"] = [pt for pt in p["progress_samples"] if pt.get("method") != "list"]
+                for wl in p["workloads"]:
+                    if wl["method"] == "list":
+                        wl.pop("max_stall_secs", None)
+                        wl["sample_count"] = 750
+                        wl["source_format"] = "warp-summary-json"
+        res_partial = evaluate_chaos_degraded_foreground_abba(partial_phases)
+        self.assertFalse(res_partial["passed"])
+        self.assertFalse(res_partial["stall_summary"]["stall_telemetry_present"])
+        self.assertTrue(any("list" in f and "missing foreground stall telemetry" in f for f in res_partial["failures"]))
+
+        # 3. Summary-only workload carrying an unbacked max_stall_secs is rejected.
+        smuggled_phases = _healthy_chaos_degraded_phases(include_stall_telemetry=True)
+        for p in smuggled_phases:
+            if p["mode"] == "B":
+                p["progress_samples"] = [pt for pt in p["progress_samples"] if pt.get("method") != "put"]
+                for wl in p["workloads"]:
+                    if wl["method"] == "put":
+                        wl["source_format"] = "warp-summary-json"
+        res_smuggled = evaluate_chaos_degraded_foreground_abba(smuggled_phases)
+        self.assertFalse(res_smuggled["passed"])
+        self.assertTrue(any("summary-only workload" in f for f in res_smuggled["failures"]))
+
+        # 4. Coarse sampling interval (10s > max_stall_secs 5s) or single post-exit sample cannot qualify
+        # even when completed_ops strictly increases.
+        coarse_phases = _healthy_chaos_degraded_phases(include_stall_telemetry=False)
+        for p in coarse_phases:
+            if p["mode"] == "B":
+                for wl in p["workloads"]:
+                    wl["progress_samples"] = [
+                        {"elapsed_secs": 0.0, "completed_ops": 100},
+                        {"elapsed_secs": 10.0, "completed_ops": 1200},
+                    ]
+        res_coarse = evaluate_chaos_degraded_foreground_abba(coarse_phases)
+        self.assertFalse(res_coarse["passed"])
+        self.assertFalse(res_coarse["stall_summary"]["stall_telemetry_present"])
+        self.assertTrue(any("cannot bound completion gaps" in f for f in res_coarse["failures"]))
+
+        single_point_phases = _healthy_chaos_degraded_phases(include_stall_telemetry=False)
+        for p in single_point_phases:
+            if p["mode"] == "B":
+                for wl in p["workloads"]:
+                    wl["progress_samples"] = [{"elapsed_secs": 30.0, "completed_ops": 500}]
+        res_single = evaluate_chaos_degraded_foreground_abba(single_point_phases)
+        self.assertFalse(res_single["passed"])
+        self.assertFalse(res_single["stall_summary"]["stall_telemetry_present"])
+
+        # 4b. Fine-grained samples covering only 2s of a 60s workload cannot bound the remaining 58s.
+        short_window_phases = _healthy_chaos_degraded_phases(include_stall_telemetry=False)
+        for p in short_window_phases:
+            if p["mode"] == "B":
+                for wl in p["workloads"]:
+                    wl["duration_seconds"] = 60.0
+                    wl["progress_samples"] = [
+                        {"elapsed_secs": 0.0, "completed_ops": 100},
+                        {"elapsed_secs": 2.0, "completed_ops": 250},
+                    ]
+        res_short_window = evaluate_chaos_degraded_foreground_abba(short_window_phases)
+        self.assertFalse(res_short_window["passed"])
+        self.assertFalse(res_short_window["stall_summary"]["stall_telemetry_present"])
+        self.assertTrue(any("unobserved gap" in f for f in res_short_window["failures"]))
+
+        # 5. Adequate fine-grained per-workload timestamped progress (2s cadence <= 5s) qualifies when advancing
+        # and fails with "stalled" when any workload freezes past max_stall_secs.
+        fine_phases = _healthy_chaos_degraded_phases(include_stall_telemetry=False)
+        for p in fine_phases:
+            if p["mode"] == "B":
+                for wl in p["workloads"]:
+                    wl["progress_samples"] = [
+                        {"elapsed_secs": 0.0, "completed_ops": 100},
+                        {"elapsed_secs": 2.0, "completed_ops": 300},
+                        {"elapsed_secs": 4.0, "completed_ops": 550},
+                        {"elapsed_secs": 6.0, "completed_ops": 800},
+                    ]
+        res_fine = evaluate_chaos_degraded_foreground_abba(fine_phases)
+        self.assertTrue(res_fine["passed"], res_fine["failures"])
+        self.assertTrue(res_fine["stall_summary"]["stall_telemetry_present"])
+
+        fine_frozen = copy.deepcopy(fine_phases)
+        fine_frozen[1]["workloads"][0]["progress_samples"] = [
+            {"elapsed_secs": 0.0, "completed_ops": 100},
+            {"elapsed_secs": 2.0, "completed_ops": 100},
+            {"elapsed_secs": 4.0, "completed_ops": 100},
+            {"elapsed_secs": 6.0, "completed_ops": 100},
+        ]
+        res_fine_frozen = evaluate_chaos_degraded_foreground_abba(fine_frozen)
+        self.assertFalse(res_fine_frozen["passed"])
+        self.assertTrue(any("stalled" in f for f in res_fine_frozen["failures"]))
+
+    def test_planned_chaos_case_distinguishes_offline_evaluator_from_live_qualification_receipt(self) -> None:
+        from scripts.validation_report import validate_results
+
+        # 1. Catalog marks perf.chaos-degraded-foreground-abba as planned (not live implemented),
+        # and --cases all stays restricted to live-executable PERF_CASES.
+        self.assertNotIn("perf.chaos-degraded-foreground-abba", PERF_CASES)
+        self.assertIn("perf.chaos-degraded-foreground-abba", PLANNED_PERF_CASES)
+        self.assertIn("perf.chaos-degraded-foreground-abba", ALL_PERF_CASES)
+        catalog = json.loads((ROOT / "validation-cases.json").read_text(encoding="utf-8"))
+        chaos_case = next(
+            c
+            for m in catalog.get("local_modules", [])
+            for c in m["cases"]
+            if c["id"] == "perf.chaos-degraded-foreground-abba"
+        )
+        self.assertEqual(chaos_case["source_status"], "planned")
+        self.assertEqual(chaos_case["probes"].get("liveExecution"), "blocked-pending-fault-controller")
+        self.assertNotIn("runner", chaos_case["probes"])
+
+        with tempfile.TemporaryDirectory() as tmp:
+            troot = Path(tmp)
+            rc_bin = troot / "rc"
+            rc_bin.write_bytes(b"fake-rc")
+            head = subprocess.check_output(["git", "-C", str(ROOT), "rev-parse", "HEAD"], text=True).strip()
+            manifest = troot / "candidate.json"
+            manifest.write_text(
+                json.dumps(
+                    {
+                        "package_url": "https://example.invalid/rustfs.deb",
+                        "package_sha256": "a" * 64,
+                        "binary_sha256": "b" * 64,
+                        "source_sha": "c" * 40,
+                    }
+                ),
+                encoding="utf-8",
+            )
+
+            # 2. run_validation_case.sh does NOT advertise a live executor for this planned case.
+            rv_proc = subprocess.run(
+                [
+                    "bash",
+                    str(ROOT / "scripts/run_validation_case.sh"),
+                    "perf.chaos-degraded-foreground-abba",
+                    str(manifest),
+                    head,
+                    str(troot / "rv-artifacts"),
+                ],
+                capture_output=True,
+                text=True,
+            )
+            self.assertEqual(rv_proc.returncode, 2)
+            self.assertIn("not migrated", rv_proc.stderr)
+
+            # 3. Normal CLI live invocation without fault controller stays BLOCKED with matching planned status.
+            live_art = troot / "live-blocked"
+            live_rc = perf_runner_main(
+                [
+                    "--validation-case",
+                    "perf.chaos-degraded-foreground-abba",
+                    "--candidate-manifest",
+                    str(manifest),
+                    "--testing-commit",
+                    head,
+                    "--validation-artifacts-dir",
+                    str(live_art),
+                    "--rc-bin",
+                    str(rc_bin),
+                    "-y",
+                ]
+            )
+            self.assertEqual(live_rc, 1)
+            live_receipt = json.loads((live_art / "cases/perf.chaos-degraded-foreground-abba.json").read_text())
+            self.assertEqual(live_receipt["source_status"], "planned")
+            self.assertEqual(live_receipt["execution_mode"], "live")
+            self.assertEqual(live_receipt["verdict"], "BLOCKED")
+            self.assertEqual(live_receipt["migration_status"], "unverified")
+            _, live_schema_errors = validate_results(catalog, live_art / "cases", gate_statuses=set())
+            self.assertEqual(live_schema_errors, [])
+            _, live_gate_errors = validate_results(
+                catalog,
+                live_art / "cases",
+                gate_statuses=set(),
+                gate_cases={"perf.chaos-degraded-foreground-abba"},
+            )
+            self.assertEqual(live_gate_errors, ["perf.chaos-degraded-foreground-abba: gate verdict is 'BLOCKED'"])
+
+            # 4. Offline evaluator invocation records offline_evaluation_passed=True cleanly,
+            # while keeping the canonical qualification receipt BLOCKED / unverified.
+            obs_ok = troot / "chaos-ok.json"
+            obs_ok.write_text(
+                json.dumps({"phases": _healthy_chaos_degraded_phases(), "cleanup": {"status": "PASS"}}),
+                encoding="utf-8",
+            )
+            off_ok_art = troot / "offline-ok"
+            off_ok_rc = perf_runner_main(
+                [
+                    "--validation-case",
+                    "perf.chaos-degraded-foreground-abba",
+                    "--candidate-manifest",
+                    str(manifest),
+                    "--testing-commit",
+                    head,
+                    "--validation-artifacts-dir",
+                    str(off_ok_art),
+                    "--rc-bin",
+                    str(rc_bin),
+                    "--observations-file",
+                    str(obs_ok),
+                    "-y",
+                ]
+            )
+            self.assertEqual(off_ok_rc, 1)
+            off_ok_receipt = json.loads((off_ok_art / "cases/perf.chaos-degraded-foreground-abba.json").read_text())
+            off_ok_dash = json.loads((off_ok_art / "dashboard-report-perf.chaos-degraded-foreground-abba.json").read_text())
+            self.assertEqual(off_ok_receipt["source_status"], "planned")
+            self.assertEqual(off_ok_receipt["execution_mode"], "offline-evaluator")
+            self.assertTrue(off_ok_receipt["offline_evaluation_passed"])
+            self.assertEqual(off_ok_receipt["verdict"], "BLOCKED")
+            self.assertEqual(off_ok_receipt["migration_status"], "unverified")
+            self.assertEqual(off_ok_dash["execution_mode"], "offline-evaluator")
+            self.assertTrue(off_ok_dash["offline_evaluation_passed"])
+            self.assertEqual(off_ok_dash["verdict"], "BLOCKED")
+            _, off_schema_errors = validate_results(catalog, off_ok_art / "cases", gate_statuses=set())
+            self.assertEqual(off_schema_errors, [])
+            _, off_gate_errors = validate_results(
+                catalog,
+                off_ok_art / "cases",
+                gate_statuses=set(),
+                gate_cases={"perf.chaos-degraded-foreground-abba"},
+            )
+            self.assertEqual(off_gate_errors, ["perf.chaos-degraded-foreground-abba: gate verdict is 'BLOCKED'"])
+
+            # 5. Failing offline observations emit verdict=FAIL and offline_evaluation_passed=False.
+            obs_fail = troot / "chaos-fail.json"
+            obs_fail.write_text(
+                json.dumps(
+                    {
+                        "phases": _healthy_chaos_degraded_phases(include_stall_telemetry=False),
+                        "cleanup": {"status": "PASS"},
+                    }
+                ),
+                encoding="utf-8",
+            )
+            off_fail_art = troot / "offline-fail"
+            off_fail_rc = perf_runner_main(
+                [
+                    "--validation-case",
+                    "perf.chaos-degraded-foreground-abba",
+                    "--candidate-manifest",
+                    str(manifest),
+                    "--testing-commit",
+                    head,
+                    "--validation-artifacts-dir",
+                    str(off_fail_art),
+                    "--rc-bin",
+                    str(rc_bin),
+                    "--observations-file",
+                    str(obs_fail),
+                    "-y",
+                ]
+            )
+            self.assertEqual(off_fail_rc, 1)
+            off_fail_receipt = json.loads((off_fail_art / "cases/perf.chaos-degraded-foreground-abba.json").read_text())
+            self.assertEqual(off_fail_receipt["verdict"], "FAIL")
+            self.assertFalse(off_fail_receipt["offline_evaluation_passed"])
+            self.assertEqual(off_fail_receipt["migration_status"], "unverified")
 
     def test_admin_snapshot_poller_tracks_hung_threads_and_aborts_before_mode_a(self) -> None:
         import threading

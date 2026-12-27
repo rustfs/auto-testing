@@ -31,9 +31,12 @@ from scripts.perf_gate.gates import (
     evaluate_speed_budget_compliance,
 )
 from scripts.perf_gate.report import (
+    ALL_PERF_CASES,
     PERF_CASES,
+    PLANNED_PERF_CASES,
     build_dashboard_report,
     build_validation_receipt,
+    load_perf_catalog_case,
     render_markdown_summary,
 )
 from scripts.perf_gate.telemetry import (
@@ -78,7 +81,7 @@ def select_perf_cases(spec: str) -> list[str]:
     chosen = [item.strip() for item in text.split(",") if item.strip()]
     if not chosen or len(chosen) != len(set(chosen)):
         raise ValueError(f"empty or duplicate perf case selection: {spec!r}")
-    unknown = [item for item in chosen if item not in PERF_CASES]
+    unknown = [item for item in chosen if item not in ALL_PERF_CASES]
     if unknown:
         raise ValueError(f"unknown scanner performance gate case(s): {', '.join(unknown)}")
     return chosen
@@ -522,6 +525,13 @@ class LivePerfGateDriver:
         return summary
 
     def run_case(self, case_id: str) -> dict[str, Any]:
+        if case_id == "perf.chaos-degraded-foreground-abba" and self._fault_controller is None:
+            raise ProbeError(
+                "perf.chaos-degraded-foreground-abba live execution is blocked until a supported "
+                "degraded-pool fault controller is wired and validated on an isolated fleet",
+                "BLOCKED",
+                cleanup_status="PASS",
+            )
         if not self.hosts or not self.nodes:
             raise ProbeError(
                 "Dedicated performance hosts (--hosts / WARP_HOST) and nodes (--nodes / RUSTFS_NODES) are required",
@@ -736,12 +746,7 @@ class LivePerfGateDriver:
                 }
 
             if case_id == "perf.chaos-degraded-foreground-abba":
-                if self._fault_controller is None:
-                    raise ProbeError(
-                        "perf.chaos-degraded-foreground-abba requires a degraded-pool fault controller hook in live mode",
-                        "BLOCKED",
-                        cleanup_status="PASS",
-                    )
+                assert self._fault_controller is not None
                 phases: list[dict[str, Any]] = []
                 current_mode: str | None = None
                 fg_methods = ("put", "get", "head", "list")
@@ -762,8 +767,8 @@ class LivePerfGateDriver:
                     fault_info: dict[str, Any] = {}
                     workloads: list[dict[str, Any]] = []
                     progress_samples: list[dict[str, Any]] = []
+                    measured_stalls: list[float] = []
                     phase_start = self._clock_fn()
-                    completed_ops = 0
                     try:
                         if mode == "B":
                             fault_info = dict(self._fault_controller("inject", dict(spec)) or {})
@@ -792,19 +797,18 @@ class LivePerfGateDriver:
                                     warp_bin=self.warp_bin,
                                 )
                                 workloads.append(wl)
-                                sample: dict[str, Any] = {
-                                    "elapsed_secs": max(0.0, self._clock_fn() - phase_start),
-                                }
-                                raw_sample_count = wl.get("sample_count")
-                                if (
-                                    isinstance(raw_sample_count, int)
-                                    and not isinstance(raw_sample_count, bool)
-                                    and raw_sample_count >= 0
-                                ):
-                                    completed_ops += raw_sample_count
-                                    sample["completed_ops"] = completed_ops
-                                raw_stall = wl.get("max_stall_secs")
-                                if raw_stall is None:
+                                # Keep summary counts strictly separate from stall timing; only
+                                # emit measured per-operation stalls or genuine intra-workload
+                                # timestamped progress samples.
+                                wl_progress = wl.get("progress_samples")
+                                if isinstance(wl_progress, list) and wl_progress:
+                                    for pt in wl_progress:
+                                        if isinstance(pt, Mapping):
+                                            progress_samples.append({"method": method, **dict(pt)})
+                                source_fmt = str(wl.get("source_format") or "").strip().lower()
+                                is_summary_only = source_fmt in {"summary", "text-summary", "warp-summary-json"}
+                                raw_stall = None if is_summary_only else wl.get("max_stall_secs")
+                                if raw_stall is None and not is_summary_only:
                                     raw_stall = wl.get("stall_secs")
                                 if (
                                     isinstance(raw_stall, (int, float))
@@ -812,9 +816,15 @@ class LivePerfGateDriver:
                                     and math.isfinite(float(raw_stall))
                                     and float(raw_stall) >= 0.0
                                 ):
-                                    sample["stall_secs"] = float(raw_stall)
-                                if "completed_ops" in sample or "stall_secs" in sample:
-                                    progress_samples.append(sample)
+                                    stall_val = float(raw_stall)
+                                    measured_stalls.append(stall_val)
+                                    progress_samples.append(
+                                        {
+                                            "method": method,
+                                            "elapsed_secs": max(0.0, self._clock_fn() - phase_start),
+                                            "stall_secs": stall_val,
+                                        }
+                                    )
                     finally:
                         poll_summary = poller.stop() if poller is not None else None
                         if fault_active:
@@ -833,16 +843,13 @@ class LivePerfGateDriver:
                         admin.admin("/rustfs/admin/v3/scanner/status") if mode == "B" else {}
                     )
                     snap_end = collector.collect_once()
-                    measured_stalls = [
-                        float(pt["stall_secs"]) for pt in progress_samples if pt.get("stall_secs") is not None
-                    ]
                     phase_entry: dict[str, Any] = {
                         **spec,
                         "workloads": workloads,
                         "host_telemetry": self._summarize_host_window(snap_start, snap_end),
                         "progress_samples": progress_samples,
                     }
-                    if measured_stalls:
+                    if measured_stalls and len(measured_stalls) == len(workloads):
                         phase_entry["foreground_stall_secs"] = max(measured_stalls)
                     if mode == "B":
                         phase_entry["scanner_status_before"] = status_before
@@ -890,6 +897,11 @@ def execute_perf_case(
 
     prefix = f"evidence/{case_id}/"
     evaluation: dict[str, Any] = {"gate": case_id, "passed": False, "failures": [], "assertion_groups": {}}
+    execution_mode = "offline-evaluator" if observations is not None else "live"
+    try:
+        case_source_status = load_perf_catalog_case(catalog_path, case_id)["source_status"]
+    except (OSError, ValueError, KeyError, json.JSONDecodeError):
+        case_source_status = "planned" if case_id in PLANNED_PERF_CASES else "implemented"
 
     try:
         if observations is not None:
@@ -927,11 +939,21 @@ def execute_perf_case(
         cleanup_info = dict(cleanup_raw) if isinstance(cleanup_raw, Mapping) else {"reason": "missing cleanup report"}
         cleanup_file = evidence.save("cleanup", {**cleanup_info, "status": cleanup_status})
 
+        eval_passed = bool(evaluation.get("passed"))
+        is_planned = case_source_status == "planned"
+        dash_verdict = (
+            ("BLOCKED" if (eval_passed and cleanup_status == "PASS") else "FAIL")
+            if is_planned
+            else ("PASS" if (eval_passed and cleanup_status == "PASS") else "FAIL")
+        )
         dashboard = build_dashboard_report(
             case_id,
             evaluation,
             provenance=provenance,
             metadata={"workload_profile": workload_profile, "media": media, "environment_profile": environment_profile},
+            execution_mode=execution_mode,
+            verdict_override=dash_verdict,
+            offline_evaluation_passed=eval_passed if execution_mode == "offline-evaluator" else None,
         )
         dash_file = evidence.save("dashboard-report", dashboard)
         _atomic_write_json(artifacts_dir / f"dashboard-report-{case_id}.json", dashboard)
@@ -952,13 +974,15 @@ def execute_perf_case(
             evidence_files=evidence_files,
             started_at=started_at,
             finished_at=utc_now(),
+            execution_mode=execution_mode,
         )
     except ProbeError as exc:
         err_file = evidence.save("probe-error", {"verdict": exc.verdict, "reason": str(exc)})
         receipt = {
             "schema_version": 1,
             "case_id": case_id,
-            "source_status": "implemented",
+            "source_status": case_source_status,
+            "execution_mode": execution_mode,
             "profile": environment_profile,
             "migration_status": "unverified",
             "verdict": exc.verdict,
@@ -975,7 +999,8 @@ def execute_perf_case(
         receipt = {
             "schema_version": 1,
             "case_id": case_id,
-            "source_status": "implemented",
+            "source_status": case_source_status,
+            "execution_mode": execution_mode,
             "profile": environment_profile,
             "migration_status": "unverified",
             "verdict": "INFRA_ERROR",
@@ -1085,7 +1110,7 @@ def main(argv: list[str] | None = None) -> int:
         preloaded: dict[str, Any] = {}
         if args.observations_file is not None:
             loaded = json.loads(args.observations_file.read_text(encoding="utf-8"))
-            if isinstance(loaded, dict) and any(key in loaded for key in PERF_CASES):
+            if isinstance(loaded, dict) and any(key in loaded for key in ALL_PERF_CASES):
                 preloaded = loaded
             elif isinstance(loaded, dict) and len(selected) == 1:
                 preloaded = {selected[0]: loaded}
@@ -1127,11 +1152,20 @@ def main(argv: list[str] | None = None) -> int:
             if per_case_dash.is_file():
                 dashboards[case_id] = json.loads(per_case_dash.read_text(encoding="utf-8"))
 
+        if all(res["verdict"] == "PASS" for res in results):
+            agg_verdict = "PASS"
+        elif any(res["verdict"] in {"FAIL", "INFRA_ERROR"} for res in results):
+            agg_verdict = "FAIL"
+        elif any(res["verdict"] == "BLOCKED" for res in results):
+            agg_verdict = "BLOCKED"
+        else:
+            agg_verdict = "FAIL"
         aggregated_dashboard: dict[str, Any] = {
             "schema_version": 1,
             "report_type": "scanner-performance-gate",
             "generated_at": utc_now(),
-            "verdict": "PASS" if all(res["verdict"] == "PASS" for res in results) else "FAIL",
+            "execution_mode": "offline-evaluator" if args.observations_file is not None else "live",
+            "verdict": agg_verdict,
             "selected_cases": selected,
             "provenance": dict(provenance),
             "metadata": {
