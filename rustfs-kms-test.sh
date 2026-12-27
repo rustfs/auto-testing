@@ -1252,6 +1252,11 @@ kms204_version_roundtrip() {
 }
 
 test_kms204() {
+  if [ "${1:-}" = "--kms-204-isolated" ]; then
+    [ "$#" -eq 3 ] || die "--kms-204-isolated requires the RustFS and Vault executables"
+    python3 -B "${SCRIPT_DIR}/scripts/kms_204_isolated.py" "$2" "$3"
+    return
+  fi
   local bucket="kms204-${RANDOM}-$$" objects result=0 cleanup_rc=0
   kms_create_key "k204" "env=ci" || return 1
   new_bucket "${bucket}" || return 1
@@ -2608,6 +2613,7 @@ usage() {
 rustfs-kms-test.sh — RustFS KMS test suite (backlog #2024 KMS-101..502)
 
 Usage:
+  --kms-204-isolated RUSTFS VAULT  Run only the KMS-204 rotation interruption case on temporary loopback services
   --all-topologies          Run single-single, single-multi and multi-multi
   --topology <topo>         Run one topology (repeatable)
   --backends <list>         Comma-separated KMS backends: local,vault-kv2
@@ -2634,6 +2640,10 @@ USAGE
 }
 
 main() {
+  if [ "${1:-}" = "--kms-204-isolated" ]; then
+    test_kms204 "$@"
+    return
+  fi
   [ "$#" -eq 0 ] && { usage; exit 0; }
   local opt all=0 backends_arg="local,vault-kv2"
   while [ "$#" -gt 0 ]; do

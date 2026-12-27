@@ -5,6 +5,7 @@ import subprocess
 import unittest
 
 from scripts import encrypted_version_reads as reads
+from scripts import kms_204_isolated as isolated
 
 
 class Versions:
@@ -84,6 +85,34 @@ class SuiteCounterexamples(unittest.TestCase):
         result = subprocess.run(["bash", "-c", script], cwd=ROOT, capture_output=True, text=True, timeout=15)
         self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
         self.assertIn(expected, result.stdout + result.stderr)
+
+    def test_rotation_refusal_and_lost_response_cannot_be_interchanged(self):
+        common = {"name": "operations/rotate-kms-key-sample"}
+        target = "kmsKeys/" + isolated.KEY
+        lost = dict(common, done=False, metadata={"state": "UNKNOWN", "target": target})
+        refused = dict(common, done=True, metadata={"state": "FAILED", "target": target}, error={"code": 9})
+        isolated.check_operation(lost, "sample", False)
+        isolated.check_operation(refused, "sample", True)
+        for operation, failed in [(lost, True), (refused, False), (dict(refused, response={}), True),
+                                  (dict(refused, error={"code": 7}), True), (dict(lost, done=True), False),
+                                  (dict(lost, name="operations/older"), False),
+                                  (dict(lost, metadata={"state": "UNKNOWN", "target": "kmsKeys/other"}), False)]:
+            with self.subTest(operation=operation), self.assertRaises(reads.sse.CaseFailed):
+                isolated.check_operation(operation, "sample", failed)
+
+    def test_isolated_rotation_runs_only_the_explicit_local_case(self):
+        script = """
+            source ./rustfs-kms-test.sh
+            python3() { [[ "$1" = -B && "$2" = */kms_204_isolated.py && "$3" = 'server bin' && "$4" = 'vault bin' && $# = 4 ]] && echo isolated; }
+            vault_start() { exit 92; }
+            run_remote() { exit 91; }
+            main --kms-204-isolated 'server bin' 'vault bin'
+        """
+        result = subprocess.run(["bash", "-c", script], cwd=ROOT, capture_output=True, text=True, timeout=10)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(result.stdout.strip(), "isolated")
+        for args in ["", "server", "server vault --all-topologies"]:
+            self.shell_case("source ./rustfs-kms-test.sh; main --kms-204-isolated " + args, "requires the RustFS and Vault executables")
 
     def test_rotate_acknowledged_without_new_generation(self):
         self.shell_case('''

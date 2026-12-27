@@ -8,6 +8,7 @@ on:
       - scripts/sse_contract_cases.py
       - rustfs-tier-test.sh
       - scripts/encrypted_version_reads.py
+      - scripts/kms_204_isolated.py
       - test_encrypted_version_reads.py
       - test_sse_contract_cases.py
       - test_validation_kms.sh
@@ -20,6 +21,7 @@ on:
       - scripts/sse_contract_cases.py
       - rustfs-tier-test.sh
       - scripts/encrypted_version_reads.py
+      - scripts/kms_204_isolated.py
       - test_encrypted_version_reads.py
       - test_sse_contract_cases.py
       - test_validation_kms.sh
