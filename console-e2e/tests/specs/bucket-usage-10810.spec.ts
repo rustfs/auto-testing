@@ -1,4 +1,4 @@
-import { expect, test } from "../fixtures";
+import { expect, bucketTest as test } from "../fixtures";
 import { listBucketsXml } from "../helpers/console-mocks";
 import { BucketsPage } from "../pages/buckets-page";
 import { createTestData } from "../test-data";

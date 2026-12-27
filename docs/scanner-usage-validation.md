@@ -370,7 +370,7 @@ node scripts/validation_scanner_usage/check_display_controls.mjs \
 | INV-02 | Verified complete traversal before first certification | Remove the observation while pending |
 | INV-03 | Retained estimate through a smaller live sample | Drop it on that refresh only |
 | INV-04 | Same observation and time on both Admin routes | Alter count, bytes or completion time independently |
-| INV-05 | Real display helper and opt-in Playwright rendering | Restore the partial fallback on reset |
+| INV-05 | Real display helper and Playwright rendering in Console CI | Restore the partial fallback on reset |
 | INV-06 | Measured rows and totals exclude the estimate | Promote an estimate or double count its bytes |
 | INV-07 | Post-write S3 pagination and exact quiet measurement | Stale hot, control or account value |
 | INV-08 | Covered separately by DST, Jepsen and s3chaos | A restart between seeding and scanning here does not establish fault recovery |
@@ -397,11 +397,11 @@ Each invocation writes a filtered `samples.jsonl` and `result.json`. Inspect the
 
 ### Browser check
 
-Follow the [Console setup](../console-e2e/README.md) and run against a Console build with the new field support.
+The [Console E2E workflow](../console-e2e/README.md#console-e2e-in-ci) runs this check by default on Console and scanner usage changes. For local runs, use a Console build with the new field support and enable the case explicitly.
 
 ```bash
 cd console-e2e
 RUSTFS_CONSOLE_10810=1 npm test -- tests/specs/bucket-usage-10810.spec.ts
 ```
 
-This opt-in Playwright case retains real login, intercepts the bucket namespace and snapshot rows, and changes the control row on each refresh. An estimate of 1,000 must win over progress of both 1,100 and 7, remain outside measured totals, and yield to a carried value. Run the live API check too. A browser fixture alone cannot prove that the deployed server produced the estimate.
+This Playwright case retains real login, intercepts the bucket namespace and snapshot rows, and changes the control row on each refresh. An estimate of 1,000 must win over progress of both 1,100 and 7, remain outside measured totals, and yield to a carried value. Run the live API check too. A browser fixture alone cannot prove that the deployed server produced the estimate.
