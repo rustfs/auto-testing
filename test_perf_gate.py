@@ -309,14 +309,20 @@ def _healthy_chaos_degraded_phases(
         p999s = 1.0 if mode == "A" else b_p999_scale
         errs = 0 if mode == "A" else b_errors
         wls = []
-        for method, size, tput, ops, p95, p99, p999 in (
-            ("put", "4KiB", 120.0, 30000.0, 4.0, 6.0, 10.0),
-            ("get", "256KiB", 850.0, 3400.0, 8.0, 12.0, 18.0),
-            ("head", "4KiB", 0.0, 42000.0, 2.0, 3.0, 5.0),
-            ("list", "4KiB", 0.0, 1500.0, 5.0, 8.0, 12.0),
+        phase_progress: list[dict] = []
+        for idx, (method, size, tput, ops, p95, p99, p999) in enumerate(
+            (
+                ("put", "4KiB", 120.0, 30000.0, 4.0, 6.0, 10.0),
+                ("get", "256KiB", 850.0, 3400.0, 8.0, 12.0, 18.0),
+                ("head", "4KiB", 0.0, 42000.0, 2.0, 3.0, 5.0),
+                ("list", "4KiB", 0.0, 1500.0, 5.0, 8.0, 12.0),
+            )
         ):
             if method == omit_method:
                 continue
+            wl_id = f"g{spec['group']}-p{spec['phase']}-{mode.lower()}-{method}-{size}"
+            win_start = float(idx * 6)
+            win_end = win_start + 6.0
             entry = _workload_entry(
                 method,
                 size,
@@ -327,21 +333,30 @@ def _healthy_chaos_degraded_phases(
                 p999=p999 * p999s,
                 errors=errs if method == "put" else 0,
             )
+            entry["workload_id"] = wl_id
+            entry["duration_seconds"] = 6.0
+            entry["window_start_secs"] = win_start
+            entry["window_end_secs"] = win_end
             if mode == "B" and method == "get":
                 entry["http_503_count"] = b_http_503
             if include_stall_telemetry:
                 entry["max_stall_secs"] = 0.2 if mode == "A" else b_stall_secs
+                for step in range(4):
+                    phase_progress.append(
+                        {
+                            "workload_id": wl_id,
+                            "method": method,
+                            "object_size": size,
+                            "elapsed_secs": win_start + float(step * 2),
+                            "completed_ops": (step + 1) * 200,
+                        }
+                    )
             wls.append(entry)
 
         phase: dict = {**spec, "workloads": wls}
         if include_stall_telemetry:
             phase["foreground_stall_secs"] = 0.2 if mode == "A" else b_stall_secs
-            phase["progress_samples"] = [
-                {"method": m, "elapsed_secs": float(step * 2), "completed_ops": (step + 1) * 200}
-                for m in ("put", "get", "head", "list")
-                if m != omit_method
-                for step in range(3)
-            ]
+            phase["progress_samples"] = phase_progress
         if mode == "B":
             phase["scanner_status_before"] = _scanner_status_fixture(multiplier=1)
             phase["scanner_status_after"] = _scanner_status_fixture(multiplier=scanner_multiplier_after)
@@ -1498,7 +1513,7 @@ class ChaosDegradedForegroundPerfGateTests(unittest.TestCase):
         stalled_metrics = parse_warp_json_samples(stalled_payload, method="put", object_size="4KiB", concurrency=4)
         self.assertAlmostEqual(stalled_metrics["max_stall_secs"], 6.5, places=3)
 
-        # 2. Steady 0.1s cadence reports real max_stall_secs == 0.1.
+        # 2. Steady 0.1s cadence reports real max_stall_secs == 0.1 when run boundaries match.
         steady_payload = json.dumps(
             [
                 {"start_ns": 1_000_000_000, "end_ns": 1_005_000_000, "bytes": 4096},
@@ -1508,6 +1523,39 @@ class ChaosDegradedForegroundPerfGateTests(unittest.TestCase):
         )
         steady_metrics = parse_warp_json_samples(steady_payload, method="put", object_size="4KiB", concurrency=4)
         self.assertAlmostEqual(steady_metrics["max_stall_secs"], 0.1, places=3)
+
+        # 2b. Measured run boundaries expose dead tails/heads even when recorded ops themselves are close together.
+        dead_tail = parse_warp_json_samples(
+            steady_payload,
+            method="put",
+            object_size="4KiB",
+            concurrency=4,
+            run_start_s=1.0,
+            run_end_s=20.0,
+        )
+        self.assertAlmostEqual(dead_tail["max_stall_secs"], 20.0 - 1.205, places=3)
+        dead_head = parse_warp_json_samples(
+            json.dumps(
+                [
+                    {"start_ns": 18_000_000_000, "end_ns": 18_005_000_000, "bytes": 4096},
+                    {"start_ns": 18_100_000_000, "end_ns": 18_105_000_000, "bytes": 4096},
+                ]
+            ),
+            method="put",
+            object_size="4KiB",
+            concurrency=4,
+            run_start_s=0.0,
+            run_end_s=18.2,
+        )
+        self.assertAlmostEqual(dead_head["max_stall_secs"], 18.005, places=3)
+        dur_only_tail = parse_warp_json_samples(
+            steady_payload,
+            method="put",
+            object_size="4KiB",
+            concurrency=4,
+            duration_seconds=60.0,
+        )
+        self.assertGreater(dur_only_tail["max_stall_secs"], 59.0)
 
         # 3. Samples without timestamps and summary-only outputs omit max_stall_secs (never fabricate 0.0).
         untimestamped_payload = json.dumps([{"duration_ms": 2.0, "bytes": 4096}, {"duration_ms": 3.0, "bytes": 4096}])
@@ -1703,12 +1751,15 @@ class ChaosDegradedForegroundPerfGateTests(unittest.TestCase):
         self.assertFalse(res_single["passed"])
         self.assertFalse(res_single["stall_summary"]["stall_telemetry_present"])
 
-        # 4b. Fine-grained samples covering only 2s of a 60s workload cannot bound the remaining 58s.
+        # 4b. Fine-grained samples covering only 2s of a 60s workload cannot bound the remaining 58s
+        # in EITHER workload-local OR phase-tagged (method / workload_id) representations.
         short_window_phases = _healthy_chaos_degraded_phases(include_stall_telemetry=False)
         for p in short_window_phases:
             if p["mode"] == "B":
                 for wl in p["workloads"]:
                     wl["duration_seconds"] = 60.0
+                    wl["window_start_secs"] = 0.0
+                    wl["window_end_secs"] = 60.0
                     wl["progress_samples"] = [
                         {"elapsed_secs": 0.0, "completed_ops": 100},
                         {"elapsed_secs": 2.0, "completed_ops": 250},
@@ -1718,28 +1769,154 @@ class ChaosDegradedForegroundPerfGateTests(unittest.TestCase):
         self.assertFalse(res_short_window["stall_summary"]["stall_telemetry_present"])
         self.assertTrue(any("unobserved gap" in f for f in res_short_window["failures"]))
 
-        # 5. Adequate fine-grained per-workload timestamped progress (2s cadence <= 5s) qualifies when advancing
-        # and fails with "stalled" when any workload freezes past max_stall_secs.
+        phase_short_window = _healthy_chaos_degraded_phases(include_stall_telemetry=False)
+        for p in phase_short_window:
+            if p["mode"] == "B":
+                for wl in p["workloads"]:
+                    wl["duration_seconds"] = 60.0
+                    wl.pop("window_start_secs", None)
+                    wl.pop("window_end_secs", None)
+                p["progress_samples"] = [
+                    {"method": wl["method"], "elapsed_secs": t, "completed_ops": int((t + 1) * 100)}
+                    for wl in p["workloads"]
+                    for t in (0.0, 2.0)
+                ]
+        res_phase_short = evaluate_chaos_degraded_foreground_abba(phase_short_window)
+        self.assertFalse(res_phase_short["passed"])
+        self.assertFalse(res_phase_short["stall_summary"]["stall_telemetry_present"])
+        self.assertTrue(any("unobserved gap" in f for f in res_phase_short["failures"]))
+
+        # 4c. Missing duration_seconds and window_start_secs/window_end_secs rejects count-series evidence
+        # in both workload-local and phase-tagged representations.
+        for label, use_phase_tagged in (("workload-local", False), ("phase-tagged", True)):
+            with self.subTest(missing_duration=label):
+                no_dur_phases = _healthy_chaos_degraded_phases(include_stall_telemetry=False)
+                for p in no_dur_phases:
+                    if p["mode"] == "B":
+                        for wl in p["workloads"]:
+                            wl.pop("duration_seconds", None)
+                            wl.pop("window_start_secs", None)
+                            wl.pop("window_end_secs", None)
+                            if not use_phase_tagged:
+                                wl["progress_samples"] = [
+                                    {"elapsed_secs": 0.0, "completed_ops": 100},
+                                    {"elapsed_secs": 2.0, "completed_ops": 250},
+                                ]
+                        if use_phase_tagged:
+                            p["progress_samples"] = [
+                                {
+                                    "workload_id": wl["workload_id"],
+                                    "method": wl["method"],
+                                    "elapsed_secs": t,
+                                    "completed_ops": int((t + 1) * 100),
+                                }
+                                for wl in p["workloads"]
+                                for t in (0.0, 2.0)
+                            ]
+                res_no_dur = evaluate_chaos_degraded_foreground_abba(no_dur_phases)
+                self.assertFalse(res_no_dur["passed"])
+                self.assertFalse(res_no_dur["stall_summary"]["stall_telemetry_present"])
+                self.assertTrue(any("requires positive duration_seconds" in f for f in res_no_dur["failures"]))
+
+        # 4d. Measured [window_start_secs, window_end_secs] rejects leading/trailing gaps > max_stall_secs
+        # and non-overlapping timestamps on phase-tagged progress_samples.
+        leading_gap_phases = _healthy_chaos_degraded_phases(include_stall_telemetry=False)
+        for p in leading_gap_phases:
+            if p["mode"] == "B":
+                pts = []
+                for wl in p["workloads"]:
+                    wl["duration_seconds"] = 20.0
+                    wl["window_start_secs"] = 10.0
+                    wl["window_end_secs"] = 30.0
+                    for t in (20.0, 22.0, 24.0, 26.0, 28.0, 30.0):
+                        pts.append(
+                            {
+                                "workload_id": wl["workload_id"],
+                                "method": wl["method"],
+                                "elapsed_secs": t,
+                                "completed_ops": int(t * 10),
+                            }
+                        )
+                p["progress_samples"] = pts
+        res_leading = evaluate_chaos_degraded_foreground_abba(leading_gap_phases)
+        self.assertFalse(res_leading["passed"])
+        self.assertTrue(any("leading unobserved gap" in f for f in res_leading["failures"]))
+
+        # 4e. Raw-sample max_stall_secs with incomplete observed_span_secs relative to duration_seconds fails closed.
+        short_raw_phases = _healthy_chaos_degraded_phases(include_stall_telemetry=True)
+        for p in short_raw_phases:
+            if p["mode"] == "B":
+                p["progress_samples"] = []
+                for wl in p["workloads"]:
+                    wl["duration_seconds"] = 60.0
+                    wl["window_start_secs"] = 0.0
+                    wl["window_end_secs"] = 60.0
+                    wl["observed_span_secs"] = 2.0
+        res_short_raw = evaluate_chaos_degraded_foreground_abba(short_raw_phases)
+        self.assertFalse(res_short_raw["passed"])
+        self.assertFalse(res_short_raw["stall_summary"]["stall_telemetry_present"])
+        self.assertTrue(any("unobserved gap" in f for f in res_short_raw["failures"]))
+
+        # 4f. Method-only phase tags are rejected as ambiguous when multiple workloads share the same method.
+        ambig_phases = _healthy_chaos_degraded_phases(include_stall_telemetry=False)
+        for p in ambig_phases:
+            extra_put = copy.deepcopy(p["workloads"][0])
+            extra_put["object_size"] = "256KiB"
+            extra_put["workload_id"] = extra_put["workload_id"].replace("4KiB", "256KiB")
+            p["workloads"].append(extra_put)
+            if p["mode"] == "B":
+                for wl in p["workloads"]:
+                    if wl["method"] != "put":
+                        wl["max_stall_secs"] = 0.2
+                p["progress_samples"] = [
+                    {"method": "put", "elapsed_secs": float(step * 2), "completed_ops": (step + 1) * 100}
+                    for step in range(4)
+                ]
+        res_ambig = evaluate_chaos_degraded_foreground_abba(ambig_phases)
+        self.assertFalse(res_ambig["passed"])
+        self.assertTrue(any("ambiguous" in f for f in res_ambig["failures"]))
+
+        # 5. Adequate fine-grained per-workload timestamped progress (2s cadence <= 5s) covering full
+        # measured [window_start_secs, window_end_secs] qualifies in both representations and fails when stalled.
         fine_phases = _healthy_chaos_degraded_phases(include_stall_telemetry=False)
         for p in fine_phases:
             if p["mode"] == "B":
                 for wl in p["workloads"]:
+                    ws = wl["window_start_secs"]
                     wl["progress_samples"] = [
-                        {"elapsed_secs": 0.0, "completed_ops": 100},
-                        {"elapsed_secs": 2.0, "completed_ops": 300},
-                        {"elapsed_secs": 4.0, "completed_ops": 550},
-                        {"elapsed_secs": 6.0, "completed_ops": 800},
+                        {"elapsed_secs": ws + 0.0, "completed_ops": 100},
+                        {"elapsed_secs": ws + 2.0, "completed_ops": 300},
+                        {"elapsed_secs": ws + 4.0, "completed_ops": 550},
+                        {"elapsed_secs": ws + 6.0, "completed_ops": 800},
                     ]
         res_fine = evaluate_chaos_degraded_foreground_abba(fine_phases)
         self.assertTrue(res_fine["passed"], res_fine["failures"])
         self.assertTrue(res_fine["stall_summary"]["stall_telemetry_present"])
 
+        fine_phase_tagged = _healthy_chaos_degraded_phases(include_stall_telemetry=False)
+        for p in fine_phase_tagged:
+            if p["mode"] == "B":
+                p["progress_samples"] = [
+                    {
+                        "workload_id": wl["workload_id"],
+                        "method": wl["method"],
+                        "elapsed_secs": wl["window_start_secs"] + float(step * 2),
+                        "completed_ops": (step + 1) * 200,
+                    }
+                    for wl in p["workloads"]
+                    for step in range(4)
+                ]
+        res_fine_phase = evaluate_chaos_degraded_foreground_abba(fine_phase_tagged)
+        self.assertTrue(res_fine_phase["passed"], res_fine_phase["failures"])
+        self.assertTrue(res_fine_phase["stall_summary"]["stall_telemetry_present"])
+
         fine_frozen = copy.deepcopy(fine_phases)
+        ws0 = fine_frozen[1]["workloads"][0]["window_start_secs"]
         fine_frozen[1]["workloads"][0]["progress_samples"] = [
-            {"elapsed_secs": 0.0, "completed_ops": 100},
-            {"elapsed_secs": 2.0, "completed_ops": 100},
-            {"elapsed_secs": 4.0, "completed_ops": 100},
-            {"elapsed_secs": 6.0, "completed_ops": 100},
+            {"elapsed_secs": ws0 + 0.0, "completed_ops": 100},
+            {"elapsed_secs": ws0 + 2.0, "completed_ops": 100},
+            {"elapsed_secs": ws0 + 4.0, "completed_ops": 100},
+            {"elapsed_secs": ws0 + 6.0, "completed_ops": 100},
         ]
         res_fine_frozen = evaluate_chaos_degraded_foreground_abba(fine_frozen)
         self.assertFalse(res_fine_frozen["passed"])

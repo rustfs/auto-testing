@@ -785,26 +785,45 @@ class LivePerfGateDriver:
                         for method in fg_methods:
                             sizes = ("default",) if method in {"head", "list"} else (self.profile.object_sizes[0],)
                             for size in sizes:
-                                wl = self._run_tracked_warp(
-                                    method,
-                                    hosts=self.hosts,
-                                    bucket=f"perf-chaos-{mode.lower()}-g{spec['group']}p{spec['phase']}",
-                                    output_dir=self.evidence.root / f"chaos-g{spec['group']}-p{spec['phase']}-{mode}-{method}",
-                                    object_size="4KiB" if size == "default" else size,
-                                    concurrency=self.profile.concurrency,
-                                    duration=self.profile.duration,
-                                    objects=self.profile.get_objects,
-                                    warp_bin=self.warp_bin,
+                                resolved_size = "4KiB" if size == "default" else size
+                                workload_id = f"g{spec['group']}-p{spec['phase']}-{mode.lower()}-{method}-{resolved_size}"
+                                wl_start = max(0.0, self._clock_fn() - phase_start)
+                                wl = dict(
+                                    self._run_tracked_warp(
+                                        method,
+                                        hosts=self.hosts,
+                                        bucket=f"perf-chaos-{mode.lower()}-g{spec['group']}p{spec['phase']}",
+                                        output_dir=self.evidence.root / f"chaos-g{spec['group']}-p{spec['phase']}-{mode}-{method}",
+                                        object_size=resolved_size,
+                                        concurrency=self.profile.concurrency,
+                                        duration=self.profile.duration,
+                                        objects=self.profile.get_objects,
+                                        warp_bin=self.warp_bin,
+                                    )
                                 )
+                                wl_end = max(wl_start, self._clock_fn() - phase_start)
+                                wl.setdefault("workload_id", workload_id)
+                                if wl.get("window_start_secs") is None and wl.get("window_end_secs") is None and wl_end > wl_start:
+                                    wl["window_start_secs"] = wl_start
+                                    wl["window_end_secs"] = wl_end
+                                if wl.get("duration_seconds") is None and wl_end > wl_start:
+                                    wl["duration_seconds"] = wl_end - wl_start
                                 workloads.append(wl)
                                 # Keep summary counts strictly separate from stall timing; only
                                 # emit measured per-operation stalls or genuine intra-workload
-                                # timestamped progress samples.
+                                # timestamped progress samples bound to this workload identity.
                                 wl_progress = wl.get("progress_samples")
                                 if isinstance(wl_progress, list) and wl_progress:
                                     for pt in wl_progress:
                                         if isinstance(pt, Mapping):
-                                            progress_samples.append({"method": method, **dict(pt)})
+                                            progress_samples.append(
+                                                {
+                                                    "workload_id": wl["workload_id"],
+                                                    "method": method,
+                                                    "object_size": wl.get("object_size", resolved_size),
+                                                    **dict(pt),
+                                                }
+                                            )
                                 source_fmt = str(wl.get("source_format") or "").strip().lower()
                                 is_summary_only = source_fmt in {"summary", "text-summary", "warp-summary-json"}
                                 raw_stall = None if is_summary_only else wl.get("max_stall_secs")
@@ -818,13 +837,19 @@ class LivePerfGateDriver:
                                 ):
                                     stall_val = float(raw_stall)
                                     measured_stalls.append(stall_val)
-                                    progress_samples.append(
-                                        {
-                                            "method": method,
-                                            "elapsed_secs": max(0.0, self._clock_fn() - phase_start),
-                                            "stall_secs": stall_val,
-                                        }
-                                    )
+                                    stall_pt: dict[str, Any] = {
+                                        "workload_id": wl["workload_id"],
+                                        "method": method,
+                                        "object_size": wl.get("object_size", resolved_size),
+                                        "elapsed_secs": wl_end,
+                                        "stall_secs": stall_val,
+                                    }
+                                    if wl.get("observed_span_secs") is not None:
+                                        stall_pt["observed_span_secs"] = wl["observed_span_secs"]
+                                    if wl.get("window_start_secs") is not None and wl.get("window_end_secs") is not None:
+                                        stall_pt["window_start_secs"] = wl["window_start_secs"]
+                                        stall_pt["window_end_secs"] = wl["window_end_secs"]
+                                    progress_samples.append(stall_pt)
                     finally:
                         poll_summary = poller.stop() if poller is not None else None
                         if fault_active:

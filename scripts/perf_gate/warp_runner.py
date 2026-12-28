@@ -11,6 +11,7 @@ import os
 from pathlib import Path
 import re
 import subprocess
+import time
 from typing import Any, Mapping, Sequence
 
 SUPPORTED_METHODS: tuple[str, ...] = ("put", "get", "head", "stat", "mixed", "list")
@@ -441,6 +442,8 @@ def _summarize_raw_samples(
     object_size: str,
     concurrency: int,
     duration_seconds: float | None = None,
+    run_start_s: float | None = None,
+    run_end_s: float | None = None,
 ) -> dict[str, Any]:
     if not records:
         raise ValueError("no warp samples found")
@@ -519,25 +522,90 @@ def _summarize_raw_samples(
             # Fall back to effective active wall duration implied by concurrency.
             elapsed = max(1e-3, sum(latencies) / 1000.0 / max(1, concurrency))
 
-    # Measure real inter-completion stall only when actual per-operation timestamps exist.
+    # Measure real inter-completion stall only when actual per-operation timestamps exist,
+    # accounting for measured run boundaries (run_start_s/run_end_s and/or duration_seconds)
+    # rather than only the earliest/latest recorded operations.
     measured_max_stall_secs: float | None = None
+    observed_span_secs: float | None = None
     min_start_s = min(start_ts_s) if start_ts_s else None
     max_end_s = max(end_ts_s) if end_ts_s else None
+
+    explicit_run_dur: float | None = None
+    if (
+        run_start_s is not None
+        and run_end_s is not None
+        and math.isfinite(run_start_s)
+        and math.isfinite(run_end_s)
+        and run_end_s > run_start_s
+    ):
+        explicit_run_dur = run_end_s - run_start_s
+
+    effective_run_dur: float | None = None
+    if duration_seconds is not None and math.isfinite(duration_seconds) and duration_seconds > 0:
+        effective_run_dur = float(duration_seconds)
+    if explicit_run_dur is not None:
+        effective_run_dur = max(effective_run_dur or 0.0, explicit_run_dur)
+
+    aligned_start_s: float | None = min_start_s
+    aligned_end_s: float | None = max_end_s
+    same_domain = False
+    if (
+        run_start_s is not None
+        and run_end_s is not None
+        and math.isfinite(run_start_s)
+        and math.isfinite(run_end_s)
+        and run_end_s > run_start_s
+        and timestamps_s
+    ):
+        ts_min, ts_max = min(timestamps_s), max(timestamps_s)
+        span_ref = max(run_end_s - run_start_s, ts_max - ts_min, 1.0)
+        if ts_max >= run_start_s - span_ref and ts_min <= run_end_s + span_ref:
+            same_domain = True
+            aligned_start_s = run_start_s if aligned_start_s is None else min(run_start_s, aligned_start_s)
+            aligned_end_s = run_end_s if aligned_end_s is None else max(run_end_s, aligned_end_s)
+
     if len(completed_ts_s) >= 2:
         ordered_completions = sorted(completed_ts_s)
         gaps = [max(0.0, b - a) for a, b in zip(ordered_completions, ordered_completions[1:])]
-        if min_start_s is not None:
-            gaps.append(max(0.0, ordered_completions[0] - min_start_s))
-        if max_end_s is not None:
-            gaps.append(max(0.0, max_end_s - ordered_completions[-1]))
+        if aligned_start_s is not None:
+            gaps.append(max(0.0, ordered_completions[0] - aligned_start_s))
+        if aligned_end_s is not None:
+            gaps.append(max(0.0, aligned_end_s - ordered_completions[-1]))
+        if not same_domain and effective_run_dur is not None:
+            recorded_span = max(0.0, ordered_completions[-1] - ordered_completions[0])
+            if effective_run_dur > recorded_span:
+                gaps.append(effective_run_dur - recorded_span)
         measured_max_stall_secs = max(gaps)
-    elif len(completed_ts_s) == 1 and (min_start_s is not None or max_end_s is not None):
+        observed_span_secs = max(0.0, ordered_completions[-1] - ordered_completions[0])
+        if aligned_start_s is not None and aligned_end_s is not None:
+            observed_span_secs = max(observed_span_secs, max(0.0, aligned_end_s - aligned_start_s))
+        if not same_domain and effective_run_dur is not None:
+            observed_span_secs = max(observed_span_secs, effective_run_dur)
+    elif len(completed_ts_s) == 1:
         only_ts = completed_ts_s[0]
-        leading = max(0.0, only_ts - min_start_s) if min_start_s is not None else 0.0
-        trailing = max(0.0, max_end_s - only_ts) if max_end_s is not None else 0.0
-        measured_max_stall_secs = max(leading, trailing)
+        gaps = []
+        if aligned_start_s is not None:
+            gaps.append(max(0.0, only_ts - aligned_start_s))
+        if aligned_end_s is not None:
+            gaps.append(max(0.0, aligned_end_s - only_ts))
+        if not same_domain and effective_run_dur is not None:
+            gaps.append(effective_run_dur)
+        if gaps:
+            measured_max_stall_secs = max(gaps)
+            if aligned_start_s is not None and aligned_end_s is not None:
+                observed_span_secs = max(0.0, aligned_end_s - aligned_start_s)
+            elif effective_run_dur is not None:
+                observed_span_secs = effective_run_dur
+            else:
+                observed_span_secs = 0.0
     elif not completed_ts_s and len(timestamps_s) >= 2:
-        measured_max_stall_secs = max(0.0, max(timestamps_s) - min(timestamps_s))
+        ts_span = max(0.0, max(timestamps_s) - min(timestamps_s))
+        if aligned_start_s is not None and aligned_end_s is not None:
+            ts_span = max(ts_span, max(0.0, aligned_end_s - aligned_start_s))
+        if effective_run_dur is not None:
+            ts_span = max(ts_span, effective_run_dur)
+        measured_max_stall_secs = ts_span
+        observed_span_secs = ts_span
 
     total_ops = len(records)
     successful_ops = total_ops - errors
@@ -561,6 +629,11 @@ def _summarize_raw_samples(
     }
     if measured_max_stall_secs is not None:
         summary["max_stall_secs"] = measured_max_stall_secs
+    if observed_span_secs is not None:
+        summary["observed_span_secs"] = observed_span_secs
+    if same_domain and aligned_start_s is not None and aligned_end_s is not None:
+        summary["window_start_secs"] = aligned_start_s
+        summary["window_end_secs"] = aligned_end_s
     return summary
 
 
@@ -571,6 +644,8 @@ def parse_warp_json_samples(
     object_size: str,
     concurrency: int = 64,
     duration_seconds: float | None = None,
+    run_start_s: float | None = None,
+    run_end_s: float | None = None,
 ) -> dict[str, Any]:
     """Parse warp JSON or JSONL raw operation samples into exact percentiles and rates."""
 
@@ -588,6 +663,10 @@ def parse_warp_json_samples(
                 records = [item for item in parsed["samples"] if isinstance(item, Mapping)]
                 if duration_seconds is None and isinstance(parsed.get("duration_seconds"), (int, float)):
                     duration_seconds = float(parsed["duration_seconds"])
+                if run_start_s is None and isinstance(parsed.get("run_start_s"), (int, float)):
+                    run_start_s = float(parsed["run_start_s"])
+                if run_end_s is None and isinstance(parsed.get("run_end_s"), (int, float)):
+                    run_end_s = float(parsed["run_end_s"])
             elif isinstance(parsed.get("operations"), list):
                 records = [item for item in parsed["operations"] if isinstance(item, Mapping)]
             else:
@@ -607,6 +686,8 @@ def parse_warp_json_samples(
         object_size=object_size,
         concurrency=concurrency,
         duration_seconds=duration_seconds,
+        run_start_s=run_start_s,
+        run_end_s=run_end_s,
     )
 
 
@@ -617,6 +698,8 @@ def parse_warp_csv_samples(
     object_size: str,
     concurrency: int = 64,
     duration_seconds: float | None = None,
+    run_start_s: float | None = None,
+    run_end_s: float | None = None,
 ) -> dict[str, Any]:
     """Parse raw warp CSV or tab-delimited benchdata sample records into exact P50/P90/P95/P99/P99.9 metrics."""
 
@@ -636,6 +719,8 @@ def parse_warp_csv_samples(
         object_size=object_size,
         concurrency=concurrency,
         duration_seconds=duration_seconds,
+        run_start_s=run_start_s,
+        run_end_s=run_end_s,
     )
 
 
@@ -1014,6 +1099,8 @@ def load_warp_samples_file(
     object_size: str,
     concurrency: int = 64,
     duration_seconds: float | None = None,
+    run_start_s: float | None = None,
+    run_end_s: float | None = None,
 ) -> dict[str, Any]:
     """Load and parse a warp output file (.json, .jsonl, .csv, .csv.zst, or .txt)."""
 
@@ -1033,6 +1120,8 @@ def load_warp_samples_file(
             object_size=object_size,
             concurrency=concurrency,
             duration_seconds=duration_seconds,
+            run_start_s=run_start_s,
+            run_end_s=run_end_s,
         )
     text = path.read_text(encoding="utf-8")
     if name.endswith((".json", ".jsonl")):
@@ -1043,6 +1132,8 @@ def load_warp_samples_file(
                 object_size=object_size,
                 concurrency=concurrency,
                 duration_seconds=duration_seconds,
+                run_start_s=run_start_s,
+                run_end_s=run_end_s,
             )
         except ValueError:
             return parse_warp_summary_json(
@@ -1058,6 +1149,8 @@ def load_warp_samples_file(
             object_size=object_size,
             concurrency=concurrency,
             duration_seconds=duration_seconds,
+            run_start_s=run_start_s,
+            run_end_s=run_end_s,
         )
     return parse_warp_text_report(
         text,
@@ -1101,6 +1194,8 @@ def run_warp_workload(
         warp_bin=warp_bin,
     )
     run_env = dict(os.environ if env is None else env)
+    wall_start_s = time.time()
+    mono_start_s = time.monotonic()
     completed = subprocess.run(
         cmd,
         capture_output=True,
@@ -1108,12 +1203,35 @@ def run_warp_workload(
         env=run_env,
         timeout=timeout_seconds,
     )
+    mono_end_s = time.monotonic()
+    wall_end_s = time.time()
+    measured_wall_duration_s = max(0.0, mono_end_s - mono_start_s)
     stdout_path.write_text(completed.stdout, encoding="utf-8")
     if completed.returncode != 0:
         raise RuntimeError(
             f"warp {method} ({object_size}) exited with code {completed.returncode}: "
             f"{completed.stderr.strip()[:400]}"
         )
+
+    summary_metrics: dict[str, Any] | None = None
+    if completed.stdout.strip():
+        try:
+            summary_metrics = parse_warp_summary_json(
+                completed.stdout,
+                method=method,
+                object_size=object_size,
+                concurrency=concurrency,
+            )
+        except (ValueError, json.JSONDecodeError):
+            summary_metrics = None
+
+    effective_dur_s: float | None = None
+    if summary_metrics and isinstance(summary_metrics.get("duration_seconds"), (int, float)):
+        raw_sum_dur = float(summary_metrics["duration_seconds"])
+        if math.isfinite(raw_sum_dur) and raw_sum_dur > 0:
+            effective_dur_s = raw_sum_dur
+    if effective_dur_s is None and measured_wall_duration_s > 0:
+        effective_dur_s = measured_wall_duration_s
 
     bench_candidates = (
         Path(f"{benchdata}.csv.zst"),
@@ -1131,21 +1249,12 @@ def run_warp_workload(
                 method=method,
                 object_size=object_size,
                 concurrency=concurrency,
+                duration_seconds=effective_dur_s,
+                run_start_s=wall_start_s,
+                run_end_s=wall_end_s,
             )
             bench_file_used = candidate
             break
-
-    summary_metrics: dict[str, Any] | None = None
-    if completed.stdout.strip():
-        try:
-            summary_metrics = parse_warp_summary_json(
-                completed.stdout,
-                method=method,
-                object_size=object_size,
-                concurrency=concurrency,
-            )
-        except (ValueError, json.JSONDecodeError):
-            summary_metrics = None
 
     if bench_metrics is not None and summary_metrics is not None:
         merged = dict(bench_metrics)
@@ -1174,6 +1283,9 @@ def run_warp_workload(
                 method=method,
                 object_size=object_size,
                 concurrency=concurrency,
+                duration_seconds=effective_dur_s,
+                run_start_s=wall_start_s,
+                run_end_s=wall_end_s,
             )
         except (ValueError, json.JSONDecodeError):
             metrics = parse_warp_text_report(
