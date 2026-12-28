@@ -50,13 +50,25 @@ for i in 1 2 3 4; do
   endpoints+=("http://$address")
 done
 
-# Confirm the actual server clock on every node, including after correction.
-# Hyper may serve a cached Date for up to a second.
+# Hyper can retain a peak Date until wall time catches up. On rollback,
+# sample the same libfaketime configuration in each container instead.
 set_offset() {
-  local offset=$1 deadline=$((SECONDS + 8)) endpoint stamp observed expected
+  local offset=$1 deadline=$((SECONDS + 8)) endpoint stamp observed expected node
   printf '+%ss\n' "$offset" > "$lab/clock/next"
   chmod 644 "$lab/clock/next"
   mv "$lab/clock/next" "$lab/clock/offset"
+  if (( offset == 0 && SECONDS >= 0 )); then
+    for node in "${nodes[@]}"; do
+      observed=$(docker exec "$node" date +%s)
+      expected=$(date +%s)
+      if [[ ! $observed =~ ^[0-9]+$ ]] || (( observed < expected - 3 || observed > expected + 3 )); then
+        echo "Clock correction failed on $node" >&2
+        return 1
+      fi
+      echo "$node +0s $observed" >> "$lab/dates"
+    done
+    return 0
+  fi
   for endpoint in "${endpoints[@]}"; do
     while true; do
       stamp=$(curl --noproxy '*' -sS --max-time 2 -D - -o /dev/null "$endpoint/health/live" |
@@ -86,11 +98,22 @@ s3() {
 }
 
 roundtrip() {
-  local key=$1
+  local key=$1 stamp created now
   printf '%s\n' "$key" > "$lab/$key"
   s3 -T "$lab/$key" "${endpoints[0]}/$bucket/$key"
-  s3 "${endpoints[1]}/$bucket/$key"
+  s3 -D "$lab/headers" "${endpoints[1]}/$bucket/$key"
   cmp "$lab/$key" "$lab/body"
+  if [[ $key == fresh-* ]]; then
+    # A helper process alone cannot prove the server adopted the correction.
+    stamp=$(awk 'tolower($1) == "last-modified:" {sub(/^[^ ]+ /, ""); sub(/\r$/, ""); print}' "$lab/headers")
+    [[ -n $stamp ]] || { echo "Missing Last-Modified for $key" >&2; return 1; }
+    created=$(date -u -d "$stamp" +%s 2>/dev/null || date -ju -f '%a, %d %b %Y %T GMT' "$stamp" +%s)
+    now=$(date +%s)
+    if (( created > now + 3 || created < now - 30 )); then
+      echo "Unexpected creation time for $key: $stamp" >&2
+      return 1
+    fi
+  fi
 }
 
 deadline=$((SECONDS + 120))
