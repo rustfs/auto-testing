@@ -1174,11 +1174,34 @@ def _check_window_coverage(
     workload_duration_secs: float | None,
     max_sample_interval_secs: float | None,
     failures: list[str],
+    require_observed_window: bool = False,
 ) -> bool:
     """Verify timing evidence covers the measured workload window/duration within max_sample_interval_secs."""
 
     if max_sample_interval_secs is None:
         return True
+    if require_observed_window:
+        if workload_duration_secs is None or workload_duration_secs <= 0.0:
+            failures.append(
+                f"{label}: timing coverage requires positive duration_seconds or measured "
+                "window_start_secs/window_end_secs"
+            )
+            return False
+        has_observed_bounds = observed_start is not None and observed_end is not None
+        if window_start_secs is not None and window_end_secs is not None:
+            if not has_observed_bounds:
+                failures.append(
+                    f"{label}: timing coverage requires observed_window_start_secs/observed_window_end_secs "
+                    "matching the measured workload window"
+                )
+                return False
+        elif not has_observed_bounds and (observed_span is None or observed_span <= 0.0):
+            failures.append(
+                f"{label}: timing coverage requires observed_span_secs or "
+                "observed_window_start_secs/observed_window_end_secs"
+            )
+            return False
+
     ok = True
     effective_span = observed_span
     if (
@@ -1269,19 +1292,38 @@ def _extract_progress_stall_secs(
                     if pt.get("observed_span_secs") is not None
                     else None
                 )
-                pt_win_s = (
-                    _finite_float(pt["window_start_secs"], f"{label} progress sample #{idx} window_start_secs", failures)
-                    if pt.get("window_start_secs") is not None
-                    else None
-                )
-                pt_win_e = (
-                    _finite_float(pt["window_end_secs"], f"{label} progress sample #{idx} window_end_secs", failures)
-                    if pt.get("window_end_secs") is not None
-                    else None
-                )
-                if pt_win_s is not None and pt_win_e is not None and pt_obs_span is None:
+                raw_pt_obs_s = pt.get("observed_window_start_secs")
+                raw_pt_obs_e = pt.get("observed_window_end_secs")
+                pt_win_s: float | None = None
+                pt_win_e: float | None = None
+                pt_bounds_valid = True
+                if (raw_pt_obs_s is None) != (raw_pt_obs_e is None):
+                    failures.append(
+                        f"{label} progress sample #{idx}: observed_window_start_secs and "
+                        "observed_window_end_secs must both be provided"
+                    )
+                    pt_bounds_valid = False
+                elif raw_pt_obs_s is not None and raw_pt_obs_e is not None:
+                    pt_win_s = _finite_float(
+                        raw_pt_obs_s,
+                        f"{label} progress sample #{idx} observed_window_start_secs",
+                        failures,
+                    )
+                    pt_win_e = _finite_float(
+                        raw_pt_obs_e,
+                        f"{label} progress sample #{idx} observed_window_end_secs",
+                        failures,
+                    )
+                    if pt_win_s is None or pt_win_e is None or pt_win_e <= pt_win_s:
+                        if pt_win_s is not None and pt_win_e is not None:
+                            failures.append(
+                                f"{label} progress sample #{idx}: observed_window_end_secs ({pt_win_e:.2f}) "
+                                f"must exceed observed_window_start_secs ({pt_win_s:.2f})"
+                            )
+                        pt_bounds_valid = False
+                if pt_bounds_valid and pt_win_s is not None and pt_win_e is not None and pt_obs_span is None:
                     pt_obs_span = max(0.0, pt_win_e - pt_win_s)
-                if _check_window_coverage(
+                if pt_bounds_valid and _check_window_coverage(
                     label=f"{label} progress sample #{idx}",
                     observed_start=pt_win_s,
                     observed_end=pt_win_e,
@@ -1291,6 +1333,7 @@ def _extract_progress_stall_secs(
                     workload_duration_secs=workload_duration_secs,
                     max_sample_interval_secs=max_sample_interval_secs,
                     failures=failures,
+                    require_observed_window=require_duration_for_counts,
                 ):
                     explicit_stall_adequate = True
         if "completed_ops" in pt and "elapsed_secs" in pt:
@@ -1460,6 +1503,31 @@ def evaluate_chaos_degraded_foreground_abba(
         method_workload_counts = Counter(
             _canonical_foreground_method(wl.get("method")) for wl in phase_workloads
         )
+        workload_id_counts = Counter(
+            str(wl.get("workload_id") or "").strip()
+            for wl in phase_workloads
+            if str(wl.get("workload_id") or "").strip()
+        )
+        method_size_counts = Counter(
+            (_canonical_foreground_method(wl.get("method")), str(wl.get("object_size", "default")).strip())
+            for wl in phase_workloads
+        )
+        duplicate_wl_ids = {wid for wid, cnt in workload_id_counts.items() if cnt > 1}
+        for dup_wid in sorted(duplicate_wl_ids):
+            latency_stall_failures.append(
+                f"{phase_ctx}: duplicate workload_id {dup_wid!r} ({workload_id_counts[dup_wid]} workloads); "
+                "each workload must have a unique identity"
+            )
+        for (m_name, m_size), cnt in sorted(method_size_counts.items()):
+            if cnt > 1 and any(
+                _canonical_foreground_method(wl.get("method")) == m_name
+                and str(wl.get("object_size", "default")).strip() == m_size
+                and not str(wl.get("workload_id") or "").strip()
+                for wl in phase_workloads
+            ):
+                latency_stall_failures.append(
+                    f"{phase_ctx}: duplicate workload identity {m_name}:{m_size} without unique workload_id"
+                )
         by_workload_id: dict[str, list[Mapping[str, Any]]] = {}
         by_method_size: dict[tuple[str, str], list[Mapping[str, Any]]] = {}
         by_method_only: dict[str, list[Mapping[str, Any]]] = {}
@@ -1518,6 +1586,29 @@ def evaluate_chaos_degraded_foreground_abba(
                 if wl.get("observed_span_secs") is not None
                 else None
             )
+            raw_obs_s = wl.get("observed_window_start_secs")
+            raw_obs_e = wl.get("observed_window_end_secs")
+            wl_obs_start: float | None = None
+            wl_obs_end: float | None = None
+            wl_obs_bounds_valid = True
+            if (raw_obs_s is None) != (raw_obs_e is None):
+                latency_stall_failures.append(
+                    f"{ctx}: observed_window_start_secs and observed_window_end_secs must both be provided"
+                )
+                wl_obs_bounds_valid = False
+            elif raw_obs_s is not None and raw_obs_e is not None:
+                wl_obs_start = _finite_float(raw_obs_s, f"{ctx} observed_window_start_secs", latency_stall_failures)
+                wl_obs_end = _finite_float(raw_obs_e, f"{ctx} observed_window_end_secs", latency_stall_failures)
+                if wl_obs_start is None or wl_obs_end is None or wl_obs_end <= wl_obs_start:
+                    if wl_obs_start is not None and wl_obs_end is not None:
+                        latency_stall_failures.append(
+                            f"{ctx}: observed_window_end_secs ({wl_obs_end:.2f}) must exceed "
+                            f"observed_window_start_secs ({wl_obs_start:.2f})"
+                        )
+                    wl_obs_bounds_valid = False
+            if wl_obs_bounds_valid and wl_obs_start is not None and wl_obs_end is not None and wl_obs_span is None:
+                wl_obs_span = max(0.0, wl_obs_end - wl_obs_start)
+
             for wl_stall_key in ("max_stall_secs", "stall_secs"):
                 if wl_stall_key in wl and wl[wl_stall_key] is not None:
                     if is_summary_only:
@@ -1529,16 +1620,17 @@ def evaluate_chaos_degraded_foreground_abba(
                     if wl_st is not None:
                         max_observed_stall_secs = max(max_observed_stall_secs, wl_st)
                         any_stall_signal_observed = True
-                        if _check_window_coverage(
+                        if wl_obs_bounds_valid and _check_window_coverage(
                             label=ctx,
-                            observed_start=None,
-                            observed_end=None,
+                            observed_start=wl_obs_start,
+                            observed_end=wl_obs_end,
                             observed_span=wl_obs_span,
                             window_start_secs=wl_win_start,
                             window_end_secs=wl_win_end,
                             workload_duration_secs=wl_dur,
                             max_sample_interval_secs=effective_max_stall,
                             failures=latency_stall_failures,
+                            require_observed_window=True,
                         ):
                             wl_stall_adequate = True
 
@@ -1559,16 +1651,23 @@ def evaluate_chaos_degraded_foreground_abba(
                 if wl_prog_adequate:
                     wl_stall_adequate = True
 
-            # Bind phase-level progress_samples to this explicit workload and apply the
+            # Bind phase-level progress_samples to this unique workload identity and apply the
             # exact same duration and start/end window coverage checks.
             bound_phase_samples: list[Mapping[str, Any]] = []
             wl_id = str(wl.get("workload_id") or "").strip()
             if wl_id and wl_id in by_workload_id:
-                bound_phase_samples.extend(by_workload_id[wl_id])
-                consumed_wl_ids.add(wl_id)
+                if wl_id not in duplicate_wl_ids:
+                    bound_phase_samples.extend(by_workload_id[wl_id])
+                    consumed_wl_ids.add(wl_id)
             if (canon_method, wl_size) in by_method_size:
-                bound_phase_samples.extend(by_method_size[(canon_method, wl_size)])
-                consumed_method_sizes.add((canon_method, wl_size))
+                if method_size_counts[(canon_method, wl_size)] == 1:
+                    bound_phase_samples.extend(by_method_size[(canon_method, wl_size)])
+                    consumed_method_sizes.add((canon_method, wl_size))
+                else:
+                    latency_stall_failures.append(
+                        f"{ctx}: phase progress_samples tagged only with {canon_method}:{wl_size} are ambiguous "
+                        f"across {method_size_counts[(canon_method, wl_size)]} workloads; bind via unique workload_id"
+                    )
             if canon_method in by_method_only:
                 if method_workload_counts[canon_method] == 1:
                     bound_phase_samples.extend(by_method_only[canon_method])
@@ -1576,7 +1675,7 @@ def evaluate_chaos_degraded_foreground_abba(
                 else:
                     latency_stall_failures.append(
                         f"{ctx}: phase progress_samples tagged only with method={canon_method!r} are ambiguous "
-                        f"across {method_workload_counts[canon_method]} workloads; bind via workload_id or object_size"
+                        f"across {method_workload_counts[canon_method]} workloads; bind via unique workload_id"
                     )
 
             if bound_phase_samples:

@@ -634,6 +634,14 @@ def _summarize_raw_samples(
     if same_domain and aligned_start_s is not None and aligned_end_s is not None:
         summary["window_start_secs"] = aligned_start_s
         summary["window_end_secs"] = aligned_end_s
+        summary["observed_window_start_secs"] = aligned_start_s
+        summary["observed_window_end_secs"] = aligned_end_s
+    elif timestamps_s and measured_max_stall_secs is not None:
+        obs_min = min(timestamps_s)
+        obs_max = max(timestamps_s)
+        if obs_max > obs_min:
+            summary["observed_window_start_secs"] = obs_min
+            summary["observed_window_end_secs"] = obs_max
     return summary
 
 

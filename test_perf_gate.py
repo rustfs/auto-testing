@@ -341,6 +341,9 @@ def _healthy_chaos_degraded_phases(
                 entry["http_503_count"] = b_http_503
             if include_stall_telemetry:
                 entry["max_stall_secs"] = 0.2 if mode == "A" else b_stall_secs
+                entry["observed_window_start_secs"] = win_start
+                entry["observed_window_end_secs"] = win_end
+                entry["observed_span_secs"] = win_end - win_start
                 for step in range(4):
                     phase_progress.append(
                         {
@@ -1409,11 +1412,19 @@ class ChaosDegradedForegroundPerfGateTests(unittest.TestCase):
                 return {}
 
         def fake_warp(method: str, **_kwargs: object) -> dict:
+            t0 = clock["now"]
             clock["now"] += 2.0
+            t1 = clock["now"]
             return {
                 "method": method,
                 "object_size": "4KiB",
                 "sample_count": 200,
+                "duration_seconds": t1 - t0,
+                "window_start_secs": t0,
+                "window_end_secs": t1,
+                "observed_window_start_secs": t0,
+                "observed_window_end_secs": t1,
+                "observed_span_secs": t1 - t0,
                 "throughput_mib_s": 0.0 if method in {"head", "list"} else 100.0,
                 "ops_per_sec": 25000.0,
                 "error_count": 0,
@@ -1842,7 +1853,23 @@ class ChaosDegradedForegroundPerfGateTests(unittest.TestCase):
         self.assertFalse(res_leading["passed"])
         self.assertTrue(any("leading unobserved gap" in f for f in res_leading["failures"]))
 
-        # 4e. Raw-sample max_stall_secs with incomplete observed_span_secs relative to duration_seconds fails closed.
+        # 4e. Scalar max_stall_secs requires complete measured-window proof:
+        # missing observed endpoints/span, incomplete observed_span_secs, or trailing/leading gap fails closed.
+        missing_scalar_window = _healthy_chaos_degraded_phases(include_stall_telemetry=True)
+        for p in missing_scalar_window:
+            if p["mode"] == "B":
+                p["progress_samples"] = []
+                for wl in p["workloads"]:
+                    wl.pop("observed_span_secs", None)
+                    wl.pop("observed_window_start_secs", None)
+                    wl.pop("observed_window_end_secs", None)
+        res_missing_scalar_win = evaluate_chaos_degraded_foreground_abba(missing_scalar_window)
+        self.assertFalse(res_missing_scalar_win["passed"])
+        self.assertFalse(res_missing_scalar_win["stall_summary"]["stall_telemetry_present"])
+        self.assertTrue(
+            any("requires observed_window_start_secs/observed_window_end_secs" in f for f in res_missing_scalar_win["failures"])
+        )
+
         short_raw_phases = _healthy_chaos_degraded_phases(include_stall_telemetry=True)
         for p in short_raw_phases:
             if p["mode"] == "B":
@@ -1851,13 +1878,15 @@ class ChaosDegradedForegroundPerfGateTests(unittest.TestCase):
                     wl["duration_seconds"] = 60.0
                     wl["window_start_secs"] = 0.0
                     wl["window_end_secs"] = 60.0
+                    wl["observed_window_start_secs"] = 0.0
+                    wl["observed_window_end_secs"] = 2.0
                     wl["observed_span_secs"] = 2.0
         res_short_raw = evaluate_chaos_degraded_foreground_abba(short_raw_phases)
         self.assertFalse(res_short_raw["passed"])
         self.assertFalse(res_short_raw["stall_summary"]["stall_telemetry_present"])
         self.assertTrue(any("unobserved gap" in f for f in res_short_raw["failures"]))
 
-        # 4f. Method-only phase tags are rejected as ambiguous when multiple workloads share the same method.
+        # 4f. Method-only phase tags and duplicate workload identities are rejected (one series cannot qualify multiple workloads).
         ambig_phases = _healthy_chaos_degraded_phases(include_stall_telemetry=False)
         for p in ambig_phases:
             extra_put = copy.deepcopy(p["workloads"][0])
@@ -1868,6 +1897,9 @@ class ChaosDegradedForegroundPerfGateTests(unittest.TestCase):
                 for wl in p["workloads"]:
                     if wl["method"] != "put":
                         wl["max_stall_secs"] = 0.2
+                        wl["observed_window_start_secs"] = wl["window_start_secs"]
+                        wl["observed_window_end_secs"] = wl["window_end_secs"]
+                        wl["observed_span_secs"] = wl["duration_seconds"]
                 p["progress_samples"] = [
                     {"method": "put", "elapsed_secs": float(step * 2), "completed_ops": (step + 1) * 100}
                     for step in range(4)
@@ -1875,6 +1907,26 @@ class ChaosDegradedForegroundPerfGateTests(unittest.TestCase):
         res_ambig = evaluate_chaos_degraded_foreground_abba(ambig_phases)
         self.assertFalse(res_ambig["passed"])
         self.assertTrue(any("ambiguous" in f for f in res_ambig["failures"]))
+
+        dup_id_phases = _healthy_chaos_degraded_phases(include_stall_telemetry=False)
+        for p in dup_id_phases:
+            dup_put = copy.deepcopy(p["workloads"][0])  # exact duplicate workload_id
+            p["workloads"].append(dup_put)
+            if p["mode"] == "B":
+                p["progress_samples"] = [
+                    {
+                        "workload_id": wl["workload_id"],
+                        "method": wl["method"],
+                        "elapsed_secs": wl["window_start_secs"] + float(step * 2),
+                        "completed_ops": (step + 1) * 200,
+                    }
+                    for wl in p["workloads"][:4]
+                    for step in range(4)
+                ]
+        res_dup_id = evaluate_chaos_degraded_foreground_abba(dup_id_phases)
+        self.assertFalse(res_dup_id["passed"])
+        self.assertFalse(res_dup_id["stall_summary"]["stall_telemetry_present"])
+        self.assertTrue(any("duplicate workload_id" in f for f in res_dup_id["failures"]))
 
         # 5. Adequate fine-grained per-workload timestamped progress (2s cadence <= 5s) covering full
         # measured [window_start_secs, window_end_secs] qualifies in both representations and fails when stalled.

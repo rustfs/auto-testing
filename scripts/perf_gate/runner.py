@@ -846,9 +846,12 @@ class LivePerfGateDriver:
                                     }
                                     if wl.get("observed_span_secs") is not None:
                                         stall_pt["observed_span_secs"] = wl["observed_span_secs"]
-                                    if wl.get("window_start_secs") is not None and wl.get("window_end_secs") is not None:
-                                        stall_pt["window_start_secs"] = wl["window_start_secs"]
-                                        stall_pt["window_end_secs"] = wl["window_end_secs"]
+                                    if (
+                                        wl.get("observed_window_start_secs") is not None
+                                        and wl.get("observed_window_end_secs") is not None
+                                    ):
+                                        stall_pt["observed_window_start_secs"] = wl["observed_window_start_secs"]
+                                        stall_pt["observed_window_end_secs"] = wl["observed_window_end_secs"]
                                     progress_samples.append(stall_pt)
                     finally:
                         poll_summary = poller.stop() if poller is not None else None
