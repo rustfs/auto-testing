@@ -151,6 +151,26 @@ def policy(action):
     return {"Version": "2012-10-17", "Statement": [{"Effect": "Allow", "Action": [action], "Resource": ["*"]}]}
 
 
+def check_login(node, user):
+    offer = node.call("GET", "apiCapabilities", as_user=user)
+    methods = {"BeginMfaChallenge", "GetAccount", "GetAccountAdminStatus", "CheckAccountPermissions"}
+    require(methods.issubset(offer["methods"]), "Missing login or permission methods on the cluster")
+    require(any(view["method"] == "GetAccount" and "SESSION" in view["views"]
+                for view in offer.get("supportedViews", [])), "Missing account session view")
+    checks = {"checks": [{"id": "list", "action": "s3:ListAllMyBuckets"}]}
+    for credentials, owner in ((node.admin, True), (user, False)):
+        challenge = node.call("POST", "account:beginMfaChallenge", as_user=credentials)
+        require(challenge == {"required": False}, "Unexpected challenge for an account without MFA")
+        session = node.call("GET", "account?view=SESSION", as_user=credentials)
+        require(session["accessKey"] == credentials.access_key and session["isAdmin"] is owner, "Wrong caller session")
+        status = node.call("GET", "account/adminStatus", as_user=credentials)
+        require(status["isAdmin"] is owner, "Wrong caller admin status")
+        result = node.call("POST", "account:checkPermissions", checks, as_user=credentials)["results"]
+        decision = "ALLOWED" if owner else "DENIED"
+        require(len(result) == 1 and result[0]["id"] == "list" and result[0]["decision"] == decision,
+                "The permission check disagreed with the caller's access")
+
+
 def exercise(nodes):
     left, right = nodes
     user = new_credentials()
@@ -184,6 +204,8 @@ def exercise(nodes):
     current = left.call("GET", path + "?view=DETAIL")
     require(current["etag"] == created["etag"], "Peer returned a stale user")
     for node in nodes:
+        check_login(node, user)
+        node.list_buckets(node.admin, 200)
         node.list_buckets(user, 403)
         node.call("POST", policy_query, original, as_user=user, expected=403)
     print("PASS create replay and permission checks", flush=True)

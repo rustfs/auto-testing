@@ -121,7 +121,7 @@ Run `scripts/codec_streaming_padding.sh /path/to/rustfs` with Bash, OpenSSL and 
 
 ## Admin V5 distributed IAM and pool decommissioning
 
-Run `python3 scripts/admin_v5_distributed.py --rustfs-bin /absolute/path/to/rustfs` with Python 3.10+ and botocore. The `admin.v5-distributed-iam` case starts two loopback-only nodes with separate management and S3 listeners. It races policy and user access updates, checks authorization on both nodes, discards a reset response after observing the commit, then verifies replay and identity replacement across a full restart. It uses temporary directories on the same device and disables physical drive independence checks only for these child processes.
+Run `python3 scripts/admin_v5_distributed.py --rustfs-bin /absolute/path/to/rustfs` with Python 3.10+ and botocore. The `admin.v5-distributed-iam` case starts two loopback-only nodes with separate management and S3 listeners. It races policy and user access updates, checks login discovery and session identity on both nodes, compares permission decisions with actual S3 access for the owner and an unprivileged user, discards a reset response after observing the commit, then verifies replay and identity replacement across a full restart. It uses temporary directories on the same device and disables physical drive independence checks only for these child processes.
 
 Add `--case pools` to run `admin.v5-distributed-pools`. The case checks the deployment and pool leader, starts simultaneous decommissions from both pool leaders, and requires one successful admission and one conflict. It replays the receipt from the other node and compares all 192 objects byte for byte after completion.
 
