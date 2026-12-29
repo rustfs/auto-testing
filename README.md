@@ -115,7 +115,9 @@ uninterrupted availability between samples and rollback need dedicated runs.
 
 Use the [upgrade and expansion matrix](docs/upgrade-expansion-validation.md) to run a version pair through hot and cold pool expansion, with and without Rebalance, on auto-testing and a separate Aliyun ECS host.
 
-## Codec streaming GET padding
+## Codec streaming GET integrity and padding
+
+Run `scripts/codec_streaming_integrity.sh /path/to/rustfs` on a disposable local host. The EC 2+2 test checks a healthy 64 MiB GET, replays a checksum-valid data frame and damages both parity checks at the same stripe. Both auto and legacy reads must return the healthy prefix but fail before reaching Content-Length. The server must still answer a signed request. Covers [rustfs/rustfs#11037](https://github.com/rustfs/rustfs/pull/11037).
 
 Run `scripts/codec_streaming_padding.sh /path/to/rustfs` with Bash, OpenSSL and curl 7.75+ on a disposable local test host. The script creates 16 temporary drive directories (EC 12+4), writes a 4 MiB + 127 byte object, then compares full GET bodies before and after enabling codec streaming on restart. It checks the legacy duplex debug marker to catch fallback and removes its temporary data on exit. Covers rustfs/rustfs#10777.
 
