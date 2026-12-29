@@ -233,7 +233,7 @@ Run with Docker Compose and curl with AWS SigV4 support. The default workload la
 
 ## Inter-node RPC recovery after clock correction
 
-Case `s3.rpc-clock-recovery` covers [#11014](https://github.com/rustfs/rustfs/issues/11014). Four disposable Docker nodes share a process-local wall-clock offset. The runner checks the clock in each container at zero offset and each server's HTTP Date at the peak, writes and reads an object at +240 seconds and again at +360 seconds, and corrects the clocks after each step. Within 30 seconds of each correction, a fresh PUT and cross-node GET must succeed with a current Last-Modified timestamp and the original and peak objects must still match byte for byte. The client and host clocks remain unchanged.
+Case `s3.rpc-clock-recovery` covers [#11014](https://github.com/rustfs/rustfs/issues/11014). Four disposable Docker nodes share a process-local wall-clock offset. The runner checks the clock in each container at zero offset and each server's HTTP Date at the peak, writes and reads an object at +240 seconds and again at +360 seconds, and corrects the clocks after each step. Within 30 seconds of each correction, a fresh PUT and cross-node GET must succeed with a current Last-Modified timestamp and the original and peak objects must still match byte for byte. A final sweep writes at 711 successive offsets within 300 seconds to exercise disjoint replay windows. The client and host clocks remain unchanged.
 
 Use Docker, OpenSSL and curl with AWS SigV4. Extend a local Ubuntu-based RustFS glibc candidate with [libfaketime](https://github.com/wolfcw/libfaketime) before running the case.
 
@@ -241,7 +241,7 @@ Use Docker, OpenSSL and curl with AWS SigV4. Extend a local Ubuntu-based RustFS 
 docker build -t rustfs-clock-test - <<'DOCKERFILE'
 FROM rustfs-glibc-candidate
 USER root
-RUN apt-get update && apt-get install -y --no-install-recommends libfaketime && ln -s /usr/lib/*/faketime/libfaketime.so.1 /opt/libfaketime.so.1
+RUN apt-get update && apt-get install -y --no-install-recommends ca-certificates libfaketime && ln -s /usr/lib/*/faketime/libfaketimeMT.so.1 /opt/libfaketime.so.1
 USER rustfs
 DOCKERFILE
 scripts/validation_transport/rpc_clock_recovery.sh rustfs-clock-test

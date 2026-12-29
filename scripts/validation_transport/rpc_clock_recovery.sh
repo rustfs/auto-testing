@@ -32,17 +32,17 @@ cleanup() {
   fi
   docker network rm "$network" >/dev/null
 }
-docker network create "$network" >/dev/null
+docker network create --ipv6=false "$network" >/dev/null
 trap cleanup EXIT
 trap 'exit 130' INT
 trap 'exit 143' TERM
 for i in 1 2 3 4; do
-  node=$(docker run --detach --network "$network" --hostname "node$i" --network-alias "node$i" \
+  node=$(docker run --detach --tmpfs /data/disk:mode=1777 -e RUST_LOG=info --network "$network" --hostname "node$i" --network-alias "node$i" \
     -p 127.0.0.1::9000 -v "$lab/clock:/clock:ro" \
     -e LD_PRELOAD=/opt/libfaketime.so.1 -e FAKETIME_TIMESTAMP_FILE=/clock/offset \
     -e FAKETIME_DONT_FAKE_MONOTONIC=1 -e FAKETIME_NO_CACHE=1 -e NO_FAKE_STAT=1 \
     -e 'NO_PROXY=*' -e 'no_proxy=*' -e 'RUSTFS_VOLUMES=http://node{1...4}:9000/data/disk' \
-    -e RUSTFS_UNSAFE_BYPASS_DISK_CHECK=true -e RUSTFS_CONSOLE_ENABLE=false \
+    -e RUSTFS_ADDRESS=0.0.0.0:9000 -e RUSTFS_UNSAFE_BYPASS_DISK_CHECK=true -e RUSTFS_CONSOLE_ENABLE=false \
     -e RUSTFS_STARTUP_TOPOLOGY_WAIT_MODE=orchestrated -e RUSTFS_RPC_SECRET="$rpc_secret" \
     -e RUSTFS_ACCESS_KEY="$access" -e RUSTFS_SECRET_KEY="$secret" "$image")
   nodes+=("$node")
@@ -50,14 +50,18 @@ for i in 1 2 3 4; do
   endpoints+=("http://$address")
 done
 
-# Hyper can retain a peak Date until wall time catches up. On rollback,
-# sample the same libfaketime configuration in each container instead.
-set_offset() {
-  local offset=$1 deadline=$((SECONDS + 8)) endpoint stamp observed expected node
+# Check the injected clock independently of the server Date on rollback.
+write_offset() {
+  local offset=$1
   printf '+%ss\n' "$offset" > "$lab/clock/next"
   chmod 644 "$lab/clock/next"
   mv "$lab/clock/next" "$lab/clock/offset"
-  if (( offset == 0 && SECONDS >= 0 )); then
+}
+
+set_offset() {
+  local offset=$1 deadline=$((SECONDS + 8)) endpoint stamp observed expected node
+  write_offset "$offset"
+  if (( offset == 0 )); then
     for node in "${nodes[@]}"; do
       observed=$(docker exec "$node" date +%s)
       expected=$(date +%s)
@@ -67,7 +71,6 @@ set_offset() {
       fi
       echo "$node +0s $observed" >> "$lab/dates"
     done
-    return 0
   fi
   for endpoint in "${endpoints[@]}"; do
     while true; do
@@ -139,4 +142,17 @@ for offset in 240 360; do
   cmp "$lab/peak-$offset" "$lab/body"
   if (( SECONDS - started >= 30 )); then echo "Late recovery for +${offset}s" >&2; exit 1; fi
 done
+# More than 601 distinct signed seconds in less than one confirmation window.
+started=$SECONDS
+for ((offset=100; offset<=810; offset++)); do
+  write_offset "$offset"
+  s3 -D "$lab/headers" -T "$lab/baseline" "${endpoints[0]}/$bucket/dense-$offset"
+  awk 'tolower($1) == "date:" {print}' "$lab/headers" >> "$lab/sweep-dates"
+done
+if (( $(sort -u "$lab/sweep-dates" | wc -l) <= 601 )); then echo "Too few distinct server dates" >&2; exit 1; fi
+if (( SECONDS - started >= 300 )); then echo "Clock sweep exceeded the transient window" >&2; exit 1; fi
+set_offset 0
+roundtrip fresh-dense
+s3 "${endpoints[3]}/$bucket/dense-810"
+cmp "$lab/baseline" "$lab/body"
 echo 'PASS s3.rpc-clock-recovery'
