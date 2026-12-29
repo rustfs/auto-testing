@@ -21,6 +21,10 @@ use tokio::net::TcpListener;
 use tokio::sync::Notify;
 
 const INTERESTING_METRIC_PREFIXES: &[&str] = &[
+    "rustfs_memory_usage_limit_bytes",
+    "rustfs_memory_usage_current_bytes",
+    "rustfs_memory_reclaim_active",
+    "rustfs_memory_working_set_bytes",
     "rustfs.put_object.foreground_admission",
     "rustfs.upload_part.foreground_admission",
     "rustfs.get_object.disk_permit",

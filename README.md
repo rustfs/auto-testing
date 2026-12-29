@@ -245,6 +245,34 @@ Case `s3.multipart-upload-part-etag-case` starts a disposable single-drive candi
 
 Run it with Docker, jq, and curl with AWS SigV4 support, or dispatch the PR Smoke Gate with a candidate image and `http1_etag_case` enabled. Add `--expect-lowercase` for a historical baseline known to emit `etag`.
 
+## Linux page-cache pressure
+
+Case `storage.page-cache-target` covers RustFS #11039. It checks the residency of the actual inline metadata and external shard files after PUT, GET and repeated GET, and compares every response body with the original bytes. The deliberately low target forces sustained pressure. A separate control must retain the hot pages. Use a disposable single-drive container with cgroup v2 and a local filesystem that supports cache advice. The case does not require a writable cgroup mount.
+
+Build the probe on Linux and set `RUSTFS_BINARY` to an absolute path to a compatible Linux candidate. Run from the repository root.
+
+```bash
+set -eu
+cargo build --locked --manifest-path tools/rustfs-stress/Cargo.toml --example page_cache
+for mode in control bytes percent; do
+  docker run --rm --network none --cap-drop ALL --user 65534:65534 --memory 768m --memory-swap 768m --cgroupns private \
+    -v "$RUSTFS_BINARY:/tmp/rustfs:ro" -v "$PWD/tools/rustfs-stress/target/debug/examples/page_cache:/tmp/page_cache:ro" \
+    -w /tmp -e MODE="$mode" debian:bookworm-slim sh -eu -c '
+      export HOME=/tmp RUSTFS_ADDRESS=127.0.0.1:9000 RUSTFS_CONSOLE_ENABLE=false RUSTFS_CHECK_UPDATE=false
+      export RUSTFS_ACCESS_KEY=memoryprobe RUSTFS_SECRET_KEY="$(cat /proc/sys/kernel/random/uuid)"
+      export RUSTFS_OBJECT_DATA_CACHE_ENABLE=false RUSTFS_OBS_METRICS_EXPORT_ENABLED=false
+      case "$MODE" in
+        bytes) export RUSTFS_MEMORY_USAGE_LIMIT_BYTES=1048576 ;;
+        percent) export RUSTFS_MEMORY_USAGE_LIMIT_PERCENT=1 ;;
+      esac
+      mkdir /tmp/data
+      ./rustfs /tmp/data >server.log 2>&1 &
+      ./page_cache /tmp/data'
+done
+```
+
+The probe also checks OTLP gauges when metrics export is enabled on both processes. Use a container with trusted CA roots, set `RUSTFS_OBS_ENDPOINT=http://127.0.0.1:4318`, `RUSTFS_OBS_METER_INTERVAL=1`, and disable trace and log exports. Compare the target, current usage, and working set from the same sample. Container totals include the test client. This case does not certify Kubernetes working-set alerts or distributed throughput.
+
 ## Multipart cancellation after a member rejoins
 
 The multipart rejoin cases run on three processes with one drive each (EC:1) and four processes with four drives each (EC:4). With one member offline, Abort must return 204 for uploads created before and during the outage. With a second member offline, Abort must return 503 and leave that upload active. After both members return, every coordinator must see that upload, and it must abort successfully. Every coordinator then checks that all three upload IDs return `NoSuchUpload` and that the existing object still contains its original bytes.
