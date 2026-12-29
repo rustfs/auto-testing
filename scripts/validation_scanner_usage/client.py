@@ -5,6 +5,7 @@ from __future__ import annotations
 from datetime import datetime, timezone
 import hashlib
 import hmac
+from http.client import HTTPException
 import json
 import os
 import re
@@ -99,7 +100,14 @@ def endpoint_url(value):
         # Parser errors can echo a malformed port or authority containing a
         # secret. Only this fixed diagnostic may reach logs and artifacts.
         raise ValueError(message) from None
-    return parse.urlunsplit((url.scheme, url.netloc, "", "", ""))
+    host = f"[{url.hostname}]" if ":" in url.hostname else url.hostname
+    if url.port is not None and url.port != {"http": 80, "https": 443}[url.scheme]:
+        host += f":{url.port}"
+    return parse.urlunsplit((url.scheme, host, "", "", ""))
+
+
+class MissingAdminResponse(ProbeError):
+    """A write may have been admitted before the response was lost."""
 
 
 class NoSignedRedirects(request.HTTPRedirectHandler):
@@ -113,7 +121,7 @@ class Client:
     def __init__(self, endpoints, admin_endpoints, evidence, *, aws_bin="aws", timeout=30,
                  region="us-east-1", environment=None):
         self.endpoints = [endpoint_url(value) for value in endpoints]
-        self.admin_endpoints = [endpoint_url(value) for value in admin_endpoints] or self.endpoints
+        self.admin_endpoints = [endpoint_url(value) for value in admin_endpoints]
         self.evidence = evidence
         self.aws_bin = aws_bin
         self.timeout = timeout
@@ -167,13 +175,17 @@ class Client:
             raise ProbeError(f"S3 {operation} returned a non-object response")
         return value
 
-    def admin(self, path="/rustfs/admin/v3/datausageinfo", endpoint_index=0):
+    def admin(self, path="/rustfs/admin/v5/dataUsage?view=DETAIL", endpoint_index=0):
         return self._admin("GET", path, b"", None, endpoint_index)
 
     def admin_post(self, path, body, endpoint_index=0):
         return self._admin("POST", path, bytes(body), "application/json", endpoint_index)
 
     def _admin(self, method, path, body, content_type, endpoint_index):
+        if not 0 <= endpoint_index < len(self.admin_endpoints):
+            raise ProbeError("An explicit management endpoint is required", "BLOCKED")
+        if path.startswith("/rustfs/admin/v5/") and self.admin_endpoints[endpoint_index] in self.endpoints:
+            raise ProbeError("Set a management origin separate from S3", "BLOCKED")
         url = self.admin_endpoints[endpoint_index] + path
         now = datetime.now(timezone.utc)
         stamp, day = now.strftime("%Y%m%dT%H%M%SZ"), now.strftime("%Y%m%d")
@@ -207,11 +219,11 @@ class Client:
                 status = response.code
                 raw = response.read(8 * 1024 * 1024 + 1)
                 request_id = response.headers.get("x-amz-request-id")
-        except OSError as exc:
+        except (HTTPException, OSError) as exc:
             self.last_evidence = self.evidence.save("admin-error", {
                 "url": url, "collected_at": utc_now(), "duration_seconds": time.monotonic() - started,
                 "error": self._redact(str(exc))})
-            raise ProbeError("Admin request failed or timed out; inspect " + self.last_evidence) from exc
+            raise MissingAdminResponse("Admin request failed or timed out; inspect " + self.last_evidence) from exc
         record = {"url": url, "method": method, "status": status, "request_id": request_id,
                   "collected_at": utc_now(), "duration_seconds": time.monotonic() - started}
         if len(raw) > 8 * 1024 * 1024:
@@ -226,12 +238,14 @@ class Client:
         self.last_evidence = self.evidence.save("admin", record)
         if status in (401, 403):
             raise ProbeError("Admin credentials lack the required read permissions", "BLOCKED")
+        if status == 404 and path.startswith("/rustfs/admin/v5/operations/scanner-reset-"):
+            raise MissingAdminResponse("Scanner reset receipt is not visible yet")
         if status in (404, 405):
             raise ProbeError("Candidate does not expose the required Admin endpoint", "UNSUPPORTED")
         if status != 200:
             raise ProbeError(f"Admin returned HTTP {status}; inspect {self.last_evidence}", "FAIL")
         if not isinstance(value, dict):
-            raise ProbeError("Admin returned invalid JSON")
+            raise MissingAdminResponse("Admin returned invalid JSON")
         return value
 
 

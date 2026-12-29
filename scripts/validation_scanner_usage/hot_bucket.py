@@ -9,16 +9,17 @@ import math
 from pathlib import Path
 import secrets
 import signal
+import socket
 import tempfile
 import time
 from types import SimpleNamespace
 
 from scripts.local_rustfs import local_rustfs
-from .client import Client, ProbeError, bucket_view, integer, sha256, utc_now
+from .client import Client, ProbeError, bucket_view, endpoint_url, integer, sha256, utc_now
 from .hot_bucket_s3 import HotBucketStore
 
-USAGE = "/rustfs/admin/v3/datausageinfo?view=snapshot"
-ACCOUNT = "/rustfs/admin/v3/accountinfo?view=snapshot"
+USAGE = "/rustfs/admin/v5/dataUsage?view=DETAIL"
+ACCOUNT = "/rustfs/admin/v5/account/usage?view=DETAIL"
 LOST_OBSERVATION = "AccountInfo lost or changed the completed observation for an unmeasured bucket"
 
 
@@ -193,8 +194,8 @@ class Diagnostics:
         return self.path.name
 
 
-def exercise(options, store, endpoint, report, environment=None):
-    client = Client([endpoint], [], Diagnostics(options.results / "samples.jsonl", store),
+def exercise(options, store, endpoint, report, environment=None, *, admin_endpoint=None):
+    client = Client([endpoint], [admin_endpoint or options.admin_endpoint], Diagnostics(options.results / "samples.jsonl", store),
                     region=options.region, environment=environment)
     live = LiveChecks(store, options.count, options.size)
     deadline = time.monotonic() + options.live_timeout
@@ -261,14 +262,18 @@ def run_local(options, report):
         with local_rustfs(options.binary, credentials, root, {"RUSTFS_SCANNER_ENABLED": "false"}) as port:
             store = HotBucketStore(f"http://127.0.0.1:{port}", options.region, options.workers, root, auth)
             seed(options, store, report)
-        env = {"RUSTFS_SCANNER_ENABLED": "true", "RUSTFS_SCANNER_START_DELAY_SECS": "2",
+        with socket.socket() as listener:
+            listener.bind(("127.0.0.1", 0))
+            management = f"127.0.0.1:{listener.getsockname()[1]}"
+        env = {"RUSTFS_CONSOLE_ADDRESS": management, "RUSTFS_ADMIN_LEGACY_ON_S3": "false",
+               "RUSTFS_SCANNER_ENABLED": "true", "RUSTFS_SCANNER_START_DELAY_SECS": "2",
                "RUSTFS_SCANNER_CYCLE": "1", "RUSTFS_SCANNER_CYCLE_MAX_DURATION_SECS": "21600",
                "RUSTFS_SCANNER_SPEED": "fastest", "RUSTFS_SCANNER_DISK_IO_BUDGET_IOPS": str(options.iops),
                "RUSTFS_SCANNER_DISK_IO_BUDGET_BYTES_PER_SEC": "off"}
         with local_rustfs(options.binary, credentials, root, env) as port:
             endpoint = f"http://127.0.0.1:{port}"
             store.reconnect(endpoint)
-            exercise(options, store, endpoint, report, auth)
+            exercise(options, store, endpoint, report, auth, admin_endpoint=f"http://{management}")
 
 
 def run_remote(options, report):
@@ -287,6 +292,7 @@ def parse_args(argv=None):
     target = parser.add_mutually_exclusive_group(required=True)
     target.add_argument("--binary", type=Path, help="Boot an isolated single-drive server twice")
     target.add_argument("--endpoint", help="Dedicated empty test deployment with a delayed first scan")
+    parser.add_argument("--admin-endpoint", type=endpoint_url, help="Required management origin with --endpoint")
     parser.add_argument("--results", required=True, type=Path, help="New evidence directory")
     parser.add_argument("--scratch", type=Path, help="Parent of the disposable local volume")
     parser.add_argument("--workers", type=int, default=8)
@@ -299,6 +305,11 @@ def parse_args(argv=None):
     parser.add_argument("--iops", type=int, help="Local scanner IOPS cap")
     parser.add_argument("--require-reset", action="store_true", help="Require a smaller next-sweep partial sample")
     options = parser.parse_args(argv)
+    if options.endpoint:
+        if not options.admin_endpoint or options.admin_endpoint == endpoint_url(options.endpoint):
+            parser.error("supply --admin-endpoint separately from --endpoint")
+    elif options.admin_endpoint:
+        parser.error("--admin-endpoint requires --endpoint")
     large = options.case == "soak-million"
     options.count = 1_000_000 if large else 2048
     defaults = {"write_interval": 20 if large else 0.5, "poll_interval": 5 if large else 0.5,

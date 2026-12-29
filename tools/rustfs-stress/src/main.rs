@@ -76,6 +76,11 @@ async fn try_main() -> Result<ExitCode> {
 }
 
 async fn execute_suite(args: RunArgs, enforce_gate_exit: bool) -> Result<ExitCode> {
+    if args.cluster_mode != ClusterMode::External && !args.admin_endpoints.is_empty() {
+        return Err(anyhow!(
+            "--admin-endpoints requires --cluster-mode=external"
+        ));
+    }
     let mut profile = if let Some(cfg_path) = &args.config {
         StressProfileConfig::from_toml_file(cfg_path)?
     } else if args.profile == "release-gate" {
@@ -122,7 +127,7 @@ async fn execute_suite(args: RunArgs, enforce_gate_exit: bool) -> Result<ExitCod
     let mut local_cluster: Option<SpawnedLocalCluster> = None;
     let mut _orb_cluster: Option<OrbstackIsolatedCluster> = None;
 
-    let endpoints = match args.cluster_mode {
+    let (endpoints, admin_endpoints) = match args.cluster_mode {
         ClusterMode::SpawnLocal => {
             let bin = args.rustfs_bin.as_ref().ok_or_else(|| {
                 anyhow!(
@@ -147,7 +152,7 @@ async fn execute_suite(args: RunArgs, enforce_gate_exit: bool) -> Result<ExitCod
                 &log_dir,
             )
             .await?;
-            let eps = spawned.endpoints();
+            let eps = (spawned.endpoints(), spawned.admin_endpoints());
             local_cluster = Some(spawned);
             eps
         }
@@ -163,7 +168,7 @@ async fn execute_suite(args: RunArgs, enforce_gate_exit: bool) -> Result<ExitCod
                 Some(otlp_server.listen_addr.port()),
                 true,
             )?;
-            let eps = orb.endpoints().to_vec();
+            let eps = (orb.endpoints().to_vec(), orb.admin_endpoints().to_vec());
             _orb_cluster = Some(orb);
             eps
         }
@@ -173,7 +178,12 @@ async fn execute_suite(args: RunArgs, enforce_gate_exit: bool) -> Result<ExitCod
                     "--endpoints is required when --cluster-mode=external"
                 ));
             }
-            args.endpoints.clone()
+            if args.admin_endpoints.is_empty() {
+                eprintln!(
+                    "[rustfs-stress] No --admin-endpoints supplied. Admin snapshots disabled."
+                );
+            }
+            (args.endpoints, args.admin_endpoints)
         }
     };
 
@@ -187,7 +197,7 @@ async fn execute_suite(args: RunArgs, enforce_gate_exit: bool) -> Result<ExitCod
         Duration::from_secs(args.request_timeout_secs),
     )?;
 
-    let correlator = AdminDiagnosticsCorrelator::start(client.clone());
+    let correlator = AdminDiagnosticsCorrelator::start(client.clone(), &admin_endpoints)?;
     let mut scenario_results = Vec::new();
     let mut all_503_events = Vec::new();
 

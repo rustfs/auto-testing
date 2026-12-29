@@ -94,8 +94,12 @@ python3 "${ROOT}/scripts/validation_result.py" --case-id "${VALIDATION_CASE}" \
   --verdict RUNNING --cleanup-status PENDING
 
 ENDPOINT="${RUSTFS_API_ENDPOINT:-${ENDPOINT_SINGLE_SINGLE}}"
+if [[ -n "${RUSTFS_API_ENDPOINT:-}" && -z "${RUSTFS_ADMIN_ENDPOINT:-}" ]]; then
+  die "Set RUSTFS_ADMIN_ENDPOINT alongside RUSTFS_API_ENDPOINT"
+fi
+ADMIN_ENDPOINT="${RUSTFS_ADMIN_ENDPOINT:-http://rustfs-node1:9001}"
 provider_active=1
-python3 -B "${ROOT}/scripts/validation_oidc.py" setup --directory "${TEST_TMP}" --endpoint "${ENDPOINT}" \
+python3 -B "${ROOT}/scripts/validation_oidc.py" setup --directory "${TEST_TMP}" --admin-endpoint "${ADMIN_ENDPOINT}" \
   > "${evidence}/provider-setup.log" 2>&1 || {
     cat "${evidence}/provider-setup.log"; exit 1;
   }
@@ -110,7 +114,7 @@ environment_active=1
 binary_sha="$(ssh "${SSH_OPTS[@]}" "${SSH_USER}@${NODES[0]}" sha256sum /usr/bin/rustfs | awk '{print $1}')"
 [[ "${binary_sha}" =~ ^[0-9a-f]{64}$ ]] || die "installed RustFS binary SHA-256 unavailable"
 case_rc=0
-python3 -B "${ROOT}/scripts/validation_oidc.py" test --directory "${TEST_TMP}" --endpoint "${ENDPOINT}" \
+python3 -B "${ROOT}/scripts/validation_oidc.py" test --directory "${TEST_TMP}" --endpoint "${ENDPOINT}" --admin-endpoint "${ADMIN_ENDPOINT}" \
   > "${evidence}/test.log" 2>&1 || case_rc=$?
 cat "${evidence}/test.log"
 if ! jq -e '.cleanup == "PASS"' "${TEST_TMP}/validation-oidc-observations.json" >/dev/null 2>&1; then

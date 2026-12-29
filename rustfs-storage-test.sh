@@ -648,6 +648,8 @@ test_validation_ilm_case() {
     --endpoint "${ENDPOINT}" \
     --scanner-endpoint "http://rustfs-node1:9000" \
     --scanner-endpoint "http://rustfs-node2:9000" \
+    --admin-endpoint "http://rustfs-node1:9001" \
+    --admin-endpoint "http://rustfs-node2:9001" \
     --access-key "${ACCESS_KEY}" --secret-key "${SECRET_KEY}" \
     --run-id "${VALIDATION_CASE}-$(date +%s)-$$" \
     --evidence-dir "${harness_dir}" \

@@ -60,7 +60,7 @@ def unpublished_snapshot():
 
 
 def options(**changes):
-    value = dict(endpoints=["http://example.invalid:9000"], admin_endpoints=[],
+    value = dict(endpoints=["http://example.invalid:9000"], admin_endpoints=["http://example.invalid:9001"],
                  execution="combined", aws_bin="aws", region="us-east-1", request_timeout=1,
                  convergence_timeout=0.002, native_timeout=2, poll_interval=0.001,
                  objects=3, freshness_samples=2, load_seconds=0, helm_chart=None, kube_context=None)
@@ -139,9 +139,14 @@ class FakeClient:
             raise AssertionError(operation)
         return {}
 
-    def admin(self, path="/rustfs/admin/v3/datausageinfo", endpoint_index=0):
+    def admin(self, path="/rustfs/admin/v5/dataUsage?view=DETAIL", endpoint_index=0):
         if self.malformed:
             raise ProbeError("Admin returned invalid JSON")
+        if path == "/rustfs/admin/v5/scanner":
+            return {"etag": '"' + 'a' * 64 + '"'}
+        if path.startswith("/rustfs/admin/v5/operations/"):
+            assert path == "/rustfs/admin/v5/" + self.reset_done["name"]
+            return self.reset_done
         value = {"scanner_cycle": self.reset_next_cycle if self.reset_next_cycle is not None else self.serial,
                  "scanner_epoch": self.leader_epoch, "usage_snapshot_complete": True,
                  "usage_snapshot_converged": not self.pending, "buckets_usage": {}}
@@ -159,7 +164,14 @@ class FakeClient:
         if self.malformed:
             raise ProbeError("Admin returned invalid JSON")
         payload = json.loads(body)
-        assert path == "/rustfs/admin/v3/scanner/usage-state/reset" and payload == {"mode": "full-rebuild"}
+        assert path == "/rustfs/admin/v5/scanner:resetUsage"
+        assert payload["etag"] == '"' + 'a' * 64 + '"' and payload["reason"]
+        if payload["validateOnly"] is True:
+            self.preview_id = payload["requestId"]
+            return {"done": True, "name": "operations/scanner-preview-" + self.preview_id,
+                    "metadata": {"target": "scanner", "state": "SUCCEEDED", "validateOnly": True},
+                    "response": {"state": "VALIDATED"}}
+        assert payload["validateOnly"] is False and payload["requestId"] == self.preview_id
         self.reset_requests.append((path, payload))
         previous_cycle = self.reset_next_cycle if self.reset_next_cycle is not None else self.serial
         self.leader_epoch += 1
@@ -167,8 +179,11 @@ class FakeClient:
         value = {"status": "reset", "mode": "full-rebuild", "usage_state": "bootstrap-pending",
                  "leader_epoch": self.leader_epoch, "next_cycle": self.reset_next_cycle,
                  "reset_paths": ["buckets/.usage.v2.json"]}
+        self.reset_done = {"done": True, "name": "operations/scanner-reset-" + self.preview_id,
+                           "metadata": {"target": "scanner", "state": "SUCCEEDED"},
+                           "response": {"state": "COMPLETED", "reset": value}}
         self.last_evidence = self.evidence.save("fake-admin-post", {"path": path, "body": payload, "response": value})
-        return value
+        return self.reset_done
 
 
 class ValueContractTests(unittest.TestCase):
@@ -257,6 +272,15 @@ class ValueContractTests(unittest.TestCase):
                 endpoint_url(bad)
         self.assertEqual(endpoint_url("https://host:9001/"), "https://host:9001")
 
+    def test_admin_and_s3_cannot_share_an_origin(self):
+        for data, admin in (("http://LOCALHOST:9000/", "http://localhost:9000"),
+                            ("http://localhost", "http://localhost:80"),
+                            ("https://[::1]:443", "https://[::1]")):
+            with self.subTest(data=data), self.assertRaisesRegex(ProbeError, "separate from S3"):
+                client = Client([data], [admin], None, environment={
+                    "RUSTFS_ACCESS_KEY": "unit-access", "RUSTFS_SECRET_KEY": "unit-secret"})
+                client.admin()
+
     def test_usage_state_rejects_non_string_json_values(self):
         for state in ([], {}, 1, True):
             with self.subTest(state=state), self.assertRaisesRegex(ProbeError, "usage_value_state") as error:
@@ -266,8 +290,8 @@ class ValueContractTests(unittest.TestCase):
     def test_signed_admin_requests_canonicalize_path_and_query_separately(self):
         self.assertEqual(canonical_sigv4_target("/rustfs/admin/v3/datausageinfo?view=snapshot&a=2&a=1"),
                          ("/rustfs/admin/v3/datausageinfo", "a=1&a=2&view=snapshot"))
-        self.assertEqual(canonical_sigv4_target("/rustfs/admin/v3/datausageinfo"),
-                         ("/rustfs/admin/v3/datausageinfo", ""))
+        self.assertEqual(canonical_sigv4_target("/rustfs/admin/v5/dataUsage?view=DETAIL"),
+                         ("/rustfs/admin/v5/dataUsage", "view=DETAIL"))
         captured = {}
         class Response:
             code = 200
@@ -283,7 +307,7 @@ class ValueContractTests(unittest.TestCase):
             captured["headers"] = {key.lower(): value for key, value in req.header_items()}
             return Response()
         with tempfile.TemporaryDirectory() as directory:
-            client = Client(["http://example.invalid"], [], Evidence(directory), environment={
+            client = Client(["http://data.invalid"], ["http://example.invalid"], Evidence(directory), environment={
                 "RUSTFS_ACCESS_KEY": "unit-access", "RUSTFS_SECRET_KEY": "unit-secret"})
             target = "/rustfs/admin/v3/datausageinfo?view=snapshot&a=2&a=1"
             with patch.object(client.http, "open", side_effect=fake_open):
@@ -332,7 +356,7 @@ class ValueContractTests(unittest.TestCase):
             server.destination = "http://127.0.0.1/unused"
         origin = f"http://127.0.0.1:{servers[0].server_port}"
         with tempfile.TemporaryDirectory() as directory:
-            client = Client([origin], [], Evidence(directory), environment={
+            client = Client(["http://data.invalid"], [origin], Evidence(directory), environment={
                 "RUSTFS_ACCESS_KEY": "unit-access", "RUSTFS_SECRET_KEY": "unit-secret", "AWS_SESSION_TOKEN": "unit-token"})
             for status in (301, 302, 303, 307, 308):
                 for destination in (origin + "/unexpected", f"http://127.0.0.1:{servers[1].server_port}/unexpected"):
@@ -342,9 +366,9 @@ class ValueContractTests(unittest.TestCase):
                         with self.assertRaisesRegex(ProbeError, f"HTTP {status}") as error:
                             client.admin()
                         self.assertEqual(error.exception.verdict, "FAIL")
-                        self.assertEqual(received, [(servers[0].server_port, "/rustfs/admin/v3/datausageinfo")])
+                        self.assertEqual(received, [(servers[0].server_port, "/rustfs/admin/v5/dataUsage?view=DETAIL")])
                         record = json.loads((Path(directory) / client.last_evidence).read_text())
-                        self.assertEqual((record["status"], record["url"]), (status, origin + "/rustfs/admin/v3/datausageinfo"))
+                        self.assertEqual((record["status"], record["url"]), (status, origin + "/rustfs/admin/v5/dataUsage?view=DETAIL"))
 
     def test_signed_admin_post_includes_body_hash_and_content_type(self):
         captured = {}
@@ -364,10 +388,10 @@ class ValueContractTests(unittest.TestCase):
             captured["headers"] = {key.lower(): value for key, value in req.header_items()}
             return Response()
         with tempfile.TemporaryDirectory() as directory:
-            client = Client(["http://example.invalid"], [], Evidence(directory), environment={
+            client = Client(["http://data.invalid"], ["http://example.invalid"], Evidence(directory), environment={
                 "RUSTFS_ACCESS_KEY": "unit-access", "RUSTFS_SECRET_KEY": "unit-secret"})
-            body = b'{"mode":"full-rebuild"}'
-            target = "/rustfs/admin/v3/scanner/usage-state/reset"
+            body = b'{"validateOnly":true}'
+            target = "/rustfs/admin/v5/scanner:resetUsage"
             with patch.object(client.http, "open", side_effect=fake_open):
                 self.assertEqual(client.admin_post(target, body), {"status": "reset"})
             self.assertEqual((captured["method"], captured["data"], captured["url"]),
@@ -378,7 +402,7 @@ class ValueContractTests(unittest.TestCase):
             day = stamp[:8]
             payload = hashlib.sha256(body).hexdigest()
             signed = "content-type;host;x-amz-content-sha256;x-amz-date"
-            canonical = ("POST\n" + target + "\n\n"
+            canonical = ("POST\n/rustfs/admin/v5/scanner%3AresetUsage\n\n"
                          f"content-type:{headers['content-type']}\n"
                          f"host:{headers['host']}\n"
                          f"x-amz-content-sha256:{payload}\n"
@@ -501,11 +525,11 @@ class RunnerTests(unittest.TestCase):
 
     @staticmethod
     def snapshot_estimate_client(snapshot_value, account_value, paths):
-        def admin(path="/rustfs/admin/v3/datausageinfo", endpoint_index=0):
+        def admin(path="/rustfs/admin/v5/dataUsage?view=DETAIL", endpoint_index=0):
             paths.append(path)
-            if path == "/rustfs/admin/v3/datausageinfo?view=snapshot":
+            if path == "/rustfs/admin/v5/dataUsage?view=DETAIL":
                 return copy.deepcopy(snapshot_value)
-            if path == "/rustfs/admin/v3/accountinfo?view=snapshot":
+            if path == "/rustfs/admin/v5/account/usage?view=DETAIL":
                 return copy.deepcopy(account_value)
             raise AssertionError(path)
         return SimpleNamespace(admin=admin)
@@ -537,8 +561,8 @@ class RunnerTests(unittest.TestCase):
         self.assertEqual(result["row"]["state"], "carried")
         self.assertEqual(result["row"]["count"], 10)
         self.assertEqual(result["account_progress"]["stage"], "completed")
-        self.assertEqual(paths, ["/rustfs/admin/v3/datausageinfo?view=snapshot",
-                                 "/rustfs/admin/v3/accountinfo?view=snapshot"])
+        self.assertEqual(paths, ["/rustfs/admin/v5/dataUsage?view=DETAIL",
+                                 "/rustfs/admin/v5/account/usage?view=DETAIL"])
 
     def test_snapshot_estimate_requires_completed_consistent_account_progress(self):
         cases = {
@@ -604,8 +628,8 @@ class RunnerTests(unittest.TestCase):
         probe = PublicProbe(self.snapshot_estimate_client(snapshot_value, account_value, paths),
                             Mock(), Mock(), options())
         self.assertIsNone(probe.snapshot_estimate("bucket"))
-        self.assertEqual(paths, ["/rustfs/admin/v3/datausageinfo?view=snapshot",
-                                 "/rustfs/admin/v3/accountinfo?view=snapshot"])
+        self.assertEqual(paths, ["/rustfs/admin/v5/dataUsage?view=DETAIL",
+                                 "/rustfs/admin/v5/account/usage?view=DETAIL"])
 
         cases = {
             "certified_transition_same_certificate": lambda s, a: a["buckets"][0].update(
@@ -645,8 +669,8 @@ class RunnerTests(unittest.TestCase):
         probe = PublicProbe(self.snapshot_estimate_client(snapshot_value, account_value, paths),
                             Mock(), Mock(), options())
         self.assertIsNone(probe.snapshot_estimate("bucket"))
-        self.assertEqual(paths, ["/rustfs/admin/v3/datausageinfo?view=snapshot",
-                                 "/rustfs/admin/v3/accountinfo?view=snapshot"])
+        self.assertEqual(paths, ["/rustfs/admin/v5/dataUsage?view=DETAIL",
+                                 "/rustfs/admin/v5/account/usage?view=DETAIL"])
         snapshot_value, account_value = self.snapshot_estimate_payloads()
         account_value["buckets"][0].pop("scan_progress")
         probe = PublicProbe(self.snapshot_estimate_client(snapshot_value, account_value, []),
@@ -683,7 +707,7 @@ class RunnerTests(unittest.TestCase):
                 probe = PublicProbe(self.snapshot_estimate_client(value, account_value, paths),
                                     Mock(), Mock(), options())
                 self.assertIsNone(probe.snapshot_estimate("bucket"))
-                self.assertEqual(paths, ["/rustfs/admin/v3/datausageinfo?view=snapshot"])
+                self.assertEqual(paths, ["/rustfs/admin/v5/dataUsage?view=DETAIL"])
 
     def test_freshness_requires_a_separate_snapshot_estimate(self):
         fixture = Mock()
@@ -801,9 +825,17 @@ class RunnerTests(unittest.TestCase):
         self.assertEqual(result["verdict"], "BLOCKED")
         self.assertIn("Multiple explicit", result["reason"])
 
+    def test_public_probe_blocks_missing_or_shared_management_listener_before_s3(self):
+        for endpoints in ([], ["http://example.invalid:9000"]):
+            with self.subTest(endpoints=endpoints):
+                result = self.run_case(CASES[6], admin_endpoints=endpoints)
+                self.assertEqual(result["assertions"][0]["status"], "BLOCKED", result)
+                self.assertIn("--admin-endpoint", result["reason"])
+                self.assertFalse(list(self.directory.rglob("*-fake-s3.json")))
+
     def test_minimum_fixture_still_writes_through_every_endpoint(self):
         endpoints = [f"http://endpoint-{index}.invalid:9000" for index in range(3)]
-        result = self.run_case(CASES[6], endpoints=endpoints, admin_endpoints=endpoints, objects=2)
+        result = self.run_case(CASES[6], endpoints=endpoints, admin_endpoints=[e.replace(":9000", ":9001") for e in endpoints], objects=2)
         self.assertEqual(result["assertions"][0]["status"], "PASS", result)
         directory = self.directory / "evidence" / CASES[6].id
         acknowledged = [json.loads(line) for line in (directory / "acknowledged-requests.jsonl").read_text().splitlines()]
@@ -884,7 +916,7 @@ class RunnerTests(unittest.TestCase):
                 return value
             client.s3 = divergent
         endpoints = ["http://first.invalid:9000", "http://second.invalid:9000"]
-        result = self.run_case(CASES[6], configure=configure, endpoints=endpoints, admin_endpoints=endpoints)
+        result = self.run_case(CASES[6], configure=configure, endpoints=endpoints, admin_endpoints=[e.replace(":9000", ":9001") for e in endpoints])
         self.assertEqual(result["assertions"][0]["status"], "FAIL", result)
         self.assertIn("Independent S3 inventory", result["reason"])
         self.assertEqual(result["cleanup_status"], "PASS")
@@ -1036,14 +1068,14 @@ class RunnerTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as directory:
             environment = {"RUSTFS_ACCESS_KEY": "unit-access", "RUSTFS_SECRET_KEY": "unit-secret",
                            "HTTPS_PROXY": "http://proxy.invalid", "http_proxy": "http://proxy.invalid"}
-            client = Client(["http://example.invalid"], [], Evidence(directory), environment=environment)
+            client = Client(["http://data.invalid"], ["http://example.invalid"], Evidence(directory), environment=environment)
             self.assertNotIn("HTTPS_PROXY", client.environment)
             self.assertNotIn("http_proxy", client.environment)
             self.assertEqual(client.environment["NO_PROXY"], "*")
 
     def test_failed_request_retains_service_code_without_credentials(self):
         with tempfile.TemporaryDirectory() as directory:
-            client = Client(["http://example.invalid"], [], Evidence(directory), environment={
+            client = Client(["http://data.invalid"], ["http://example.invalid"], Evidence(directory), environment={
                 "RUSTFS_ACCESS_KEY": "unit-access-secret", "RUSTFS_SECRET_KEY": "unit-signing-secret"})
             response = {"command": ["aws"], "exit_code": 1, "timed_out": False, "duration_seconds": 1,
                         "stdout": "", "stderr": "An error occurred (ServiceUnavailable): unit-signing-secret unit-access-secret"}
@@ -1057,7 +1089,7 @@ class RunnerTests(unittest.TestCase):
 
     def test_admin_timeout_is_infra_error_and_retains_evidence(self):
         with tempfile.TemporaryDirectory() as directory:
-            client = Client(["http://example.invalid"], [], Evidence(directory), environment={
+            client = Client(["http://data.invalid"], ["http://example.invalid"], Evidence(directory), environment={
                 "RUSTFS_ACCESS_KEY": "unit-access", "RUSTFS_SECRET_KEY": "unit-secret"})
             with patch.object(client.http, "open", side_effect=TimeoutError("socket deadline")), self.assertRaises(ProbeError) as error:
                 client.admin()
@@ -1089,7 +1121,10 @@ class RunnerTests(unittest.TestCase):
             def configure(client, mutation=mutation):
                 original_post = client.admin_post
                 def admin_post(path, body, endpoint_index=0):
-                    value = original_post(path, body, endpoint_index)
+                    result = original_post(path, body, endpoint_index)
+                    if json.loads(body)["validateOnly"]:
+                        return result
+                    value = result["response"]["reset"]
                     if mutation == "status":
                         value["status"] = "accepted"
                     elif mutation == "leader":
@@ -1103,12 +1138,58 @@ class RunnerTests(unittest.TestCase):
                     elif mutation == "adopt":
                         client.leader_epoch = 1
                         client.reset_next_cycle = 1
-                    return value
+                    return result
                 client.admin_post = admin_post
             with self.subTest(mutation=mutation):
                 failed = self.run_case(case, configure=configure, convergence_timeout=0.2)
                 self.assertEqual(failed["assertions"][0]["status"], "FAIL", failed)
                 self.assertIn(expected, failed["reason"])
+
+    def test_usage_25_never_commits_an_inconsistent_preview(self):
+        case, = select_cases("USAGE-25")
+        for issue in ("error", "state", "target"):
+            def configure(client, issue=issue):
+                original = client.admin_post
+                def submit(path, body, endpoint_index=0):
+                    result = original(path, body, endpoint_index)
+                    if issue == "error":
+                        result["error"] = {"code": 14}
+                    else:
+                        result["metadata"][issue] = "FAILED"
+                    return result
+                client.admin_post = submit
+            with self.subTest(issue=issue):
+                result = self.run_case(case, configure=configure, convergence_timeout=0.2)
+                self.assertEqual(result["assertions"][0]["status"], "FAIL", result)
+                self.assertIn("preview did not validate", result["reason"])
+                self.assertEqual(self.client.reset_requests, [])
+
+    def test_usage_25_recovers_from_lost_commit_by_polling_without_repeating_it(self):
+        from scripts.validation_scanner_usage.client import MissingAdminResponse
+        case, = select_cases("USAGE-25")
+        def configure(client):
+            original_post, original_admin = client.admin_post, client.admin
+            client.reset_reads = []
+            def submit(path, body, endpoint_index=0):
+                result = original_post(path, body, endpoint_index)
+                if not json.loads(body)["validateOnly"]:
+                    raise MissingAdminResponse("truncated")
+                return result
+            def read(path="/rustfs/admin/v5/dataUsage?view=DETAIL", endpoint_index=0):
+                result = original_admin(path, endpoint_index)
+                if "/operations/" in path:
+                    client.reset_reads.append(path)
+                    if len(client.reset_reads) == 1:
+                        raise MissingAdminResponse("not yet admitted")
+                    if len(client.reset_reads) == 2:
+                        return {"done": False, "name": result["name"],
+                                "metadata": {"target": "scanner", "state": "RUNNING"}}
+                return result
+            client.admin_post, client.admin = submit, read
+        result = self.run_case(case, configure=configure, convergence_timeout=0.5)
+        self.assertEqual(result["assertions"][0]["status"], "PASS", result)
+        self.assertEqual(len(self.client.reset_requests), 1)
+        self.assertEqual(self.client.reset_reads, ["/rustfs/admin/v5/" + self.client.reset_done["name"]] * 3)
 
     def test_usage_25_reset_recovery_ignores_stale_cache_and_unpublished_polls(self):
         case, = select_cases("USAGE-25")
@@ -1120,7 +1201,7 @@ class RunnerTests(unittest.TestCase):
                 value = original_post(path, body, endpoint_index)
                 state["posts"] += 1
                 return value
-            def admin(path="/rustfs/admin/v3/datausageinfo", endpoint_index=0):
+            def admin(path="/rustfs/admin/v5/dataUsage?view=DETAIL", endpoint_index=0):
                 if state["posts"] == 0:
                     return original_admin(path, endpoint_index=endpoint_index)
                 state["polls"] += 1

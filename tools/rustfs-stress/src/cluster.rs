@@ -20,6 +20,7 @@ pub struct SpawnedLocalCluster {
 
 struct LocalNodeSlot {
     address: String,
+    admin_address: String,
     node_dir: PathBuf,
     log_path: PathBuf,
     child: Option<Child>,
@@ -51,9 +52,17 @@ impl SpawnedLocalCluster {
         let mut nodes = Vec::with_capacity(node_count);
         let mut all_volume_urls = Vec::with_capacity(node_count * drives_per_node);
 
+        // Hold all listeners until the complete node map is allocated so
+        // neither a peer nor a management listener can reuse an S3 port.
+        let mut reservations = Vec::with_capacity(node_count * 2);
+        let mut reserve = || -> Result<String> {
+            let listener = TcpListener::bind("127.0.0.1:0")?;
+            let address = listener.local_addr()?.to_string();
+            reservations.push(listener);
+            Ok(address)
+        };
         for n in 0..node_count {
-            let port = pick_unused_port()?;
-            let address = format!("127.0.0.1:{port}");
+            let address = reserve()?;
             let node_dir = temp_dir.path().join(format!("node{n}"));
             std::fs::create_dir_all(&node_dir)?;
             for d in 0..drives_per_node {
@@ -69,6 +78,7 @@ impl SpawnedLocalCluster {
             let log_path = log_dir.join(format!("rustfs-node{n}.log"));
             nodes.push(LocalNodeSlot {
                 address,
+                admin_address: reserve()?,
                 node_dir,
                 log_path,
                 child: None,
@@ -87,6 +97,7 @@ impl SpawnedLocalCluster {
             nodes,
         };
 
+        drop(reservations);
         for idx in 0..node_count {
             cluster.spawn_node_process(idx)?;
         }
@@ -102,6 +113,14 @@ impl SpawnedLocalCluster {
         self.nodes
             .iter()
             .map(|n| format!("http://{}", n.address))
+            .collect()
+    }
+
+    /// Admin V5 origins in the same order as the S3 endpoints, stable across restarts.
+    pub fn admin_endpoints(&self) -> Vec<String> {
+        self.nodes
+            .iter()
+            .map(|n| format!("http://{}", n.admin_address))
             .collect()
     }
 
@@ -143,7 +162,6 @@ impl SpawnedLocalCluster {
             .join(format!("node{node_idx}-obs"));
         let _ = std::fs::create_dir_all(&node_obs_log_dir);
         cmd.env("RUSTFS_VOLUMES", &self.volumes_arg)
-            .env("RUSTFS_ADDRESS", &slot.address)
             .env("RUSTFS_ACCESS_KEY", &self.access_key)
             .env("RUSTFS_SECRET_KEY", &self.secret_key)
             .env(
@@ -169,7 +187,10 @@ impl SpawnedLocalCluster {
             cmd.env(k, v);
         }
 
-        cmd.current_dir(&slot.node_dir)
+        cmd.env("RUSTFS_ADDRESS", &slot.address)
+            .env("RUSTFS_CONSOLE_ADDRESS", &slot.admin_address)
+            .env("RUSTFS_ADMIN_LEGACY_ON_S3", "false")
+            .current_dir(&slot.node_dir)
             .stdout(Stdio::from(stdout_file))
             .stderr(Stdio::from(stderr_file));
 
@@ -255,6 +276,7 @@ impl Drop for SpawnedLocalCluster {
 pub struct OrbstackIsolatedCluster {
     vm_names: Vec<String>,
     endpoints: Vec<String>,
+    admin_endpoints: Vec<String>,
     ephemeral_cleanup: bool,
 }
 
@@ -336,6 +358,8 @@ chmod +x /usr/local/bin/rustfs
 {otlp_env}
 RUSTFS_VOLUMES="{volumes_arg}" \
 RUSTFS_ADDRESS="0.0.0.0:9000" \
+RUSTFS_CONSOLE_ADDRESS="0.0.0.0:9001" \
+RUSTFS_ADMIN_LEGACY_ON_S3="false" \
 RUSTFS_ACCESS_KEY="{access_key}" \
 RUSTFS_SECRET_KEY="{secret_key}" \
 RUSTFS_RPC_SECRET="rustfs-stress-internode-rpc-secret-2026" \
@@ -355,19 +379,23 @@ nohup /usr/local/bin/rustfs >/var/log/rustfs-stress.log 2>&1 &
             }
         }
 
-        let endpoints = ips
-            .into_iter()
-            .map(|ip| format!("http://{ip}:9000"))
-            .collect();
+        let endpoints = ips.iter().map(|ip| format!("http://{ip}:9000")).collect();
+        let admin_endpoints = ips.iter().map(|ip| format!("http://{ip}:9001")).collect();
         Ok(Self {
             vm_names,
             endpoints,
+            admin_endpoints,
             ephemeral_cleanup,
         })
     }
 
     pub fn endpoints(&self) -> &[String] {
         &self.endpoints
+    }
+
+    /// Admin V5 origins of the managed VMs in S3 endpoint order.
+    pub fn admin_endpoints(&self) -> &[String] {
+        &self.admin_endpoints
     }
 }
 
@@ -379,11 +407,6 @@ impl Drop for OrbstackIsolatedCluster {
             }
         }
     }
-}
-
-fn pick_unused_port() -> Result<u16> {
-    let listener = TcpListener::bind("127.0.0.1:0")?;
-    Ok(listener.local_addr()?.port())
 }
 
 #[cfg(test)]

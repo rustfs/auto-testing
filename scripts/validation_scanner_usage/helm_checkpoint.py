@@ -64,7 +64,7 @@ def run(options, provenance, evidence, cleanup):
         if binary != provenance["binary_sha256"]:
             raise ProbeError("The running RustFS binary differs from the candidate manifest")
         request = ('exec curl --noproxy "*" -fsS --max-time 10 --aws-sigv4 aws:amz:us-east-1:s3 '
-                   '--user "$RUSTFS_ACCESS_KEY:$RUSTFS_SECRET_KEY" http://127.0.0.1:9000/rustfs/admin/v3/datausageinfo')
+                   '--user "$RUSTFS_ACCESS_KEY:$RUSTFS_SECRET_KEY" "http://127.0.0.1:9001/rustfs/admin/v5/dataUsage?view=DETAIL"')
         deadline = time.monotonic() + options.convergence_timeout
         while True:
             snapshot = json.loads(command([*execute, "sh", "-ec", request]))

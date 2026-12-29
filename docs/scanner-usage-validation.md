@@ -37,7 +37,7 @@ export RUSTFS_ACCESS_KEY='your-test-access-key'
 export RUSTFS_SECRET_KEY='your-test-secret-key'
 bash rustfs-scanner-usage-test.sh \
   --endpoint http://test-node:9000 \
-  --admin-endpoint http://test-node:9000 \
+  --admin-endpoint http://test-node:9001 \
   --candidate-manifest /path/to/deployed-candidate.json \
   --artifacts-dir /path/to/new-usage-results \
   --cases blackbox
@@ -59,7 +59,7 @@ assertions; successful public probes alone leave their overall verdict
 separately. Endpoint count is never treated as physical set/source count.
 
 The C1 metadata adapter recognizes the existing
-`GET /rustfs/admin/v3/datausageinfo` endpoint and these optional bucket fields:
+`GET /rustfs/admin/v5/dataUsage?view=DETAIL` endpoint and these optional bucket fields:
 
 - `usage_value_state`: `certified`, `carried`, or `observed`.
 - `usage_certification`: null or `{epoch, cycle, certified_at}`;
@@ -117,7 +117,7 @@ Run `--cases USAGE-11` with the candidate and native manifests. A single PR buil
 
 ## Usage reset recovery (USAGE-25)
 
-USAGE-25 combines a public reset recovery probe with a candidate-native assertion. The public probe creates and seeds its own bucket, waits for exact certified usage, then needs Admin credentials allowed to `POST /rustfs/admin/v3/scanner/usage-state/reset` with `{"mode":"full-rebuild"}`. It requires the reset response to report `status=reset`, `mode=full-rebuild`, `usage_state=bootstrap-pending`, a `leader_epoch` above the previously published scanner epoch, a `next_cycle` above the previously published cycle, and only scanner usage-state reset paths including the primary `buckets/.usage.v2.json` slot. It then waits for the scanner to publish converged usage with `scanner_epoch >= leader_epoch` and `scanner_cycle >= next_cycle`, matching the independent S3 inventory. Because the reset applies to the whole deployment's scanner usage state, schedule this public probe only on an isolated validation deployment.
+USAGE-25 combines a public reset recovery probe with a candidate-native assertion. The public probe creates and seeds its own bucket, waits for exact certified usage, then reads a fresh scanner etag. It previews `POST /rustfs/admin/v5/scanner:resetUsage` and submits the rebuild once with the same request ID and `validateOnly=false`. If the commit response is lost, the probe reads only the corresponding reset operation. It requires the completed operation’s `response.reset` to report `status=reset`, `mode=full-rebuild`, `usage_state=bootstrap-pending`, a `leader_epoch` above the previously published scanner epoch, a `next_cycle` above the previously published cycle, and only scanner usage-state reset paths including the primary `buckets/.usage.v2.json` slot. It then waits for the scanner to publish converged usage with `scanner_epoch >= leader_epoch` and `scanner_cycle >= next_cycle`, matching the independent S3 inventory. Because the reset applies to the whole deployment's scanner usage state, schedule this public probe only on an isolated validation deployment.
 
 The native assertion binds `USAGE-25-A02` to the exact libtest symbol `scanner::tests::scanner_usage_state_reset_supersedes_bootstrap_marker_below_a_persisted_backup` in `rustfs-scanner`. That test seeds a stale bootstrap-pending primary marker at epoch E with a persisted backup at epoch >= E, calls the full-rebuild reset, and requires a fenced epoch above the backup, a `bootstrap-pending` primary marker at that epoch, removal of the backup slot, and a clean bootstrap-pending startup load. Its `usage_assertion` evidence carries the per-epoch reset results and must declare `USAGE-25-A02` in the native manifest.
 
@@ -244,7 +244,7 @@ No test in this suite promises ten-minute convergence for arbitrary data size.
 
 ### USAGE-18 OTLP projection regression
 
-Run the candidate on a disposable single-node Docker volume, with one OpenTelemetry Collector receiving OTLP/HTTP and exporting Prometheus samples. Seed a quiet bucket and a versioning-suspended bucket with keys across several prefixes. Keep writing and deleting keys in the suspended bucket until `GET /rustfs/admin/v3/datausageinfo` returns a projected snapshot with measurements for both buckets, at least one pending bucket, and convergence false. Stop the workload once the scanner has published a complete bucket observation. Restart RustFS on the same volume with a startup delay such as `RUSTFS_SCANNER_START_DELAY_SECS=90` to clear request-path memory accounting and keep the published view stable. Collect two copies of the Admin response around a fresh Collector scrape before the next scan replaces the projection.
+Run the candidate on a disposable single-node Docker volume, with one OpenTelemetry Collector receiving OTLP/HTTP and exporting Prometheus samples. Seed a quiet bucket and a versioning-suspended bucket with keys across several prefixes. Keep writing and deleting keys in the suspended bucket until `GET /rustfs/admin/v5/dataUsage?view=DETAIL` returns a projected snapshot with measurements for both buckets, at least one pending bucket, and convergence false. Stop the workload once the scanner has published a complete bucket observation. Restart RustFS on the same volume with a startup delay such as `RUSTFS_SCANNER_START_DELAY_SECS=90` to clear request-path memory accounting and keep the published view stable. Collect two copies of the Admin response around a fresh Collector scrape before the next scan replaces the projection.
 
 ```bash
 ./rustfs-scanner-usage-test.sh --verify-otlp-projection admin-before.json collector.prom admin-after.json
@@ -268,7 +268,7 @@ The canonical four-argument runner supports these IDs:
 
 ```bash
 export RUSTFS_USAGE_ENDPOINT=http://test-node:9000
-export RUSTFS_USAGE_ADMIN_ENDPOINT=http://test-node:9000
+export RUSTFS_USAGE_ADMIN_ENDPOINT=http://test-node:9001
 bash scripts/run_validation_case.sh \
   scanner.usage-01-static-accounting \
   /path/to/deployed-candidate.json \
@@ -323,7 +323,7 @@ and timing observation as evidence under the selected case directory.
 
 The existing freshness probe starts with a measured bucket. This standalone regression starts with **no certificate**, then adds new keys until at least two complete publications have left the same bucket pending. It compares the authenticated snapshot routes the scanner and Console use. The browser check covers rendering separately.
 
-The new candidate contract is additive. Each eligible AccountInfo bucket row includes `observed_usage` with `objects`, `size` in bytes and `completed_at` in Unix milliseconds, projected from the verified `datausageinfo?view=snapshot` observation. The wire clock there is a Rust SystemTime, converted to milliseconds here. Preserve `initial_scan` and `scan_progress` for diagnostics. The estimate cannot populate measured counters, obtain a certificate, clear dirty work or enter measured totals. Console should show measured usage first, then a clearly labelled estimate, then initial progress. RustFS 1.1.0 is expected to **fail** these candidate checks.
+The new candidate contract is additive. Each eligible `GET /rustfs/admin/v5/account/usage?view=DETAIL` bucket row includes `observed_usage` with `objects`, `size` in bytes and `completed_at` in Unix milliseconds, projected from the verified `datausageinfo?view=snapshot` observation. The wire clock there is a Rust SystemTime, converted to milliseconds here. Preserve `initial_scan` and `scan_progress` for diagnostics. The estimate cannot populate measured counters, obtain a certificate, clear dirty work or enter measured totals. Console should show measured usage first, then a clearly labelled estimate, then initial progress. RustFS 1.1.0 is expected to **fail** these candidate checks.
 
 ### Offline and single-drive checks
 
@@ -391,7 +391,7 @@ The soak seeds exactly 1,000,000 hot keys, appends one new key about every 20 s,
 
 ### Existing isolated deployment
 
-Replace `--binary` and `--scratch` with `--endpoint "$S3_ORIGIN"` for a dedicated lab deployment serving the Admin API at the same origin. Set `RUSTFS_ACCESS_KEY` and `RUSTFS_SECRET_KEY` for that deployment. Configure scanner startup externally so the first sweep begins after seeding, with writes already in flight. The runner never resets or restarts this deployment. An already measured hot bucket blocks coverage. Use a fresh fixture and adjust timing.
+Replace `--binary` and `--scratch` with `--endpoint "$S3_ORIGIN" --admin-endpoint "$ADMIN_ORIGIN"` for a dedicated lab deployment with separate data and management listeners. Set `RUSTFS_ACCESS_KEY` and `RUSTFS_SECRET_KEY` for that deployment. Configure scanner startup externally so the first sweep begins after seeding, with writes already in flight. The runner never resets or restarts this deployment. An already measured hot bucket blocks coverage. Use a fresh fixture and adjust timing.
 
 Each invocation writes a filtered `samples.jsonl` and `result.json`. Inspect the verdict, distinct cycles, first mismatch, smaller live progress, quiet certificate and cleanup separately. For remote runs, `owned-buckets.json` lists pending create receipts and confirmed buckets. Cleanup is limited to acknowledged buckets and the random test prefix. Investigate interrupted cleanup or unconfirmed creates before reusing a host. Local runs remove the entire private temporary directory after server shutdown.
 

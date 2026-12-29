@@ -613,29 +613,70 @@ impl ZeroRetryS3Client {
         )
         .await
     }
+}
 
-    pub async fn admin_get_json(
+/// A separate connection pool prevents admin reads from using a workload target.
+pub(crate) struct AdminClient(ZeroRetryS3Client);
+
+impl AdminClient {
+    pub(crate) fn new(data: &ZeroRetryS3Client, origins: &[String]) -> Result<Option<Self>> {
+        if origins.is_empty() {
+            return Ok(None);
+        }
+        anyhow::ensure!(
+            origins.len() == data.endpoints.len(),
+            "supply one --admin-endpoints origin per S3 endpoint"
+        );
+        let mut endpoints = Vec::with_capacity(origins.len());
+        for raw in origins {
+            // The stress tool uses Hyper's plain HTTP connector. Never strip
+            // credentials, paths, or a TLS requirement to make an origin work.
+            let target = url::Url::parse(raw).context("invalid Admin V5 origin")?;
+            anyhow::ensure!(
+                raw.strip_suffix('/')
+                    .unwrap_or(raw)
+                    .strip_prefix("http://")
+                    .is_some_and(|host| !host.contains(['/', '\\', '@', '?', '#'])
+                        && !host.contains(char::is_whitespace))
+                    && target.port() != Some(0),
+                "Admin V5 requires a plain HTTP origin without userinfo, path, query or fragment"
+            );
+            let origin = target.origin().ascii_serialization();
+            anyhow::ensure!(
+                !data.endpoints.iter().any(|ep| ep.host_authority
+                    == target[url::Position::BeforeHost..url::Position::BeforePath]),
+                "Admin V5 origin must be separate from all S3 endpoints"
+            );
+            endpoints.push(origin);
+        }
+        Ok(Some(Self(ZeroRetryS3Client::new(
+            &endpoints,
+            data.signer.clone(),
+            HttpProtocolMode::Http1,
+            false,
+            data.request_timeout,
+        )?)))
+    }
+
+    pub(crate) async fn get_json(
         &self,
         endpoint_idx: usize,
-        path_and_query: &str,
+        resource: &str,
     ) -> Result<serde_json::Value> {
         let resp = self
+            .0
             .send_signed(
                 "AdminDiagnostic",
                 Method::GET,
-                path_and_query,
+                &format!("/rustfs/admin/v5/{resource}"),
                 HeaderMap::new(),
                 Bytes::new(),
                 None,
                 Some(endpoint_idx),
             )
             .await?;
-        if !resp.status.is_success() {
-            return Err(anyhow!(
-                "Admin GET {path_and_query} returned {}: {}",
-                resp.status,
-                String::from_utf8_lossy(&resp.body)
-            ));
+        if resp.status != StatusCode::OK {
+            return Err(anyhow!("Admin V5 GET {resource} returned {}", resp.status));
         }
         let val = serde_json::from_slice(&resp.body)?;
         Ok(val)

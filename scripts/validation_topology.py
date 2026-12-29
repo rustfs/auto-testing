@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 from pathlib import Path
 import re
 import sys
@@ -100,22 +101,29 @@ def verify_observation(root, case_id, profile, digest):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--endpoint", required=True)
+    parser.add_argument("--admin-endpoint", default=os.environ.get("RUSTFS_ADMIN_ENDPOINT"))
     parser.add_argument("--case-id", required=True)
     parser.add_argument("--binary-sha256", required=True)
     parser.add_argument("--output", type=Path, required=True)
     args = parser.parse_args()
     endpoint = endpoint_url(args.endpoint)
+    # Only the standard validation fixture has a known management listener.
+    if not args.admin_endpoint and endpoint != "http://rustfs-node1:9000":
+        parser.error("set --admin-endpoint or RUSTFS_ADMIN_ENDPOINT for a custom S3 endpoint")
+    admin_endpoint = endpoint_url(args.admin_endpoint or "http://rustfs-node1:9001")
+    if admin_endpoint == endpoint:
+        parser.error("the management endpoint must be separate from S3")
     if not re.fullmatch(r"[a-f0-9]{64}", args.binary_sha256):
         parser.error("running executable digest is missing")
     profile = profile_for(args.case_id)
     if profile is None:
         parser.error("case has no topology profile")
     evidence = RequestEvidence()
-    result = {"case_id": args.case_id, "endpoint": endpoint, "profile": profile,
+    result = {"case_id": args.case_id, "endpoint": endpoint, "admin_endpoint": admin_endpoint, "profile": profile,
               "binary_sha256": args.binary_sha256, "observed_at": utc_now()}
     try:
-        client = Client([endpoint], [endpoint], evidence)
-        result["servers"] = observe(client.admin("/rustfs/admin/v3/info"), profile, args.case_id)
+        client = Client([endpoint], [admin_endpoint], evidence)
+        result["servers"] = observe(client.admin("/rustfs/admin/v5/cluster?view=DETAIL"), profile, args.case_id)
         result["status"] = "PASS"
     except (ProbeError, ValueError) as exc:
         result.update(status="FAIL", reason=str(exc))

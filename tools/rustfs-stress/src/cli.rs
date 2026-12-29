@@ -69,6 +69,11 @@ pub struct RunArgs {
     #[arg(long, value_delimiter = ',')]
     pub endpoints: Vec<String>,
 
+    /// Trusted Admin V5 HTTP origins in --endpoints order (external only).
+    /// Omit to run external S3 workloads without admin snapshots.
+    #[arg(long, value_delimiter = ',')]
+    pub admin_endpoints: Vec<String>,
+
     /// S3 / Admin access key
     #[arg(long, env = "RUSTFS_ACCESS_KEY", default_value = "rustfsstresskey")]
     pub access_key: String,

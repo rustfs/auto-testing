@@ -11,15 +11,13 @@ from pathlib import Path
 import subprocess
 import sys
 from tempfile import TemporaryDirectory
-from urllib.parse import urlencode
+from urllib.parse import quote, urlencode
 from uuid import uuid4
 from zlib import crc32
 
 from botocore.exceptions import ClientError
 
 from scripts.validation_pool import expansion_gate as pool
-from scripts.validation_pool import legacy_replica_media as media
-from scripts.validation_pool.legacy_replica_wire import capture, receipt
 from scripts.validation_pool.upgrade_expansion import Plan, verify_binaries
 from scripts.validation_pool.upgrade_features import Features
 from scripts.validation_pool.upgrade_integrity import local_object_reads, payload, stream_digest, wait_fixture_write_quorum
@@ -61,6 +59,8 @@ def meta_paths(cluster, node, bucket, key):
 
 
 def stored_snapshot(cluster, node, bucket, key, version):
+    from scripts.validation_pool import legacy_replica_media as media
+
     copies = [media.snapshot(path, bucket, version) for path in meta_paths(cluster, node, bucket, key)]
     pool.require(all(copy == copies[0] for copy in copies), f"The physical versions disagree for {key}")
     return copies[0]
@@ -76,6 +76,31 @@ def configure(cluster, features):
                   "--prefix", "0", "--replicate", "delete,delete-marker,existing-objects", "--healthcheck-seconds", "1", "--force")
     with cluster.s3(1) as client:
         return client.get_bucket_replication(Bucket=SOURCE)["ReplicationConfiguration"]["Rules"][0]["Destination"]["Bucket"]
+
+
+def bind_repair_admin(cluster, arn):
+    """Bind the existing beta.11 target to the receiving admin listener after upgrade."""
+    admin = cluster.endpoint(1, 9001)
+    collection = f"{pool.ADMIN_V5}buckets/{SOURCE}/replicationTargets"
+    status, raw = cluster.request(admin, "GET", collection)
+    pool.require(status == 200, f"Could not read the upgraded replication target (HTTP {status})")
+    page = json.loads(raw)
+    targets = page["replicationTargets"]
+    pool.require(len(targets) == 1 and not page.get("nextPageToken"), "Expected one historical replication target")
+    target = targets[0]
+    pool.require(target["arn"] == arn and target["source"]["bucket"] == TARGET
+                 and target["source"]["endpoint"].rstrip("/") == "http://node2:9000",
+                 "The upgraded replication target no longer matches the historical destination")
+    params = urlencode({"updateMask": "credentials,options", "requestId": str(uuid4())})
+    body = {"name": target["name"], "etag": target["etag"],
+            "credentials": {"accessKey": cluster.credentials.access_key, "secretKey": cluster.secret},
+            "options": {"adminEndpoint": "http://node2:9001"}}
+    status, raw = cluster.request(admin, "PATCH", f"{collection}/{quote(arn, safe='')}?{params}", body)
+    pool.require(status == 200, f"Could not bind the receiving management listener (HTTP {status})")
+    saved = json.loads(raw)
+    pool.require(saved["arn"] == arn and saved["options"]["adminEndpoint"] == body["options"]["adminEndpoint"],
+                 "The repair binding did not preserve the historical target")
+    return admin
 
 
 def seed(cluster, fixture, body):
@@ -186,36 +211,52 @@ def make_receipts(rows, source_generation, target_generation, body):
                        target_last_category_write_id=observed, repair=repair)
 
 
-EXIT_AFTER_VERIFIED_REPLY = """
+OBSERVE_APPLY = r"""
 import importlib.util
+import json
 import os
 import sys
-spec = importlib.util.spec_from_file_location("batch_fault_target", sys.argv[1])
+from urllib.parse import parse_qs, urlsplit
+
+trace, phase = sys.argv[1:3]
+sys.argv = sys.argv[3:]
+spec = importlib.util.spec_from_file_location("batch_fault_target", sys.argv[0])
 batch = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(batch)
-inspect = batch.Client.inspect
+read_report = batch.Client._read_report
 
-def interrupt(self, key, version, evidence=None):
-    reply = inspect(self, key, version, evidence)
-    if evidence and reply.get("audited_repair") == "repaired":
+def observed(self, request, version):
+    url = urlsplit(request.full_url)
+    if url.path != "/rustfs/admin/media/v5/replicaRepair":
+        raise AssertionError("unexpected replica repair protocol")
+    method = request.get_method()
+    kind = json.loads(request.data)["repair"]["kind"] if method == "POST" else None
+    row = dict(phase=phase, method=method, key=parse_qs(url.query)["key"][0], version=version, kind=kind)
+    with open(trace, "a") as stream:
+        print(json.dumps(dict(row, event="request")), file=stream)
+    reply = read_report(self, request, version)
+    with open(trace, "a") as stream:
+        print(json.dumps(dict(row, event="reply", target=reply.get("target_version_id"),
+                              repair=reply.get("audited_repair"), tags=reply.get("tags"))), file=stream)
+    if phase == "interrupted" and method == "POST" and reply.get("audited_repair") == "repaired":
         os._exit(77)
     return reply
 
-batch.Client.inspect = interrupt
-sys.argv = sys.argv[1:]
+batch.Client._read_report = observed
 raise SystemExit(batch.main())
 """
 
 
-def run_tool(cluster, tool, state, mode, *options, stdout=None, interrupt=False):
+def run_tool(cluster, tool, state, mode, *options, stdout=None, phase=None):
     environment = dict(os.environ, AWS_ACCESS_KEY_ID=cluster.credentials.access_key, AWS_SECRET_ACCESS_KEY=cluster.secret,
                        AWS_EC2_METADATA_DISABLED="true", NO_PROXY="localhost,127.0.0.1")
     for key in ("AWS_SESSION_TOKEN", "AWS_PROFILE", "AWS_DEFAULT_PROFILE"):
         environment.pop(key, None)
-    invocation = ["-c", EXIT_AFTER_VERIFIED_REPLY] if interrupt else []
+    pool.require((mode == "apply") == (phase is not None), "Every apply must be traced")
+    invocation = ["-c", OBSERVE_APPLY, str(state.with_suffix(".requests.jsonl")), phase] if phase else []
     result = subprocess.run([sys.executable, "-B", *invocation, str(tool), "--state", str(state), mode, *options],
                             env=environment, stdout=stdout, stderr=subprocess.PIPE, text=True, timeout=480)
-    pool.require(result.returncode == (77 if interrupt else 0), f"{mode} exited {result.returncode}: {result.stderr[-1000:]}")
+    pool.require(result.returncode == (77 if phase == "interrupted" else 0), f"{mode} exited {result.returncode}: {result.stderr[-1000:]}")
 
 
 def tool_report(cluster, args, state, stage):
@@ -224,6 +265,21 @@ def tool_report(cluster, args, state, stage):
         run_tool(cluster, args.tool, state, "report", stdout=stream)
     lines = [json.loads(line) for line in path.read_text().splitlines()]
     return lines[0], {(line["key"], line["version_id"]): line for line in lines[1:] if line["type"] == "version"}
+
+
+def check_lost_reply(state, row):
+    events = [json.loads(line) for line in state.with_suffix(".requests.jsonl").read_text().splitlines()]
+    selected = [event for event in events if event["key"] == row["key"] and event["version"] == row["sourceVersion"]]
+    writes = [event for event in selected if event["method"] == "POST" and event["kind"] == "tags"]
+    pool.require([(event["phase"], event["event"]) for event in writes]
+                 == [("interrupted", "request"), ("interrupted", "reply")],
+                 "Expected exactly one tag POST across interruption, resume and replay")
+    pool.require(writes[1]["repair"] == "repaired" and writes[1]["target"] == row["targetVersion"],
+                 "The interrupted server reply did not verify the original target")
+    reads = [event for event in selected if event["method"] == "GET" and event["phase"] == "resumed"]
+    pool.require(any(event["event"] == "reply" and event["tags"] == "equal" and event["target"] == row["targetVersion"]
+                     for event in reads), "Resume must read back the original target and confirm equal tags")
+    return selected
 
 
 def check_outcomes(stages, diagnostics, rows):
@@ -241,7 +297,11 @@ def check_outcomes(stages, diagnostics, rows):
             expected["checksumType"] = after["checksumType"]
             pool.require(after["checksumType"] in (None, "FULL_OBJECT"), "Single-PUT repair returned a composite checksum")
             states = {action["kind"]: action["status"] for action in diagnostics[key]["actions"]}
-            pool.require(states == {"tags": "verified", "crc32": "verified"}, f"Both repairs must verify for {key}: {states}")
+            expected_tag = "already_consistent" if key == "01-paired" else "verified"
+            pool.require(states == {"tags": expected_tag, "crc32": "verified"}, f"Unexpected repair results for {key}: {states}")
+            if key == "01-paired":
+                tags = next(action for action in diagnostics[key]["actions"] if action["kind"] == "tags")
+                pool.require(tags["detail"] == "equal", "Only exact readback can settle the lost tag reply")
         elif key == "03-later-tags":
             expected["tagging"] = {"fixture": "later-local-change"}
             state = diagnostics[key]["actions"][0]
@@ -264,12 +324,16 @@ def check_outcomes(stages, diagnostics, rows):
 
 
 def exercise(args, image, scratch, beta, old, candidate, new, rc, output):
+    from scripts.validation_pool import legacy_replica_media as media
+    from scripts.validation_pool.legacy_replica_wire import capture, receipt
+
     body = payload("beta11-historical-replica-batch", 3 * 1024 * 1024 + 2050)
     stages, rows = output["stages"], {}
     features = Features(CASE, rc, 2, {})
-    modes = dict(RUSTFS_OUTBOUND_ALLOW_ORIGINS="http://node2:9000", RUSTFS_SCANNER_ENABLED="false", RUST_MIN_STACK="8388608")
+    modes = dict(RUSTFS_OUTBOUND_ALLOW_ORIGINS="http://node2:9000,http://node2:9001", RUSTFS_ADMIN_LEGACY_ON_S3="false",
+                 RUSTFS_SCANNER_ENABLED="false", RUST_MIN_STACK="8388608")
     with pool.fixture(candidate, image, args.evidence, "legacy-replica-batch", NODES,
-                      node_drives=dict.fromkeys(NODES, DRIVES), scratch=scratch, server_env=modes) as cluster:
+                      node_drives=dict.fromkeys(NODES, DRIVES), scratch=scratch, server_env=modes, console=True) as cluster:
         for node in NODES:
             cluster.stage((node,), "/data/rustfs{1...4}", 4, 2)
         cluster.start_new((1,), binary=beta)
@@ -318,6 +382,9 @@ def exercise(args, image, scratch, beta, old, candidate, new, rc, output):
         # Start from a real legacy replica, then model a receiver-assigned UUID and its trusted ledger mapping.
         key = "02-mapped"
         cluster.stop(NODES)
+        # A bucket incarnation and a deployment UUID identify different resources.
+        media_roots = [(f"node1:{root.name}", root) for root in drive_paths(cluster, 1)]
+        deployment = pool.capture_pools([media_roots])[0]["deploymentId"]
         mapped = str(uuid4())
         media.assign_target_version(meta_paths(cluster, 1, SOURCE, key), meta_paths(cluster, 2, TARGET, key),
                                     arn, rows[key]["sourceVersion"], mapped)
@@ -326,12 +393,14 @@ def exercise(args, image, scratch, beta, old, candidate, new, rc, output):
         cluster.start(NODES)
         cluster.wait_ready(NODES)
         wait_fixture_write_quorum(cluster, NODES, "legacy-replica-mapped-baseline")
+        admin = bind_repair_admin(cluster, arn)
         stages["mapped_baseline"] = readback(cluster, rows)
 
         receipts = scratch / "trusted.jsonl"
         receipts.write_text("".join(json.dumps(row) + "\n" for row in make_receipts(rows, source_id, target_id, body)))
         state = scratch / "progress.sqlite"
-        common = ("--endpoint", cluster.endpoint(1), "--bucket", SOURCE, "--arn", arn, "--page-size", "2", "--rate", "30")
+        common = ("--endpoint", cluster.endpoint(1), "--admin-endpoint", admin, "--source-deployment-id", deployment,
+                  "--bucket", SOURCE, "--arn", arn, "--page-size", "2", "--rate", "30")
         run_tool(cluster, args.tool, state, "preview", *common, "--receipts", str(receipts), "--max-pages", "1")
         summary, _ = tool_report(cluster, args, state, "inventory-interrupted")
         pool.require(not summary["scan_complete"] and summary["versions"] == 2, "Preview did not stop at one page")
@@ -353,7 +422,7 @@ def exercise(args, image, scratch, beta, old, candidate, new, rc, output):
             peer.put_object_tagging(Bucket=TARGET, Key=first, VersionId=rows[first]["targetVersion"],
                                     Tagging={"TagSet": [{"Key": "fixture", "Value": "later-local-change"}]})
         stages["before_apply"] = readback(cluster, rows)
-        run_tool(cluster, args.tool, state, "apply", "--limit", "1", "--rate", "30", interrupt=True)
+        run_tool(cluster, args.tool, state, "apply", "--limit", "1", "--rate", "30", phase="interrupted")
         summary, _ = tool_report(cluster, args, state, "apply-interrupted")
         pool.require(summary["actions"].get("in_progress", {}).get("count") == 1
                      and summary["actions"].get("ready", {}).get("count", 0) > 0,
@@ -361,11 +430,12 @@ def exercise(args, image, scratch, beta, old, candidate, new, rc, output):
         stages["apply_interrupted"] = readback(cluster, rows)
         pool.require(stages["apply_interrupted"]["target"]["01-paired"]["tagging"] == {"fixture": "original"},
                      "The acknowledged repair had not reached the target before interruption")
-        run_tool(cluster, args.tool, state, "apply", "--limit", "100", "--rate", "30")
+        run_tool(cluster, args.tool, state, "apply", "--limit", "100", "--rate", "30", phase="resumed")
         _, indexed = tool_report(cluster, args, state, "apply-resumed")
         diagnostics = {name: indexed[(row["key"], row["sourceVersion"])] for name, row in rows.items()}
         stages["resumed"] = readback(cluster, rows)
-        run_tool(cluster, args.tool, state, "apply", "--limit", "100", "--rate", "30")
+        run_tool(cluster, args.tool, state, "apply", "--limit", "100", "--rate", "30", phase="replayed")
+        output["interrupted_repair"] = check_lost_reply(state, rows["01-paired"])
         stages["replayed"] = readback(cluster, rows)
         cluster.stop(NODES)
         cluster.start(NODES)

@@ -119,11 +119,15 @@ Use the [upgrade and expansion matrix](docs/upgrade-expansion-validation.md) to 
 
 Run `scripts/codec_streaming_padding.sh /path/to/rustfs` with Bash, OpenSSL and curl 7.75+ on a disposable local test host. The script creates 16 temporary drive directories (EC 12+4), writes a 4 MiB + 127 byte object, then compares full GET bodies before and after enabling codec streaming on restart. It checks the legacy duplex debug marker to catch fallback and removes its temporary data on exit. Covers rustfs/rustfs#10777.
 
-## Admin V5 distributed IAM and pool decommissioning
+## Admin V5 distributed IAM, pool decommissioning and diagnostics
 
 Run `python3 scripts/admin_v5_distributed.py --rustfs-bin /absolute/path/to/rustfs` with Python 3.10+ and botocore. The `admin.v5-distributed-iam` case starts two loopback-only nodes with separate management and S3 listeners. It races policy and user access updates, checks login discovery and session identity on both nodes, compares permission decisions with actual S3 access for the owner and an unprivileged user, discards a reset response after observing the commit, then verifies replay and identity replacement across a full restart. It uses temporary directories on the same device and disables physical drive independence checks only for these child processes.
 
 Add `--case pools` to run `admin.v5-distributed-pools`. The case checks the deployment and pool leader, starts simultaneous decommissions from both pool leaders, and requires one successful admission and one conflict. It replays the receipt from the other node and compares all 192 objects byte for byte after completion.
+
+Use `--case transports` to check read-only namespace lock snapshots on both nodes, cluster detail, the signed replica source check and rejection of malformed IdP logout events. The same requests must stay off S3.
+
+For live scanner performance runs, set `RUSTFS_ADMIN_ENDPOINTS` to a comma-separated list of management origins in the same order as `WARP_HOST`. For example, pair `WARP_HOST=a:9000,b:9000` with `RUSTFS_ADMIN_ENDPOINTS=http://a:9001,http://b:9001`. External stress runs take the same ordered list via `--admin-endpoints` for spike diagnostics. The OIDC validation fixture uses `RUSTFS_ADMIN_ENDPOINT` for browser callbacks and `RUSTFS_API_ENDPOINT` for STS and object access.
 
 ## UploadPart client-read timeout
 

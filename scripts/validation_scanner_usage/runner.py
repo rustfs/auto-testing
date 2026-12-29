@@ -14,9 +14,9 @@ import shutil
 import signal
 import sys
 import time
-from uuid import UUID
+from uuid import UUID, uuid4
 
-from .client import Client, Evidence, ProbeError, bucket_view, endpoint_url, integer, run_command, sha256, utc_now
+from .client import Client, Evidence, MissingAdminResponse, ProbeError, bucket_view, endpoint_url, integer, run_command, sha256, utc_now
 from .contracts import CASES, assertion_id, select_cases
 from .cycle import CycleTracker
 from . import helm_checkpoint
@@ -364,7 +364,7 @@ class PublicProbe:
 
     def snapshot_estimate(self, bucket):
         """Validate a separate verified estimate beside a measured snapshot row."""
-        snapshot = self.client.admin("/rustfs/admin/v3/datausageinfo?view=snapshot")
+        snapshot = self.client.admin("/rustfs/admin/v5/dataUsage?view=DETAIL")
         if "snapshot_view" not in snapshot:
             raise ProbeError("Candidate lacks the strict usage snapshot view", "UNSUPPORTED")
         require(snapshot.get("snapshot_view") is True, "Strict usage snapshot view is not enabled", "FAIL")
@@ -389,7 +389,7 @@ class PublicProbe:
         require(completed_ms > 0, "Strict usage snapshot observed completion time is zero", "FAIL")
         cert_ms = (view["certificate"]["certified_at"]["secs_since_epoch"] * 1000
                    + view["certificate"]["certified_at"]["nanos_since_epoch"] // 1_000_000)
-        account = self.client.admin("/rustfs/admin/v3/accountinfo?view=snapshot")
+        account = self.client.admin("/rustfs/admin/v5/account/usage?view=DETAIL")
         buckets = account.get("buckets")
         require(isinstance(buckets, list), "Account snapshot response has no buckets list", "FAIL")
         entries = [item for item in buckets if isinstance(item, dict) and item.get("name") == bucket]
@@ -436,6 +436,60 @@ class PublicProbe:
             "objects": objects, "size": size, "completed_at_ms": completed_ms},
             "account_progress": progress}
 
+    def reset_usage(self):
+        etag = self.client.admin("/rustfs/admin/v5/scanner").get("etag")
+        require(isinstance(etag, str) and etag, "Scanner status lacks a reset etag", "UNSUPPORTED")
+        path = "/rustfs/admin/v5/scanner:resetUsage"
+        payload = {"requestId": str(uuid4()), "etag": etag, "reason": "USAGE-25 isolated rebuild",
+                   "validateOnly": True}
+        preview = self.client.admin_post(path, json.dumps(payload).encode())
+        prefix = "operations/scanner-preview-"
+        name = preview.get("name")
+        meta, response = preview.get("metadata"), preview.get("response")
+        require(isinstance(name, str) and name.startswith(prefix) and preview.get("done") is True
+                and "error" not in preview and isinstance(meta, dict) and meta.get("target") == "scanner"
+                and meta.get("state") == "SUCCEEDED" and meta.get("validateOnly") is True
+                and isinstance(response, dict) and response.get("state") == "VALIDATED",
+                "Scanner usage reset preview did not validate")
+        suffix = name[len(prefix):]
+        try:
+            identifier = UUID(suffix)
+        except ValueError as exc:
+            raise ProbeError("Invalid usage preview operation ID", "FAIL") from exc
+        require(identifier.version == 4 and str(identifier) == suffix, "Invalid usage preview operation ID")
+        # The preview and the commit share an owner-scoped operation UUID.
+        # On an uncertain response, only GET that operation. Never resubmit.
+        operation = "operations/scanner-reset-" + suffix
+        payload["validateOnly"] = False
+        try:
+            result = self.client.admin_post(path, json.dumps(payload).encode())
+        except MissingAdminResponse:
+            result = None
+        deadline = time.monotonic() + self.options.convergence_timeout
+        while True:
+            if result is not None:
+                meta = result.get("metadata")
+                require(result.get("name") == operation and isinstance(meta, dict)
+                        and meta.get("target") == "scanner" and meta.get("validateOnly", False) is False,
+                        "Mismatched scanner reset operation")
+                if result.get("done") is True:
+                    response = result.get("response")
+                    require(meta.get("state") == "SUCCEEDED" and "error" not in result
+                            and isinstance(response, dict) and response.get("state") == "COMPLETED"
+                            and isinstance(response.get("reset"), dict),
+                            "Scanner usage reset lacks a completed rebuild fence")
+                    return response["reset"]
+                require(result.get("done") is False and meta.get("state") == "RUNNING"
+                        and "error" not in result and "response" not in result,
+                        "Scanner usage reset did not complete")
+            require(time.monotonic() < deadline, f"Scanner reset outcome unknown for {operation}", "INFRA_ERROR")
+            time.sleep(min(self.options.poll_interval, max(0, deadline - time.monotonic())))
+            try:
+                result = self.client.admin("/rustfs/admin/v5/" + operation)
+            except MissingAdminResponse:
+                # The detached writer can still be waiting for its leader lock.
+                result = None
+
     def reset_recovery(self):
         bucket = self.fixture.create("reset-recovery")
         self.seed(bucket)
@@ -445,8 +499,7 @@ class PublicProbe:
         epoch, cycle = before.get("scanner_epoch"), before.get("scanner_cycle")
         require(integer(epoch) and integer(cycle),
                 "Usage reset recovery requires the published scanner epoch and cycle identity", "UNSUPPORTED")
-        reset = self.client.admin_post("/rustfs/admin/v3/scanner/usage-state/reset",
-                                       b'{"mode":"full-rebuild"}')
+        reset = self.reset_usage()
         require(reset.get("status") == "reset" and reset.get("mode") == "full-rebuild"
                 and reset.get("usage_state") == "bootstrap-pending",
                 "Full-rebuild usage reset did not report a bootstrap-pending reset", "FAIL")
@@ -623,6 +676,8 @@ def execute_case(case, directory, options, provenance, native_manifest=None, cli
             result["provenance"] = {**provenance, "binary_identity_source": "SHA-256 verified inside the RustFS pod"}
         if case.scenario and options.execution != "native":
             require(options.endpoints, "Explicit --endpoint is required for public probes", "BLOCKED")
+            require(options.admin_endpoints and not set(options.admin_endpoints).intersection(options.endpoints),
+                    "Set --admin-endpoint to a management origin separate from S3", "BLOCKED")
             client = client_factory(options.endpoints, options.admin_endpoints, evidence,
                                     aws_bin=options.aws_bin, timeout=options.request_timeout, region=options.region)
             fixture = Fixture(client, evidence.root, evidence)

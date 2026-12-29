@@ -107,7 +107,7 @@ def realm_fixture(state: dict) -> dict:
     return fixture
 
 
-CALLBACK = "/rustfs/admin/v3/oidc/callback/default"
+CALLBACK = "/rustfs/admin/auth/v5/oidc/callback/default"
 STATE_COOKIE = "rustfs_oidc_state"
 
 
@@ -160,7 +160,7 @@ def browser_login(state: dict, endpoint: str) -> None:
                 raise RuntimeError(f"expected HTTP {status}, received {response.status}")
             return response.headers, response.read(2 * 1024 * 1024)
 
-    headers, _ = visit(origin + "/rustfs/admin/v3/oidc/authorize/default", 302)
+    headers, _ = visit(origin + "/rustfs/admin/auth/v5/oidc/authorize/default", 302)
     authorize = headers.get("Location", "")
     query = parse.parse_qs(parse.urlsplit(authorize).query)
     states = query.get("state", [])
@@ -189,7 +189,7 @@ def browser_login(state: dict, endpoint: str) -> None:
         raise RuntimeError("missing Console login redirect")
 
 
-def setup(directory: Path, endpoint: str) -> None:
+def setup(directory: Path, admin_endpoint: str) -> None:
     with socket.socket() as sock:
         sock.bind(("0.0.0.0", 0))
         port = sock.getsockname()[1]
@@ -199,7 +199,7 @@ def setup(directory: Path, endpoint: str) -> None:
              "issuer": issuer, "config_url": issuer + "/.well-known/openid-configuration",
              "client_secret": secrets.token_hex(24), "wrong_client_secret": secrets.token_hex(24),
              "password": secrets.token_hex(24), "subject": str(uuid.uuid4())}
-    state["callback"] = endpoint.rstrip("/") + CALLBACK
+    state["callback"] = admin_endpoint.rstrip("/") + CALLBACK
     state["network"] = state["container"] + "-net"
     state_path = directory / "oidc-state.json"
     save(state_path, state)
@@ -306,7 +306,7 @@ def aws(endpoint: str, credentials: dict, *arguments: str, denied: bool = False,
     return result.stdout
 
 
-def test(directory: Path, endpoint: str) -> None:
+def test(directory: Path, endpoint: str, admin_endpoint: str) -> None:
     state = json.loads((directory / "oidc-state.json").read_text())
     root = {"AWS_ACCESS_KEY_ID": os.environ["RUSTFS_ACCESS_KEY"], "AWS_SECRET_ACCESS_KEY": os.environ["RUSTFS_SECRET_KEY"]}
     prefix = "val-oidc-" + secrets.token_hex(8)
@@ -322,7 +322,7 @@ def test(directory: Path, endpoint: str) -> None:
             aws(endpoint, root, "create-bucket", "--bucket", bucket)
             created.append(bucket)
             aws(endpoint, root, "put-object", "--bucket", bucket, "--key", "object.bin", "--body", str(source))
-        browser_login(state, endpoint)
+        browser_login(state, admin_endpoint)
         observations["checks"]["browser_state_cookie_set_and_cleared"] = True
         encoded, claims = token(state, "rustfs-validation", "client_secret")
         observations["identity"] = claims
@@ -430,12 +430,20 @@ def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("mode", choices=("setup", "test", "teardown"))
     parser.add_argument("--directory", type=Path, required=True)
-    parser.add_argument("--endpoint")
+    parser.add_argument("--endpoint", help="S3 and STS origin")
+    parser.add_argument("--admin-endpoint", help="Management origin for browser redirects")
     args = parser.parse_args()
-    if args.mode in ("setup", "test") and not args.endpoint:
-        parser.error("--endpoint is required for setup and test")
-    {"setup": lambda: setup(args.directory, args.endpoint), "test": lambda: test(args.directory, args.endpoint),
-     "teardown": lambda: teardown(args.directory)}[args.mode]()
+    if args.mode == "teardown":
+        teardown(args.directory)
+        return
+    if not args.admin_endpoint:
+        parser.error("--admin-endpoint is required for setup and test")
+    if args.mode == "setup":
+        setup(args.directory, args.admin_endpoint)
+    elif not args.endpoint or args.endpoint.rstrip("/") == args.admin_endpoint.rstrip("/"):
+        parser.error("test requires a separate --endpoint for S3 and STS")
+    else:
+        test(args.directory, args.endpoint, args.admin_endpoint)
 
 
 if __name__ == "__main__":
