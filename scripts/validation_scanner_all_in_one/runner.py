@@ -796,7 +796,7 @@ class LiveAllInOneDriver:
         last_err: Exception | None = None
         while True:
             try:
-                self._admin_request(site_a, "GET", "/rustfs/admin/v3/scanner/status", endpoint_index=endpoint_index)
+                self._admin_request(site_a, "GET", "/rustfs/admin/v5/scanner?view=DETAIL", endpoint_index=endpoint_index)
                 return
             except Exception as exc:  # noqa: BLE001
                 last_err = exc
@@ -1005,7 +1005,7 @@ class LiveAllInOneDriver:
         reason = "no time remained to collect a paired usage sample"
         while self._clock_fn() < deadline:
             _, before, truth = self._site_a_inventory(site_a)
-            snap = self._admin_request(site_a, "GET", "/rustfs/admin/v3/datausageinfo")
+            snap = self._admin_request(site_a, "GET", "/rustfs/admin/v5/dataUsage?view=DETAIL")
             sample = {"endpoint_index": 0, "snapshot": snap}
             snapshots.append(sample)
             check = verify_inv5_certified_usage_ground_truth({"usage_convergence": {
@@ -1033,7 +1033,7 @@ class LiveAllInOneDriver:
         if count < 2 or count != len(self.topology.site_a.admin_endpoints):
             raise ProbeError("Rolling restart requires distinct leader and follower endpoints", "BLOCKED")
         while self._clock_fn() < deadline:
-            states = [self._admin_request(site_a, "GET", "/rustfs/admin/v3/scanner/status", endpoint_index=i)
+            states = [self._admin_request(site_a, "GET", "/rustfs/admin/v5/scanner?view=DETAIL", endpoint_index=i)
                       for i in range(count)]
             metrics = [state.get("metrics") or {} for state in states]
             roles = [m.get("leader_lock_held_by_this_process") for m in metrics]
@@ -1063,7 +1063,7 @@ class LiveAllInOneDriver:
 
     def _wait_for_published_usage(self, site_a: Any, deadline: float) -> dict[str, Any]:
         while True:
-            snapshot = self._admin_request(site_a, "GET", "/rustfs/admin/v3/datausageinfo")
+            snapshot = self._admin_request(site_a, "GET", "/rustfs/admin/v5/dataUsage?view=DETAIL")
             root = self._published_usage_identity(snapshot)
             if all(type(value) is int and value > 0 for value in (root.get("scanner_epoch"), root.get("scanner_cycle"))):
                 return snapshot
@@ -1078,7 +1078,7 @@ class LiveAllInOneDriver:
         if not all(type(value) is int and value > 0 for value in (old_epoch, old_cycle)):
             raise ProbeError("Missing published scanner epoch and cycle before the rolling restart", "FAIL")
         while self._clock_fn() < deadline:
-            snapshot = self._admin_request(site_a, "GET", "/rustfs/admin/v3/datausageinfo")
+            snapshot = self._admin_request(site_a, "GET", "/rustfs/admin/v5/dataUsage?view=DETAIL")
             published = self._published_usage_identity(snapshot)
             epoch, cycle = published.get("scanner_epoch"), published.get("scanner_cycle")
             if type(epoch) is int and type(cycle) is int:
@@ -1092,7 +1092,7 @@ class LiveAllInOneDriver:
         raise ProbeError("No publication from a new scanner epoch after the rolling restart", "FAIL")
 
     def _fleet_scanner_status(self, site_a: Any) -> dict[str, Any]:
-        path = "/rustfs/admin/v3/scanner/status"
+        path = "/rustfs/admin/v5/scanner?view=DETAIL"
         first = self._admin_request(site_a, "GET", path)
         if not isinstance(first.get("metrics"), Mapping):
             return first
@@ -1475,7 +1475,7 @@ class LiveAllInOneDriver:
             # 8. Establish post-mutation / post-recovery usage fence and poll until fenced cycle & peer convergence complete.
             deadline = self._clock_fn() + self.convergence_timeout
             usage_fence = (self._restart_usage_fence(site_a, pre_restart_usage, deadline) if pre_restart_usage is not None
-                           else self._admin_request(site_a, "GET", "/rustfs/admin/v3/datausageinfo"))
+                           else self._admin_request(site_a, "GET", "/rustfs/admin/v5/dataUsage?view=DETAIL"))
             publication = self._published_usage_identity(usage_fence) if pre_restart_usage is not None else usage_fence
             raw_fence_cycle = publication.get("scanner_cycle")
             fence_cycle = raw_fence_cycle if isinstance(raw_fence_cycle, int) and not isinstance(raw_fence_cycle, bool) else 0
@@ -1485,7 +1485,7 @@ class LiveAllInOneDriver:
             work_before = normalize_scanner_source_counters(status_before)
             while self._clock_fn() < deadline:
                 try:
-                    snap = self._admin_request(site_a, "GET", "/rustfs/admin/v3/datausageinfo")
+                    snap = self._admin_request(site_a, "GET", "/rustfs/admin/v5/dataUsage?view=DETAIL")
                     usage_snapshots.append({"endpoint_index": 0, "snapshot": snap})
                     obs_cycle = snap.get("scanner_cycle")
                     cycle_done = isinstance(obs_cycle, int) and not isinstance(obs_cycle, bool) and obs_cycle >= target_cycle

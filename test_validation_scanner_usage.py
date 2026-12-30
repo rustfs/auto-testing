@@ -187,6 +187,56 @@ class FakeClient:
 
 
 class ValueContractTests(unittest.TestCase):
+    def test_v5_reset_distinguishes_malformed_receipts_from_lost_responses(self):
+        from scripts.validation_scanner_usage.client import MissingAdminResponse
+
+        class Handler(BaseHTTPRequestHandler):
+            def log_message(self, *_):
+                pass
+
+            def do_GET(self):
+                self.send_response(status)
+                self.send_header("Content-Length", str(len(payload) + missing).zfill(4))
+                self.end_headers()
+                self.wfile.write(payload)
+
+            def do_POST(self):
+                self.rfile.read(int(self.headers["Content-Length"]))
+                self.do_GET()
+
+        with tempfile.TemporaryDirectory() as directory, ThreadingHTTPServer(("127.0.0.1", 0), Handler) as server:
+            thread = threading.Thread(target=server.serve_forever, daemon=True)
+            thread.start()
+            try:
+                client = Client(["http://data.invalid"], [f"http://127.0.0.1:{server.server_port}"],
+                                Evidence(directory), environment={"RUSTFS_ACCESS_KEY": "unit-access",
+                                                                  "RUSTFS_SECRET_KEY": "unit-secret"})
+                for send in (lambda: client.admin_post("/rustfs/admin/v5/scanner:resetUsage", b"{}"),
+                             lambda: client.admin("/rustfs/admin/v5/operations/scanner-reset-123")):
+                    payload, missing = b"{", 5
+                    for status, verdict in [(403, "BLOCKED"), (405, "UNSUPPORTED"), (503, "FAIL")]:
+                        with self.subTest(status=status), self.assertRaises(ProbeError) as exc:
+                            send()
+                        self.assertEqual(exc.exception.verdict, verdict)
+                        if status == 503:
+                            self.assertIn("503", str(exc.exception))
+                    status = 200
+                    for payload, missing in [(b"[]", 0), (b"{", 0), (b"null", 0), (b"", 0),
+                                             (b"{", 8), (b"{}", 1)]:
+                        with self.subTest(payload=payload, missing=missing):
+                            if missing:
+                                with self.assertRaises(MissingAdminResponse):
+                                    send()
+                            else:
+                                with self.assertRaises(ProbeError) as exc:
+                                    send()
+                                self.assertEqual(exc.exception.verdict, "FAIL")
+                    payload, missing = b'{"done":true}', 0
+                    self.assertEqual(send(), {"done": True})
+            finally:
+                server.shutdown()
+                thread.join()
+
     def test_cycle_tracker_requires_monotonic_cycle_and_stable_epoch(self):
         tracker = CycleTracker()
         first = tracker.observe({"scanner_cycle": 4, "scanner_epoch": 1}, 0)
@@ -288,8 +338,8 @@ class ValueContractTests(unittest.TestCase):
             self.assertEqual(error.exception.verdict, "FAIL")
 
     def test_signed_admin_requests_canonicalize_path_and_query_separately(self):
-        self.assertEqual(canonical_sigv4_target("/rustfs/admin/v3/datausageinfo?view=snapshot&a=2&a=1"),
-                         ("/rustfs/admin/v3/datausageinfo", "a=1&a=2&view=snapshot"))
+        self.assertEqual(canonical_sigv4_target("/rustfs/admin/v5/dataUsage?view=DETAIL&a=2&a=1"),
+                         ("/rustfs/admin/v5/dataUsage", "a=1&a=2&view=DETAIL"))
         self.assertEqual(canonical_sigv4_target("/rustfs/admin/v5/dataUsage?view=DETAIL"),
                          ("/rustfs/admin/v5/dataUsage", "view=DETAIL"))
         captured = {}
@@ -309,7 +359,7 @@ class ValueContractTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as directory:
             client = Client(["http://data.invalid"], ["http://example.invalid"], Evidence(directory), environment={
                 "RUSTFS_ACCESS_KEY": "unit-access", "RUSTFS_SECRET_KEY": "unit-secret"})
-            target = "/rustfs/admin/v3/datausageinfo?view=snapshot&a=2&a=1"
+            target = "/rustfs/admin/v5/dataUsage?view=DETAIL&a=2&a=1"
             with patch.object(client.http, "open", side_effect=fake_open):
                 self.assertEqual(client.admin(target), {"ok": True})
             self.assertEqual(captured["url"], "http://example.invalid" + target)
@@ -318,7 +368,7 @@ class ValueContractTests(unittest.TestCase):
             day = stamp[:8]
             payload = hashlib.sha256(b"").hexdigest()
             signed = "host;x-amz-content-sha256;x-amz-date"
-            canonical = ("GET\n/rustfs/admin/v3/datausageinfo\na=1&a=2&view=snapshot\n"
+            canonical = ("GET\n/rustfs/admin/v5/dataUsage\na=1&a=2&view=DETAIL\n"
                          f"host:{headers['host']}\n"
                          f"x-amz-content-sha256:{headers['x-amz-content-sha256']}\n"
                          f"x-amz-date:{stamp}\n\n{signed}\n{payload}")

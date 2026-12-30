@@ -9,6 +9,7 @@ import re
 import secrets
 import sys
 from typing import Any, Callable, Mapping
+from urllib.parse import urlsplit
 
 ROOT = Path(__file__).resolve().parents[2]
 SCRIPTS_DIR = ROOT / "scripts"
@@ -162,6 +163,17 @@ def build_bucket_plan(run_prefix: str | None = None) -> BucketWorkloadPlan:
     )
 
 
+def _management_origins(data: tuple[str, ...], configured: list[str] | tuple[str, ...] | None) -> tuple[str, ...]:
+    if configured is None:
+        if any(urlsplit(url).port != 9000 for url in data):
+            raise ValueError("Set --admin-endpoint for each custom S3 endpoint")
+        configured = tuple(url.removesuffix(":9000") + ":9001" for url in data)
+    origins = tuple(endpoint_url(url) for url in configured)
+    if len(origins) != len(data) or len(set(origins)) != len(data) or set(origins).intersection(data):
+        raise ValueError("Each Site A node needs a distinct management origin separate from S3")
+    return origins
+
+
 def build_topology(
     profile: str = "all-in-one-4x4-rep2-tier",
     *,
@@ -191,7 +203,7 @@ def build_topology(
             endpoint_url(u)
             for u in (site_a_endpoints or [f"http://{smoke_nodes[0]}:9000"])
         )
-        a_admin = tuple(endpoint_url(u) for u in (site_a_admin_endpoints or a_urls))
+        a_admin = _management_origins(a_urls, site_a_admin_endpoints)
         b_url = endpoint_url(site_b_endpoint or f"http://{smoke_nodes[0]}:19000")
         tier_url = endpoint_url(warm_tier_endpoint or f"http://{smoke_nodes[0]}:19001")
         site_a = SiteEndpointSpec(
@@ -245,7 +257,7 @@ def build_topology(
             endpoint_url(u)
             for u in (site_a_endpoints or ["http://127.0.0.1:9000"])
         )
-        a_admin = tuple(endpoint_url(u) for u in (site_a_admin_endpoints or a_urls))
+        a_admin = _management_origins(a_urls, site_a_admin_endpoints)
         b_url = endpoint_url(site_b_endpoint or "http://127.0.0.1:19000")
         tier_url = endpoint_url(warm_tier_endpoint or "http://127.0.0.1:19001")
         configured_nodes = tuple(nodes) if nodes else tuple(
@@ -304,7 +316,7 @@ def build_topology(
             endpoint_url(u)
             for u in (site_a_endpoints or [f"http://{node}:9000" for node in a_nodes])
         )
-        a_admin = tuple(endpoint_url(u) for u in (site_a_admin_endpoints or a_urls))
+        a_admin = _management_origins(a_urls, site_a_admin_endpoints)
         rep2_host = a_nodes[0]
         tier_host = a_nodes[2]
         b_url = endpoint_url(site_b_endpoint or f"http://{rep2_host}:19000")
@@ -380,6 +392,7 @@ def validate_topology_spec(spec: TopologySpec) -> None:
     # never alias each other.
     endpoint_sets = [
         ("site_a", set(spec.site_a.endpoints)),
+        ("site_a_admin", set(spec.site_a.admin_endpoints)),
         ("site_b", set(spec.site_b.endpoints)),
         ("warm_tier", set(spec.warm_tier.endpoints)),
     ]
