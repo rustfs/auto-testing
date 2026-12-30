@@ -1,13 +1,69 @@
-import { expect, bucketTest as test } from "../fixtures";
+import type { Page } from "@playwright/test";
+import { bucketServerTest, bucketTest, expect } from "../fixtures";
 import { listBucketsXml } from "../helpers/console-mocks";
 import { BucketsPage } from "../pages/buckets-page";
 import { createTestData } from "../test-data";
+
+async function checkTotals(page: Page, objects: number, count: number) {
+  const overview = page.getByRole("region", { name: "Storage Usage Statistics" });
+  const measured = (label: string) => overview.getByText(label, { exact: true }).locator("..").locator("dd");
+  await expect(overview).toContainText(`Measured buckets · ${count} / 2`);
+  await expect(measured("Measured objects")).toHaveText(String(objects));
+  await expect(measured("Measured size")).toHaveText(`${objects * 10} B`);
+}
 
 // Opt in against a Console with observed_usage support:
 // RUSTFS_CONSOLE_10810=1 npm test -- tests/specs/bucket-usage-10810.spec.ts
 // Without the flag this file registers no tests. Running it alone then fails discovery.
 if (process.env.RUSTFS_CONSOLE_10810 === "1") {
-  test(
+  bucketTest(
+    "CONSOLE-BKT-10810-V5 excludes unknown usage and marks carried measurements as stale",
+    { tag: ["@console", "@environment:local", "@issue-10810"] },
+    async ({ consolePage: page }) => {
+      const { bucketName } = createTestData();
+      const hot = `${bucketName}-hot`;
+      const cold = `${bucketName}-cold`;
+      let carried = false;
+      await page.route(
+        (url) => url.pathname === "/rustfs/admin/v5/bucketSummaries" && !url.searchParams.has("view"),
+        async (route) => {
+          if (route.request().method() !== "GET") return route.fallback();
+          const response = await route.fetch();
+          expect(response.ok()).toBeTruthy();
+          const usage = carried
+            ? {
+                usage: { state: "AVAILABLE", stale: true, sampleTime: "2026-12-01T00:00:00Z" },
+                objectCount: "51",
+                usedBytes: "510",
+              }
+            : { usage: { state: "UNKNOWN" } };
+          const bucketSummaries = [
+            { name: `buckets/${hot}`, bucket: hot, ...usage },
+            { name: `buckets/${cold}`, bucket: cold, usage: { state: "AVAILABLE" }, objectCount: "44", usedBytes: "440" },
+          ];
+          await route.fulfill({ response, json: { bucketSummaries } });
+        },
+      );
+
+      await new BucketsPage(page).open();
+      const hotRow = page.getByRole("row").filter({ has: page.getByText(hot, { exact: true }) });
+      // Creation date can also be "--". Check the same two usage cells before and after refresh.
+      const objects = hotRow.getByRole("cell").nth(2);
+      const size = hotRow.getByRole("cell").nth(3);
+      await expect(objects).toHaveText("--");
+      await expect(size).toHaveText("--");
+      await checkTotals(page, 44, 1);
+
+      carried = true;
+      await page.getByRole("button", { name: "Refresh", exact: true }).click();
+      await expect(objects).toHaveText(/^51\s*Stale$/);
+      await expect(size).toHaveText("510 B");
+      await checkTotals(page, 95, 2);
+    },
+  );
+
+  // The bundled Console still renders AccountInfo estimates. V5 summaries expose only measurements.
+  bucketServerTest(
     "CONSOLE-BKT-10810 keeps a completed estimate across scans without counting it as measured usage",
     { tag: ["@console", "@environment:local", "@issue-10810"] },
     async ({ consolePage: page }) => {
@@ -63,14 +119,7 @@ if (process.env.RUSTFS_CONSOLE_10810 === "1") {
 
       const row = (name: string) => page.getByRole("row").filter({ has: page.getByText(name, { exact: true }) });
       const hotRow = row(hot);
-      const overview = page.getByRole("region", { name: "Storage Usage Statistics" });
-      const measured = (label: string) => overview.getByText(label, { exact: true }).locator("..").locator("dd");
       const initialLabel = "Initial statistics · Partial";
-      const checkTotals = async (objects: number, count: number) => {
-        await expect(overview).toContainText(`Measured buckets · ${count} / 2`);
-        await expect(measured("Measured objects")).toHaveText(String(objects));
-        await expect(measured("Measured size")).toHaveText(`${objects * 10} B`);
-      };
       const refresh = async (index: number) => {
         snapshot = snapshots[index];
         await page.getByRole("button", { name: "Refresh", exact: true }).click();
@@ -80,7 +129,7 @@ if (process.env.RUSTFS_CONSOLE_10810 === "1") {
 
       await new BucketsPage(page).open();
       await expect(hotRow.getByRole("cell", { name: /^900\s*Initial statistics · Partial$/ })).toBeVisible();
-      await checkTotals(41, 1);
+      await checkTotals(page, 41, 1);
 
       // Both a larger live sample and a reset frontier must yield to the completed traversal.
       for (const index of [1, 2]) {
@@ -89,14 +138,14 @@ if (process.env.RUSTFS_CONSOLE_10810 === "1") {
         await expect(hotRow.getByText(/\bEstimated\b/).first()).toBeVisible();
         await expect(hotRow.getByRole("cell", { name: /^(9\.8 KiB|10\.0 KB)$/ })).toBeVisible();
         await expect(hotRow).not.toContainText(initialLabel);
-        await checkTotals(snapshot.coldCount, 1);
+        await checkTotals(page, snapshot.coldCount, 1);
       }
 
       await refresh(3);
       await expect(hotRow.getByRole("cell", { name: "51", exact: true })).toBeVisible();
       await expect(hotRow.getByRole("cell", { name: "510 B", exact: true })).toBeVisible();
       await expect(hotRow).not.toContainText(/Estimated|Initial statistics/);
-      await checkTotals(95, 2);
+      await checkTotals(page, 95, 2);
     },
   );
 }

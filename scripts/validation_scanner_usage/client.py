@@ -217,7 +217,11 @@ class Client:
                 response = exc
             with response:
                 status = response.code
+                # A bounded read can return a valid JSON prefix on early EOF.
                 raw = response.read(8 * 1024 * 1024 + 1)
+                remaining = getattr(response, "length", None)
+                if status == 200 and len(raw) <= 8 * 1024 * 1024 and isinstance(remaining, int) and remaining > 0:
+                    raise HTTPException("Incomplete Admin response")
                 request_id = response.headers.get("x-amz-request-id")
         except (HTTPException, OSError) as exc:
             self.last_evidence = self.evidence.save("admin-error", {
@@ -245,7 +249,7 @@ class Client:
         if status != 200:
             raise ProbeError(f"Admin returned HTTP {status}; inspect {self.last_evidence}", "FAIL")
         if not isinstance(value, dict):
-            raise MissingAdminResponse("Admin returned invalid JSON")
+            raise ProbeError(f"Admin response is not a JSON object; inspect {self.last_evidence}", "FAIL")
         return value
 
 

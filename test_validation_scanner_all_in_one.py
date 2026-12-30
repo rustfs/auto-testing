@@ -335,6 +335,20 @@ def _healthy_observations() -> dict:
 
 
 class TopologyAndLeaseTests(unittest.TestCase):
+    def test_scanner_observers_use_per_node_management_listeners(self):
+        topology = build_topology(nodes=["node1", "node2", "node3", "node4"])
+        self.assertEqual(topology.site_a.admin_endpoints, tuple(f"http://node{i}:9001" for i in range(1, 5)))
+        for port in (19000, 19001):
+            with self.subTest(port=port), self.assertRaisesRegex(ValueError, "endpoint collision"):
+                build_topology("configured-endpoint", site_a_admin_endpoints=[f"http://127.0.0.1:{port}"])
+        custom = ["https://node1:9443", "https://node2:9443"]
+        admins = ["https://node1:9444", "https://node2:9444"]
+        for invalid in (None, custom, custom[::-1], admins[:1], admins[:1] * 2):
+            with self.subTest(origins=invalid), self.assertRaises(ValueError):
+                build_topology("configured-endpoint", site_a_endpoints=custom, site_a_admin_endpoints=invalid)
+        topology = build_topology("configured-endpoint", site_a_endpoints=custom, site_a_admin_endpoints=admins)
+        self.assertEqual(topology.site_a.admin_endpoints, tuple(admins))
+
 
     def test_site_add_lost_reply_removes_only_the_group_created_by_this_case(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -531,7 +545,7 @@ class TopologyAndLeaseTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             driver = LiveAllInOneDriver(build_topology(run_prefix="metrics"), Evidence(Path(tmp)))
             def admin(_client, _method, path, endpoint_index=0):
-                if path.endswith("datausageinfo"):
+                if path == "/rustfs/admin/v5/dataUsage?view=DETAIL":
                     return {"scanner_epoch": 9, "scanner_cycle": 12}
                 row = dict(source="heal", checked=endpoint_index, queued=1, executed=int(endpoint_index == 3),
                            failed=0, skipped=0, missed=0)
@@ -548,6 +562,7 @@ class TopologyAndLeaseTests(unittest.TestCase):
             driver = LiveAllInOneDriver(build_topology(run_prefix="restart"), Evidence(Path(tmp)), sleep_fn=lambda _: None)
             peers = []
             def admin(_client, _method, _path, endpoint_index=0):
+                self.assertEqual((_method, _path), ("GET", "/rustfs/admin/v5/scanner?view=DETAIL"))
                 peers.append(endpoint_index)
                 if endpoint_index == 1 and peers.count(1) == 1:
                     raise ProbeError("Admin returned HTTP 500")
@@ -567,7 +582,7 @@ class TopologyAndLeaseTests(unittest.TestCase):
             samples = Mock(side_effect=[observed, {**observed, "usage_snapshot_authoritative_baseline": root}])
 
             def admin(_client, _method, path, endpoint_index=0):
-                if path.endswith("datausageinfo"):
+                if path == "/rustfs/admin/v5/dataUsage?view=DETAIL":
                     return samples()
                 return {"metrics": {"leader_lock_held_by_this_process": endpoint_index == 1}}
 
@@ -1572,14 +1587,14 @@ class EndToEndReceiptGateTests(unittest.TestCase):
                 if method == "GET" and path == "/rustfs/admin/v3/site-replication/status":
                     return {"enabled": True, "Metrics": {"failedCount": 0}}
                 response = self.admin(path)
-                if path.endswith("/scanner/status") and self.cluster.current_case == "scanner.all-in-one.restart-and-recovery":
+                if path == "/rustfs/admin/v5/scanner?view=DETAIL" and self.cluster.current_case == "scanner.all-in-one.restart-and-recovery":
                     response["metrics"] = {"leader_lock_held_by_this_process": _kw.get("endpoint_index", 0) == 3,
                                            "current_cycle_active": True, "current_cycle": self.cycle}
                 return response
 
             def admin(self, path: str, **_kwargs: object) -> dict:
                 self.admin_calls += 1
-                if path.endswith("/scanner/status"):
+                if path == "/rustfs/admin/v5/scanner?view=DETAIL":
                     if self.admin_calls == 1:
                         st = _make_scanner_status(base=0, checked=5, queued=1, executed=1)
                         st.update({"leader_epoch": self.epoch, "scanner_cycle": self.cycle})
@@ -1601,7 +1616,7 @@ class EndToEndReceiptGateTests(unittest.TestCase):
                         }
                     )
                     return st
-                # /datausageinfo: first call establishes post-mutation fence; subsequent polls advance scanner cycle.
+                # /dataUsage: first call establishes post-mutation fence; subsequent polls advance scanner cycle.
                 self.usage_polls += 1
                 if self.usage_polls >= 2:
                     self.cluster.propagate_background_duties()

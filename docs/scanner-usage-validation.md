@@ -397,11 +397,13 @@ Each invocation writes a filtered `samples.jsonl` and `result.json`. Inspect the
 
 ### Browser check
 
-The [Console E2E workflow](../console-e2e/README.md#console-e2e-in-ci) runs this check by default on Console and scanner usage changes. For local runs, use a Console build with the new field support and enable the case explicitly.
+The [Console E2E workflow](../console-e2e/README.md#console-e2e-in-ci) runs this check by default on Console and scanner usage changes. For local runs, follow the bucket suite setup there to exercise both the bundled snapshot view and the current V5 summary view.
 
 ```bash
 cd console-e2e
+BUCKET_CONSOLE_URL=http://127.0.0.1:19001 \
+BUCKET_CONSOLE_DIST="$CONSOLE_SOURCE/out/rustfs/console" \
 RUSTFS_CONSOLE_10810=1 npm test -- tests/specs/bucket-usage-10810.spec.ts
 ```
 
-This Playwright case retains real login, intercepts the bucket namespace and snapshot rows, and changes the control row on each refresh. An estimate of 1,000 must win over progress of both 1,100 and 7, remain outside measured totals, and yield to a carried value. Run the live API check too. A browser fixture alone cannot prove that the deployed server produced the estimate.
+The snapshot case retains real login, intercepts the bucket namespace and snapshot rows, and changes the control row on each refresh. An estimate of 1,000 must win over progress of both 1,100 and 7, remain outside measured totals, and yield to a carried value. The V5 case checks that unknown buckets stay out of measured totals and carried measurements are marked stale. Run the live API check too. A browser fixture alone cannot prove that the deployed server produced the estimate.
