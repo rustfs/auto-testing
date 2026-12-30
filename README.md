@@ -131,6 +131,10 @@ Run the `upload-part-client-read-timeout` case with `python3 scripts/s3_upload_p
 
 Run `python3 -m unittest test_s3_upload_part_timeout.py` to check the client's wire framing and response assertions.
 
+## Same-set MRF recovery under scanner pressure
+
+Run `scripts/run-heal-pressure-regressions.sh RUSTFS_CHECKOUT CANDIDATE_SHA mrf-same-set` against a clean RustFS checkout at the full candidate SHA for [rustfs/rustfs#11068](https://github.com/rustfs/rustfs/issues/11068). The gate requires all eight named tests to execute. On a local EC 12+4 set, two keys with only four surviving shards must remain untouched while a third key recovers from 12 to 16 copies. Separate tests cover cooldown expiry, a single remaining queue slot, retry ownership, degraded PUT and version recovery after rejoin, and durable replay after process termination. The fixtures use local drives and controlled clocks. They do not measure four-host throughput.
+
 ## Delete recovery discovery of non-bucket directories
 
 Run `python3 scripts/s3_delete_recovery_discovery.py --rustfs-bin /absolute/path/to/rustfs` with Python 3 and `boto3>=1.36,<2`. The `delete-recovery-discovery-non-bucket-dirs` case starts one RustFS process on loopback with a disposable single-drive volume and creates `.rustfs/events` and `.rustfs/audit` in the volume root, as the image does. It creates a control bucket, stops the server, truncates the logs, and restarts on the same volume with info logging. It then requires a delete-recovery `discovery_complete` event with `deferred_sources=0`, `pending_keys=0` and `completed_scans>0`, and verifies the control object is unchanged after the sweep. A positive `deferred_sources` count, a completion without a scanned source, or a missing completion fails the case.
