@@ -5,6 +5,21 @@ set -euo pipefail
 # shellcheck source=scripts/lib/codec_streaming.sh
 source "$(dirname "$0")/lib/codec_streaming.sh" "${1:?Usage: codec_streaming_integrity.sh /path/to/rustfs}"
 
+# The local summary flushes once a second. Wait for positive evidence that
+# the expected reader decoded data during this server run.
+expect_reader() {
+    local rollout=$1 stages=$2 expected='codec_streaming_(legacy|rustfs)_engine'
+    if [[ $rollout == off ]]; then expected=legacy_duplex; fi
+    for _ in {1..50}; do
+        if [[ -s $stages ]] && grep -Eq "[=;]${expected}[|]decode[|]" "$stages"; then
+            return 0
+        fi
+        sleep 0.1
+    done
+    echo "rollout=$rollout expected a decode from $expected" >&2
+    return 1
+}
+
 mkdir "$work"/d{1..4}
 mib=$((1024 * 1024))
 frame=$((mib / 2 + 32))
@@ -45,8 +60,13 @@ for shard in "${parity[@]}"; do
 done
 
 for rollout in auto off; do
-    start RUSTFS_GET_CODEC_STREAMING_ROLLOUT="$rollout" RUSTFS_OBJECT_DATA_CACHE_ENABLE=false
+    stages="$work/$rollout.stages"
+    start RUSTFS_GET_CODEC_STREAMING_ROLLOUT="$rollout" RUSTFS_OBJECT_DATA_CACHE_ENABLE=false \
+        RUSTFS_OBS_GET_STAGE_LOCAL_SUMMARY_ENABLED=true RUSTFS_OBS_GET_STAGE_LOCAL_SUMMARY_SAMPLE_RATE=1 \
+        RUSTFS_OBS_GET_STAGE_LOCAL_SUMMARY_INTERVAL_SECS=1 RUSTFS_OBS_GET_STAGE_LOCAL_SUMMARY_FILE="$stages"
     rc=0
+    # curl may leave the previous output untouched if the response ends before byte one.
+    : >"$work/body"
     status=$(s3 -o "$work/body" -w '%{http_code}' "$key" 2>"$work/read.log") || rc=$?
     received=$(wc -c <"$work/body")
     echo "rollout=$rollout http=$status curl=$rc received=$received"
@@ -54,6 +74,7 @@ for rollout in auto off; do
         { echo "Expected a failed GET after its healthy prefix" >&2; exit 1; }
     head -c "$((32 * mib))" "$work/body" >"$work/prefix"
     head -c "$((32 * mib))" "$work/payload" | cmp "$work/prefix" -
+    expect_reader "$rollout" "$stages"
     s3 -o /dev/null "$url/"
     stop
 done
