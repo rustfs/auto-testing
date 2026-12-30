@@ -17,6 +17,7 @@ import sys
 import tempfile
 import threading
 import unittest
+from unittest.mock import patch
 import urllib.parse
 import uuid
 
@@ -90,6 +91,9 @@ def _make_loopback_handler(state: _LoopbackClusterState):
 
         def _dispatch(self) -> None:
             body = self._read_body()
+            if len(self.headers.get_all("Host", [])) != 1:
+                self._send(400, b'{}')
+                return
             with state.lock:
                 state.requests_seen += 1
                 has_cap = self._has_any_cap_header()
@@ -99,7 +103,7 @@ def _make_loopback_handler(state: _LoopbackClusterState):
                 if has_cap and state.defect == "reject_health_on_cap_header" and self.path.startswith("/minio/health/"):
                     self._send(400, b"Bad capability header", content_type="text/plain")
                     return
-                if has_cap and state.defect == "diverge_admin_on_cap_header" and self.path == "/rustfs/admin/v3/info":
+                if has_cap and state.defect == "diverge_admin_on_cap_header" and self.path == fcap.CLUSTER_PATH:
                     self._send(500, b'{"error":"unexpected"}')
                     return
 
@@ -110,6 +114,14 @@ def _make_loopback_handler(state: _LoopbackClusterState):
                     return
                 if raw_path == "/minio/health/cluster":
                     self._send(200, b'{"ready":true}')
+                    return
+                if raw_path == fcap.CLUSTER_PATH:
+                    if state.defect == "missing_cluster":
+                        self._send(404, b'{}')
+                    elif state.defect == "wrong_resource":
+                        self._send(200, b'{"name":"unrelated"}')
+                    else:
+                        self._send(200, b'{"name":"cluster"}')
                     return
                 if raw_path == "/rustfs/admin/v3/info":
                     self._send(200, b'{"mode":"distributed","pools":2}')
@@ -396,8 +408,9 @@ class LiveProbeAndMixedVersionNonInterferenceTests(unittest.TestCase):
     def test_cli_probe_passes_against_1_0_x_and_1_1_0_loopback_clusters(self) -> None:
         for emit_hdr in (False, True):
             with self.subTest(emit_valid_header=emit_hdr):
-                _, endpoint = self._start_loopback(emit_valid_header=emit_hdr)
-                with tempfile.TemporaryDirectory() as tmp:
+                _, endpoint = self._start_loopback(defect="missing_cluster", emit_valid_header=emit_hdr)
+                _, admin = self._start_loopback(emit_valid_header=emit_hdr)
+                with patch.dict("os.environ", RUSTFS_ADMIN_ENDPOINT=admin), tempfile.TemporaryDirectory() as tmp:
                     out_json = Path(tmp) / "fcap-report.json"
                     rc = fcap.main(
                         [
@@ -422,13 +435,24 @@ class LiveProbeAndMixedVersionNonInterferenceTests(unittest.TestCase):
             ("drop_on_cap_header", EndpointUnavailable),
             ("reject_health_on_cap_header", CaseFailed),
             ("diverge_admin_on_cap_header", CaseFailed),
+            ("missing_cluster", CaseFailed),
+            ("wrong_resource", CaseFailed),
             ("emit_malformed_response_header", CaseFailed),
             ("emit_duplicate_response_header", CaseFailed),
         ):
             with self.subTest(defect=defect):
                 _, endpoint = self._start_loopback(defect=defect)
                 client = SigV4Client(endpoint, "test-ak", "test-sk")
-                with self.assertRaises(expected_exc):
+                _, admin = self._start_loopback(defect=defect)
+                with patch.dict("os.environ", RUSTFS_ADMIN_ENDPOINT=admin), self.assertRaises(expected_exc):
+                    fcap.case_fcap_102(client)
+
+    def test_fcap_102_requires_separate_management_origin(self) -> None:
+        client = SigV4Client("https://data.example", "test-ak", "test-sk")
+        for origin in ("", "https://DATA.example:443/", "http://admin.example", "https://admin.example/path",
+                       "https://user@admin.example", "https://admin.example?view=DETAIL", "https://admin.example#fragment"):
+            with self.subTest(origin=origin), patch.dict("os.environ", RUSTFS_ADMIN_ENDPOINT=origin):
+                with self.assertRaisesRegex(CaseFailed, "RUSTFS_ADMIN_ENDPOINT"):
                     fcap.case_fcap_102(client)
 
     def test_mixed_version_rolling_upgrade_and_rollback_non_interference(self) -> None:
@@ -443,7 +467,7 @@ class LiveProbeAndMixedVersionNonInterferenceTests(unittest.TestCase):
         self.assertEqual(sim.node_versions, ["1.0.5", "1.0.5", "1.0.4", "1.0.4"])
         for ep in sim.endpoints:
             client = SigV4Client(ep, "sim-admin", "sim-secret-canary-key")
-            res = fcap.case_fcap_102(client)
+            res = fcap._observe_fcap_102(client, client, "/rustfs/admin/v3/info")
             self.assertEqual(res["health_batches_passed"], 5)
             res_ka = fcap.case_fcap_103(client)
             self.assertEqual(res_ka["statuses"], [200, 200, 200, 200, 200])
@@ -469,7 +493,7 @@ class LiveProbeAndMixedVersionNonInterferenceTests(unittest.TestCase):
             # Verify FCAP-102/103 remain green post-rollback
             for ep in sim.endpoints:
                 client = SigV4Client(ep, "sim-admin", "sim-secret-canary-key")
-                self.assertEqual(fcap.case_fcap_102(client)["health_batches_passed"], 5)
+                self.assertEqual(fcap._observe_fcap_102(client, client, "/rustfs/admin/v3/info")["health_batches_passed"], 5)
                 self.assertEqual(fcap.case_fcap_103(client)["statuses"], [200, 200, 200, 200, 200])
 
 

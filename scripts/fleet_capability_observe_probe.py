@@ -7,9 +7,10 @@ Covers RustFS PR #9973 (`rustfs/rustfs#9973`, `rustfs/backlog#3444` PR 1):
   missing-header compatibility (`Unsupported` without RPC error), and `ClusterCapabilityManifest`
   schema-v1 + monotonic CAS transition invariants (including Copilot review fixes #discussion_r4812502933
   and #discussion_r4812502980 and A4 reversibility).
-- FCAP-102: Live cluster non-interference probe verifying S3 CRUD, Admin v3, and health
+- FCAP-102: Live cluster non-interference probe verifying S3 CRUD, Admin V5, and health
   endpoints experience zero behavior change and zero connection drops when unsolicited,
   malformed, unknown-version, partial, or duplicate capability headers are present.
+  Set RUSTFS_ADMIN_ENDPOINT to the separate HTTP(S) management origin for this case.
 - FCAP-103: Persistent HTTP keep-alive connection resilience across interleaved clean,
   `1.0.x`-style, malformed, partial, and duplicate capability headers.
 
@@ -20,7 +21,7 @@ from __future__ import annotations
 
 import argparse
 import base64
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 import hashlib
 import hmac
 import http.client
@@ -828,7 +829,7 @@ def _raw_http_request(
     own_conn = conn is None
     active_conn = conn if conn is not None else client._connection()
     try:
-        active_conn.putrequest(method.upper(), path)
+        active_conn.putrequest(method.upper(), path, skip_host=True)
         active_conn.putheader("Host", client.host_header)
         for hk, hv in headers:
             active_conn.putheader(hk, hv)
@@ -845,7 +846,25 @@ def _raw_http_request(
             active_conn.close()
 
 
+CLUSTER_PATH = "/rustfs/admin/v5/cluster"
+
+
 def case_fcap_102(client: SigV4Client) -> dict[str, Any]:
+    endpoint = os.environ.get("RUSTFS_ADMIN_ENDPOINT", "")
+    origin = urllib.parse.urlsplit(endpoint)
+    if (
+        origin.scheme not in ("http", "https") or not origin.hostname or origin.username is not None
+        or origin.path not in ("", "/") or origin.query or origin.fragment
+        or (client.scheme == "https" and origin.scheme != "https")
+    ):
+        raise CaseFailed("FCAP-102 requires a separate RUSTFS_ADMIN_ENDPOINT origin")
+    admin = replace(client, endpoint=endpoint)
+    if (admin.hostname, admin.port) == (client.hostname, client.port):
+        raise CaseFailed("RUSTFS_ADMIN_ENDPOINT must be separate from S3")
+    return _observe_fcap_102(client, admin, CLUSTER_PATH)
+
+
+def _observe_fcap_102(client: SigV4Client, admin: SigV4Client, admin_path: str) -> dict[str, Any]:
     """FCAP-102: Live S3, Admin, and health non-interference under unsolicited/malformed capability headers."""
     # 1. Baseline health checks (no capability headers = 1.0.x style)
     ready = client.request("GET", "/minio/health/ready", sign=False)
@@ -871,11 +890,11 @@ def case_fcap_102(client: SigV4Client) -> dict[str, Any]:
             raise CaseFailed(f"health/ready rejected {label} capability headers with HTTP {status}")
         _verify_any_response_capability_headers(resp_hdrs)
 
-    # 3. Optional Admin v3 /info non-interference check (accept 200 or 404/403 depending on mock vs live)
-    admin_clean = client.request("GET", "/rustfs/admin/v3/info")
-    admin_with_cap = client.request(
+    # 3. Verify that both requests actually reached the cluster resource.
+    admin_clean = admin.request("GET", admin_path)
+    admin_with_cap = admin.request(
         "GET",
-        "/rustfs/admin/v3/info",
+        admin_path,
         headers={
             RPC_CAPABILITY_BITSET_HEADER: "v99:0000000000000000:0000000000000000",
             RPC_CAPABILITY_BITSET_PROOF_HEADER: "forged-observe-only",
@@ -883,8 +902,15 @@ def case_fcap_102(client: SigV4Client) -> dict[str, Any]:
     )
     if admin_clean.status != admin_with_cap.status:
         raise CaseFailed(
-            f"Admin v3 /info behavior diverged with capability headers: clean={admin_clean.status}, with_cap={admin_with_cap.status}"
+            f"Admin behavior diverged with capability headers: clean={admin_clean.status}, with_cap={admin_with_cap.status}"
         )
+
+    if admin_path == CLUSTER_PATH:
+        for reply in (admin_clean, admin_with_cap):
+            require_status(reply, 200, "GetCluster")
+            record = reply.json()
+            if not isinstance(record, dict) or record.get("name") != "cluster":
+                raise CaseFailed("GetCluster did not return the V5 cluster resource")
 
     # 4. S3 bucket & object CRUD parity with and without malformed capability headers
     bucket = unique_bucket("fcap102")
