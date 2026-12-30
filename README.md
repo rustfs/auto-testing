@@ -237,6 +237,22 @@ scripts/validation_transport/h2_peer_bootstrap.sh <locally available RustFS cand
 
 Run with Docker Compose and curl with AWS SigV4 support. The default workload lasts 60 seconds. Set `RUSTFS_H2_BOOTSTRAP_TEST_SECONDS=480` to cover the observation window reported in [#9811](https://github.com/rustfs/rustfs/issues/9811). The runner prints the evidence directory and removes the containers, network, and volumes it created. This case covers normal concurrent S3 traffic during a DNS-backed startup. Delayed DNS and per-connection profile selection are exercised by the transport tests.
 
+## Inter-node RPC recovery after clock correction
+
+Case `s3.rpc-clock-recovery` covers [#11014](https://github.com/rustfs/rustfs/issues/11014). Four disposable Docker nodes share a process-local wall-clock offset. The runner checks the clock in each container at zero offset and each server's HTTP Date at the peak, writes and reads an object at +240 seconds and again at +360 seconds, and corrects the clocks after each step. Within 30 seconds of each correction, a fresh PUT and cross-node GET must succeed with a current Last-Modified timestamp and the original and peak objects must still match byte for byte. A final sweep writes at 711 successive offsets within 300 seconds to exercise disjoint replay windows. The client and host clocks remain unchanged.
+
+Use Docker, OpenSSL and curl with AWS SigV4. Extend a local Ubuntu-based RustFS glibc candidate with [libfaketime](https://github.com/wolfcw/libfaketime) before running the case.
+
+```bash
+docker build -t rustfs-clock-test - <<'DOCKERFILE'
+FROM rustfs-glibc-candidate
+USER root
+RUN apt-get update && apt-get install -y --no-install-recommends ca-certificates libfaketime && ln -s /usr/lib/*/faketime/libfaketimeMT.so.1 /opt/libfaketime.so.1
+USER rustfs
+DOCKERFILE
+scripts/validation_transport/rpc_clock_recovery.sh rustfs-clock-test
+```
+
 ## Multipart UploadPart ETag spelling over HTTP/1
 
 Case `s3.multipart-upload-part-etag-case` starts a disposable single-drive candidate in Docker. It reads the original response headers from UploadPart over HTTP/1.0 and HTTP/1.1, requires one quoted `ETag` header per part, uses those values to complete each upload, and compares the downloaded bytes with the two parts. A mismatched part tag must return `400 InvalidPart` and leave the object absent.
