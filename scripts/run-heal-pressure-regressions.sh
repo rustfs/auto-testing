@@ -14,23 +14,26 @@ if [[ "$(git rev-parse HEAD)" != "$2" || -n "$(git status --porcelain)" ]]; then
 fi
 export RUST_MIN_STACK=33554432
 
+summary="$(mktemp)"
+trap 'rm -f -- "$summary"' EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
 run_case() {
-    local summary
     local target=(--lib)
     if [[ -n "${3:-}" ]]; then
         target=(--test "$3")
     fi
-    summary="$(mktemp)"
     if ! cargo test --locked -p "$1" "${target[@]}" "$2" -- --exact | tee "$summary" ||
         ! grep -Fxq "test $2 ... ok" "$summary"; then
-        rm -f -- "$summary"
         return 1
     fi
-    rm -f -- "$summary"
 }
 
 case "$3" in
     mrf-same-set)
+        run_case rustfs-ecstore set_disk::ops::heal::heal_result_report_tests::read_quorum_failure_scope_requires_complete_object_evidence
+        run_case rustfs-ecstore set_disk::ops::heal::heal_result_report_tests::read_quorum_failure_scope_keeps_version_probe_timeouts_unknown
+        run_case rustfs-madmin heal_commands::tests::read_quorum_failure_scope_stays_local
         run_case rustfs-heal heal::manager::tests::heal_quorum_cooldown_recovers_ec_12_4_alongside_four_shard_residue
         run_case rustfs-heal heal::manager::tests::heal_quorum_cooldown_excludes_online_subquorum_objects
         run_case rustfs-heal heal::manager::tests::heal_quorum_cooldown_hands_first_slot_to_waiting_mrf

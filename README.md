@@ -133,7 +133,7 @@ Run `python3 -m unittest test_s3_upload_part_timeout.py` to check the client's w
 
 ## Same-set MRF recovery under scanner pressure
 
-Run `scripts/run-heal-pressure-regressions.sh RUSTFS_CHECKOUT CANDIDATE_SHA mrf-same-set` against a clean RustFS checkout at the full candidate SHA for [rustfs/rustfs#11068](https://github.com/rustfs/rustfs/issues/11068). The gate requires all eight named tests to execute. On a local EC 12+4 set, two keys with only four surviving shards must remain untouched while a third key recovers from 12 to 16 copies. Separate tests cover cooldown expiry, a single remaining queue slot, retry ownership, degraded PUT and version recovery after rejoin, and durable replay after process termination. The fixtures use local drives and controlled clocks. They do not measure four-host throughput.
+Run `scripts/run-heal-pressure-regressions.sh RUSTFS_CHECKOUT CANDIDATE_SHA mrf-same-set` against a clean RustFS checkout at the full candidate SHA for [rustfs/rustfs#11068](https://github.com/rustfs/rustfs/issues/11068). The gate requires all eleven named tests including ECStore classification and admin wire locality to execute. On a local EC 12+4 set, two keys with only four surviving shards must remain untouched while a third key recovers from 12 to 16 copies. Separate tests cover cooldown expiry, a single remaining queue slot, retry ownership, degraded PUT and version recovery after rejoin, and durable replay after process termination. The fixtures use local drives and controlled clocks. They do not measure four-host throughput.
 
 ## Delete recovery discovery of non-bucket directories
 
