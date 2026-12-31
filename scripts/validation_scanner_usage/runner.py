@@ -14,7 +14,7 @@ import shutil
 import signal
 import sys
 import time
-from uuid import UUID
+from uuid import UUID, uuid4
 
 from .client import Client, Evidence, ProbeError, bucket_view, endpoint_url, integer, run_command, sha256, utc_now
 from .contracts import CASES, assertion_id, select_cases
@@ -364,7 +364,7 @@ class PublicProbe:
 
     def snapshot_estimate(self, bucket):
         """Validate a separate verified estimate beside a measured snapshot row."""
-        snapshot = self.client.admin("/rustfs/admin/v3/datausageinfo?view=snapshot")
+        snapshot = self.client.admin("/rustfs/admin/v5/dataUsage?view=DETAIL")
         if "snapshot_view" not in snapshot:
             raise ProbeError("Candidate lacks the strict usage snapshot view", "UNSUPPORTED")
         require(snapshot.get("snapshot_view") is True, "Strict usage snapshot view is not enabled", "FAIL")
@@ -389,7 +389,7 @@ class PublicProbe:
         require(completed_ms > 0, "Strict usage snapshot observed completion time is zero", "FAIL")
         cert_ms = (view["certificate"]["certified_at"]["secs_since_epoch"] * 1000
                    + view["certificate"]["certified_at"]["nanos_since_epoch"] // 1_000_000)
-        account = self.client.admin("/rustfs/admin/v3/accountinfo?view=snapshot")
+        account = self.client.admin("/rustfs/admin/v5/account/usage?view=DETAIL")
         buckets = account.get("buckets")
         require(isinstance(buckets, list), "Account snapshot response has no buckets list", "FAIL")
         entries = [item for item in buckets if isinstance(item, dict) and item.get("name") == bucket]
@@ -445,8 +445,32 @@ class PublicProbe:
         epoch, cycle = before.get("scanner_epoch"), before.get("scanner_cycle")
         require(integer(epoch) and integer(cycle),
                 "Usage reset recovery requires the published scanner epoch and cycle identity", "UNSUPPORTED")
-        reset = self.client.admin_post("/rustfs/admin/v3/scanner/usage-state/reset",
-                                       b'{"mode":"full-rebuild"}')
+        scanner = self.client.admin("/rustfs/admin/v5/scanner")
+        require(scanner.get("name") == "scanner" and scanner.get("etag"), "Missing scanner revision", "FAIL")
+        request_id = str(uuid4())
+        payload = {"etag": scanner["etag"], "reason": "exercise full usage rebuild", "validateOnly": False,
+                   "requestId": request_id}
+        receipt = self.client.admin_post("/rustfs/admin/v5/scanner:resetUsage", json.dumps(payload).encode())
+        name = receipt.get("name")
+        prefix = "operations/scanner-reset-"
+        require(isinstance(name, str) and name.startswith(prefix), "Missing scanner reset operation", "FAIL")
+        try:
+            operation_id = UUID(name[len(prefix):])
+        except ValueError as exc:
+            raise ProbeError("Malformed scanner reset operation ID", "FAIL") from exc
+        require(operation_id.version == 4 and name == prefix + str(operation_id),
+                "Invalid scanner reset operation", "FAIL")
+        deadline = time.monotonic() + 120
+        while receipt.get("name") == name and receipt.get("done") is False and time.monotonic() < deadline:
+            time.sleep(0.5)
+            receipt = self.client.admin("/rustfs/admin/v5/" + name)
+        intent = receipt.get("response") or {}
+        require(receipt.get("name") == name and receipt.get("done") is True and "error" not in receipt
+                and receipt.get("metadata", {}).get("state") == "SUCCEEDED"
+                and receipt["metadata"].get("target") == "scanner"
+                and intent.get("state") == "COMPLETED" and isinstance(intent.get("reset"), dict),
+                "Full-rebuild usage reset was not confirmed", "FAIL")
+        reset = intent["reset"]
         require(reset.get("status") == "reset" and reset.get("mode") == "full-rebuild"
                 and reset.get("usage_state") == "bootstrap-pending",
                 "Full-rebuild usage reset did not report a bootstrap-pending reset", "FAIL")

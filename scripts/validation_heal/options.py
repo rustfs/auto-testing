@@ -17,7 +17,7 @@ from urllib.parse import quote
 import uuid
 
 try:
-    from .heal_probe import Probe, compare_inventories, payload, require, save
+    from .heal_probe import Probe, admitted_journal_task, compare_inventories, journal_status, payload, require, save
     from .heal_workload import Recorder, verify_seed
     from .healthy import BASE_OPTIONS, Fleet, physical_content, validate_rejection, validate_topology
     from .inspector import verify as verify_inspector
@@ -30,7 +30,7 @@ try:
     from . import orphan
     from .execution_policy import require_reviewed_candidate_or_sweep
 except ImportError:
-    from heal_probe import Probe, compare_inventories, payload, require, save
+    from heal_probe import Probe, admitted_journal_task, compare_inventories, journal_status, payload, require, save
     from heal_workload import Recorder, verify_seed
     from healthy import BASE_OPTIONS, Fleet, physical_content, validate_rejection, validate_topology
     from inspector import verify as verify_inspector
@@ -219,27 +219,28 @@ def selection(branch, options, mapped):
 
 
 def request_path(branch, bucket):
-    if branch.startswith('selector-'): return '/rustfs/admin/v3/heal/'
-    if branch == 'remove-true': return '/rustfs/admin/v3/heal/' + quote(bucket, safe='')
+    if branch.startswith('selector-'): return 'heal/'
+    if branch == 'remove-true': return 'heal/' + quote(bucket, safe='')
     key = 'scope/' if branch.startswith('recursive-') else KEYS[0]
-    return '/rustfs/admin/v3/heal/' + quote(bucket, safe='') + '/' + quote(key, safe='/')
+    return 'heal/' + quote(bucket, safe='') + '/' + quote(key, safe='/')
 
 
 def run_request(probe, fleet, path, options, active, *, rejected=False):
     raw = fleet.record('A10-admission', probe.admin(path, [], json.dumps(options).encode()))
-    if raw.get('httpStatus') == 200 and isinstance(raw.get('response'), dict) and raw['response'].get('clientToken'):
-        active.append((path, raw['response']['clientToken']))
+    if raw.get('httpStatus') == 200 and isinstance(raw.get('response'), dict) and raw['response'].get('jobId'):
+        active.append((path, raw['response']['jobId']))
     if rejected:
         validate_rejection(raw, 'InvalidArgument')
         return raw
     require(raw.get('httpStatus') == 200 and isinstance(raw.get('response'), dict)
             and active and active[-1][0] == path, 'A10 admission omitted its exact token')
     token = active[-1][1]
+    task = admitted_journal_task(fleet, raw) if path == 'heal/' else token
     deadline = time.monotonic() + 180
     while True:
-        raw = fleet.record('A10-status', probe.admin(path, [('clientToken', token)], b''))
+        raw = fleet.record('A10-status', probe.admin(path, [('jobId', token)], b''))
         require(raw.get('httpStatus') == 200 and isinstance(raw.get('response'), dict), 'A10 original status is unavailable')
-        status = raw['response']
+        status = journal_status(fleet, task, raw['response'])
         if status.get('summary') != 'running': break
         require(time.monotonic() < deadline, 'A10 task exceeded its frozen budget')
         time.sleep(.2)
@@ -248,14 +249,43 @@ def run_request(probe, fleet, path, options, active, *, rejected=False):
         peer = Probe(probe.binding, endpoint)
         convergence = time.monotonic() + 30
         while True:
-            repeat = fleet.record('A10-retained-status', peer.admin(path, [('clientToken', token)], b''))
+            repeat = fleet.record('A10-retained-status', peer.admin(path, [('jobId', token)], b''))
             require(repeat.get('httpStatus') == 200 and isinstance(repeat.get('response'), dict), 'A10 retained task status is missing')
-            if (repeat['response'].get('settings') == options and peer_status_equal(status, repeat['response'],
+            retained = journal_status(fleet, task, repeat['response'])
+            if (retained.get('settings') == options and peer_status_equal(status, retained,
                     task=(path, token), peer_task=(path, token))): break
             require(time.monotonic() < convergence, 'A10 original responsibility did not converge on every peer')
             time.sleep(.2)
     active.remove((path, token))
+    if path != 'heal/' and status.get('summary') == 'stopped':
+        status = journal_status(fleet, admitted_journal_task(fleet, {'response': {'jobId': token}}, scoped=True), status)
     return status
+
+
+def validate_directory_candidate(status, bucket, options, mapped):
+    """A nonrecursive slash candidate is skipped, never proof of repair or authoritative absence."""
+    outcome = status.get('outcome') or {}
+    expected = dict(processed=1, healed=0, unchanged=0, skipped=1, failed=0,
+                    unknown=1, attemptFailures=0, overflowed=False)
+    require(options['recursive'] is False and status.get('bucket') == bucket and status.get('prefix') == 'scope/'
+            and status.get('settings') == options and status.get('summary') == 'finished'
+            and status.get('truncated') is False and outcome.get('objectsTruncated') is False
+            and outcome.get('coverage') == 'complete' and outcome.get('execution') == {'state': 'completed'}
+            and outcome.get('counters') == expected
+            and all(type(outcome['counters'][key]) is type(value) for key, value in expected.items())
+            and all(key != 'scope/' for _, key, _ in mapped)
+            and any(key.startswith('scope/') for _, key, _ in mapped),
+            'A10 directory candidate hid work, changed scope or claimed a repair')
+    rows = outcome.get('objects')
+    require(isinstance(rows, list) and len(rows) == 1 and rows[0].get('disposition') == {'state': 'unknown'},
+            'A10 requires one skipped directory candidate')
+    identity = rows[0]['identity']
+    incarnation = uuid.UUID(identity['bucketIncarnationId'])
+    require(incarnation.int and identity == dict(kind='object', bucket=bucket, object='scope/', versionId=None,
+            poolIndex=options['pool'], setIndex=options['set'], bucketIncarnationId=str(incarnation)),
+            'A10 directory candidate named a different physical target')
+    return {'directoryCandidateSkipped': True, 'selectedACKs': 0, 'repairedACKs': 0,
+            'canonicalCounters': expected, 'repairPassClaimed': False}
 
 
 def validate_outcome(status, mapped, selected, repaired, options, *, absent=frozenset()):
@@ -266,6 +296,10 @@ def validate_outcome(status, mapped, selected, repaired, options, *, absent=froz
     if not selected:
         buckets = {identity[0] for identity in mapped}
         require(not repaired and len(buckets) == 1, 'A10 absent prefix changed its physical scope or claimed a repair')
+        # A trailing-slash listing artifact is not a missing object. Keep the
+        # original exact permanent-error proof for historic terminal records.
+        if str(status.get('name', '')).startswith('healJobs/') and status.get('summary') == 'finished':
+            return validate_directory_candidate(status, next(iter(buckets)), options, mapped)
         proof = validate_absent_request(status, next(iter(buckets)), 'scope/', options)
         return {**proof, 'exactPrefixNotFound': True, 'selectedACKs': 0, 'repairedACKs': 0}
     require(status.get('summary') == 'finished' and status.get('settings') == options
@@ -388,7 +422,7 @@ def scope_probe(fleet, probe, binding, recorder, bucket, topology, fixture, bran
     else:
         repaired = {(target['bucket'], target['key'], target['versionId']) for target in targets} & selected
         terminal = validate_outcome(status, mapped, selected, repaired, options)
-        if not selected:
+        if terminal.get('exactPrefixNotFound'):
             require('Object not found: ' + bucket + '/scope/' in status.get('detail', ''), 'A10 exact prefix failure names another key')
     physical = physical_selection(original, after, targets, selected)
     verify_parts(fleet, {identity: target for identity, target in data.items() if identity in selected},
@@ -583,7 +617,7 @@ def run_instance(args, topology, nodes, branch, fixture, phase):
         result.update(verdict='FAIL', failure={'type': type(exc).__name__, 'message': str(exc)})
     finally:
         for path, token in active:
-            try: fleet.record('A10-stop-unresolved-original-token', probe.admin(path, [('clientToken', token), ('forceStop', 'true')], b''))
+            try: fleet.record('A10-stop-unresolved-original-token', probe.admin(path, [('jobId', token), ('cancel', 'true')], b''))
             except Exception as exc: fleet.record('A10-stop-error', {'error': str(exc)})
         unresolved = recorder is not None and recorder.pending is not None
         incomplete_restore = hasattr(fleet, 'a10_orphan_authority') and not fleet.a10_orphan_restored

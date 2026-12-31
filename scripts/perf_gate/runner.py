@@ -211,9 +211,9 @@ class LivePerfGateDriver:
             for idx in range(len(self.hosts)):
                 try:
                     try:
-                        admin.admin("/rustfs/admin/v3/scanner/status", endpoint_index=idx)
+                        admin.admin("/rustfs/admin/v5/scanner?view=DETAIL", endpoint_index=idx)
                     except TypeError:
-                        admin.admin("/rustfs/admin/v3/scanner/status")
+                        admin.admin("/rustfs/admin/v5/scanner?view=DETAIL")
                     if hasattr(admin, "s3"):
                         try:
                             admin.s3("list-buckets", endpoint_index=idx)
@@ -446,7 +446,7 @@ class LivePerfGateDriver:
                         current_mode = mode
                     snap_start = collector.collect_once()
                     status_before = (
-                        admin.admin("/rustfs/admin/v3/scanner/status") if mode == "C" else {}
+                        admin.admin("/rustfs/admin/v5/scanner?view=DETAIL") if mode == "C" else {}
                     )
                     workloads = []
                     for method in self.profile.methods:
@@ -466,7 +466,7 @@ class LivePerfGateDriver:
                                 )
                             )
                     status_after = (
-                        admin.admin("/rustfs/admin/v3/scanner/status") if mode == "C" else {}
+                        admin.admin("/rustfs/admin/v5/scanner?view=DETAIL") if mode == "C" else {}
                     )
                     snap_end = collector.collect_once()
                     phases.append(
@@ -504,7 +504,7 @@ class LivePerfGateDriver:
                     env["RUSTFS_SCANNER_SPEED"] = speed
                     self._apply_cluster_env(env, admin)
                     snap_start = collector.collect_once()
-                    st_before = parse_scanner_status(admin.admin("/rustfs/admin/v3/scanner/status"))
+                    st_before = parse_scanner_status(admin.admin("/rustfs/admin/v5/scanner?view=DETAIL"))
                     t0 = self._clock_fn()
                     wl = self._run_tracked_warp(
                         "mixed",
@@ -518,7 +518,7 @@ class LivePerfGateDriver:
                         warp_bin=self.warp_bin,
                     )
                     elapsed_s = max(0.001, self._clock_fn() - t0)
-                    raw_after = admin.admin("/rustfs/admin/v3/scanner/status")
+                    raw_after = admin.admin("/rustfs/admin/v5/scanner?view=DETAIL")
                     snap_end = collector.collect_once()
                     st_after = parse_scanner_status(raw_after)
                     scanned_delta = max(0, st_after["objects_scanned"] - st_before["objects_scanned"])
@@ -540,7 +540,7 @@ class LivePerfGateDriver:
                 target_hours = 24.0 if case_id.endswith("24h") else 6.0
                 min_windows = max(4, int(os.environ.get("RUSTFS_SOAK_MIN_WINDOWS", "4")))
                 self._apply_cluster_env(dict(DEFAULT_ALL_IN_ONE_ENV), admin)
-                status_before = admin.admin("/rustfs/admin/v3/scanner/status")
+                status_before = admin.admin("/rustfs/admin/v5/scanner?view=DETAIL")
                 soak_samples: list[dict[str, Any]] = []
                 start_mono = self._clock_fn()
                 idx = 0
@@ -562,7 +562,7 @@ class LivePerfGateDriver:
                         warp_bin=self.warp_bin,
                     )
                     host_snap = collector.collect_once()
-                    st_raw = admin.admin("/rustfs/admin/v3/scanner/status")
+                    st_raw = admin.admin("/rustfs/admin/v5/scanner?view=DETAIL")
                     st = parse_scanner_status(st_raw)
                     node_metrics: dict[str, dict[str, Any]] = {}
                     node_errors: dict[str, str] = {}
@@ -614,8 +614,8 @@ class LivePerfGateDriver:
                                 cleanup_status="FAIL",
                             )
 
-                status_after = admin.admin("/rustfs/admin/v3/scanner/status")
-                final_usage = admin.admin("/rustfs/admin/v3/datausageinfo")
+                status_after = admin.admin("/rustfs/admin/v5/scanner?view=DETAIL")
+                final_usage = admin.admin("/rustfs/admin/v5/dataUsage?view=DETAIL")
                 collector.stop()
                 cleanup_report = self._cleanup_cluster(admin)
                 cleanup_done = True

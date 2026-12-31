@@ -271,13 +271,13 @@ class HealShardOracleTest(unittest.TestCase):
                 self.assertTrue(any(start < 1024**2 <= end for start, end in requested))
 
     def test_bucket_and_literal_object_routes_keep_the_original_token_for_status(self):
-        for key, expected_path in (("", "/rustfs/admin/v3/heal/fixture"),
-                                   ("literal%2F/key", "/rustfs/admin/v3/heal/fixture/literal%252F/key")):
+        for key, expected_path in (("", "heal/fixture"),
+                                   ("literal%2F/key", "heal/fixture/literal%252F/key")):
             calls = []
             def admin(path, query, body):
                 calls.append((path, copy.deepcopy(query), body))
                 if not query:
-                    return {"httpStatus": 200, "response": {"clientToken": "original-token"}}
+                    return {"httpStatus": 200, "response": {"jobId": "original-token"}}
                 return {"httpStatus": 200, "response": HealHealthyOracleTest().receipt()}
             active, admissions = [], []
             run_task(types.SimpleNamespace(admin=admin), types.SimpleNamespace(record=lambda label, value: value),
@@ -285,10 +285,10 @@ class HealShardOracleTest(unittest.TestCase):
                      option_overrides={"recursive": True}, admissions=admissions)
             self.assertEqual(len(calls), 4)
             self.assertTrue(all(path == expected_path for path, _, _ in calls))
-            self.assertTrue(all(query == [("clientToken", "original-token")] for _, query, _ in calls[1:]))
+            self.assertTrue(all(query == [("jobId", "original-token")] for _, query, _ in calls[1:]))
             self.assertTrue(json.loads(calls[0][2])["recursive"])
             self.assertEqual(active, [])
-            self.assertEqual(admissions, [{"path": expected_path, "clientToken": "original-token"}])
+            self.assertEqual(admissions, [{"path": expected_path, "jobId": "original-token"}])
 
     def test_exact_coordinator_rejection_is_branch_scoped_and_never_admits_a_task(self):
         body = ('<?xml version="1.0" encoding="UTF-8"?><Error><Code>InternalError</Code>'
@@ -311,7 +311,7 @@ class HealShardOracleTest(unittest.TestCase):
         self.assertEqual(result["admissionState"], "coordination-rejected")
         self.assertEqual(result["httpStatus"], 500)
         self.assertFalse(result["taskAdmitted"])
-        self.assertIsNone(result["clientToken"])
+        self.assertIsNone(result["jobId"])
         self.assertFalse(result["responsibilityReported"])
         self.assertEqual(len(calls), 1)
         self.assertEqual(result["requestWindow"]["requestId"], "request-123")
@@ -337,7 +337,7 @@ class HealShardOracleTest(unittest.TestCase):
                 with self.assertRaisesRegex(ValueError, "reviewed coordinator failure"):
                     validate_coordination_rejection(changed)
         request = {"method": "POST", "httpStatus": 500,
-            "path": "/rustfs/admin/v3/heal/fixture/objects/0008.bin",
+            "path": "heal/fixture/objects/0008.bin",
             "startedAt": "2026-10-23T06:03:32.490+00:00",
             "finishedAt": "2026-10-23T06:03:32.520+00:00", "response": exact["response"],
             "requestId": "request-123", "endpoint": "node1", "serviceNode": "vm000",
@@ -2175,7 +2175,7 @@ class HealRuntimeStatusTest(unittest.TestCase):
         fleet = types.SimpleNamespace(record=lambda label, value: value)
         binding = {"endpoints": {"node1": "one", "node2": "two", "node3": "three", "node4": "four"}}
         with patch("scripts.validation_heal.status.observations", return_value=good), \
-             patch("scripts.validation_heal.status.TimedProbe", return_value=types.SimpleNamespace(admin=lambda *args: good["node1"]["background"])):
+             patch("scripts.validation_heal.status.TimedProbe", return_value=types.SimpleNamespace(admin=lambda *args, method: good["node1"]["background"])):
             result = watch_startup(fleet, binding, None, types.SimpleNamespace(is_set=lambda: False))
             self.assertEqual(result["verdict"], "PASS")
             self.assertTrue(result["rawBracketedCliWindow"])
@@ -2187,7 +2187,7 @@ class HealRuntimeStatusTest(unittest.TestCase):
             result = watch_startup(fleet, binding, None, types.SimpleNamespace(is_set=lambda: False))
             self.assertEqual(result["verdict"], "NOT_OBSERVED")
         with patch("scripts.validation_heal.status.observations", return_value=good), \
-             patch("scripts.validation_heal.status.TimedProbe", return_value=types.SimpleNamespace(admin=lambda *args: {"httpStatus": 200, "response": self.background()})), \
+             patch("scripts.validation_heal.status.TimedProbe", return_value=types.SimpleNamespace(admin=lambda *args, method: {"httpStatus": 200, "response": self.background()})), \
              patch("scripts.validation_heal.status.time.monotonic", side_effect=[0, 1, 31]), \
              patch("scripts.validation_heal.status.time.sleep"):
             self.assertEqual(watch_startup(fleet, binding, None, types.SimpleNamespace(is_set=lambda: False))["verdict"], "NOT_OBSERVED")
@@ -3622,7 +3622,7 @@ class HealMultiLossMemberReadinessTest(unittest.TestCase):
             with self.subTest(kind=kind), patch("scripts.validation_heal.versions.Probe", return_value=reader), \
                  patch("scripts.validation_heal.versions.time.sleep") as sleep, self.assertRaises(ValueError):
                 wait_all_members_online(probe, fleet, snapshot, "before-task")
-            reader.admin.assert_called_once_with("/rustfs/admin/v3/info", [], b"", method="GET")
+            reader.admin.assert_called_once_with("/rustfs/admin/v5/cluster", [("view", "DETAIL")], b"", method="GET")
             sleep.assert_not_called()
 
     def test_polling_records_each_endpoint_and_never_admits_a_heal(self):
@@ -3644,7 +3644,7 @@ class HealMultiLossMemberReadinessTest(unittest.TestCase):
         self.assertEqual(set(result["views"]), set(readers))
         for reader in readers.values():
             self.assertEqual(reader.admin.call_count, 2)
-            self.assertTrue(all(call.args == ("/rustfs/admin/v3/info", [], b"")
+            self.assertTrue(all(call.args == ("/rustfs/admin/v5/cluster", [("view", "DETAIL")], b"")
                                 and call.kwargs == {"method": "GET"} for call in reader.admin.call_args_list))
         self.assertEqual(sum("proof" in call.args[0] for call in fleet.record.call_args_list), 2)
         sleep.assert_called_once()

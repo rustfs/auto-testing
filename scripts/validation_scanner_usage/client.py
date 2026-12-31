@@ -109,11 +109,18 @@ class NoSignedRedirects(request.HTTPRedirectHandler):
         return None
 
 
+def management_url(endpoint):
+    parsed = parse.urlsplit(endpoint_url(endpoint))
+    if parsed.port != 9000:
+        raise ProbeError("An explicit management endpoint is required for a custom S3 port", "BLOCKED")
+    return parsed._replace(netloc=parsed.netloc.rsplit(":", 1)[0] + ":9001").geturl()
+
+
 class Client:
     def __init__(self, endpoints, admin_endpoints, evidence, *, aws_bin="aws", timeout=30,
                  region="us-east-1", environment=None):
         self.endpoints = [endpoint_url(value) for value in endpoints]
-        self.admin_endpoints = [endpoint_url(value) for value in admin_endpoints] or self.endpoints
+        self.admin_endpoints = [endpoint_url(value) for value in admin_endpoints] or [management_url(url) for url in self.endpoints]
         self.evidence = evidence
         self.aws_bin = aws_bin
         self.timeout = timeout
@@ -142,7 +149,7 @@ class Client:
         return text
 
     def s3(self, operation, *arguments, endpoint_index=0):
-        command = [self.aws_bin, "--endpoint-url", self.endpoints[endpoint_index], "--no-cli-pager",
+        command = [self.aws_bin, "--endpoint-url", self.endpoints[endpoint_index],
                    "--region", self.region, "--cli-connect-timeout", str(max(1, int(self.timeout))),
                    "--cli-read-timeout", str(max(1, int(self.timeout))), "s3api", operation, *map(str, arguments)]
         result = run_command(command, self.timeout, self.environment)
@@ -167,13 +174,15 @@ class Client:
             raise ProbeError(f"S3 {operation} returned a non-object response")
         return value
 
-    def admin(self, path="/rustfs/admin/v3/datausageinfo", endpoint_index=0):
+    def admin(self, path="/rustfs/admin/v5/dataUsage?view=DETAIL", endpoint_index=0):
         return self._admin("GET", path, b"", None, endpoint_index)
 
     def admin_post(self, path, body, endpoint_index=0):
         return self._admin("POST", path, bytes(body), "application/json", endpoint_index)
 
     def _admin(self, method, path, body, content_type, endpoint_index):
+        if not path.startswith("/rustfs/admin/v5/") or self.admin_endpoints[endpoint_index] in self.endpoints:
+            raise ProbeError("Expected V5 on a distinct management listener", "BLOCKED")
         url = self.admin_endpoints[endpoint_index] + path
         now = datetime.now(timezone.utc)
         stamp, day = now.strftime("%Y%m%dT%H%M%SZ"), now.strftime("%Y%m%d")

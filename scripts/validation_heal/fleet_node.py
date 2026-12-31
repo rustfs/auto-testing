@@ -687,6 +687,7 @@ def reserve(request):
     (state / "rustfs").chmod(0o500)
     require(digest(state / "rustfs") == binary_sha, "copied candidate binary differs")
     config = {**background, "RUSTFS_ACCESS_KEY": request["access"], "RUSTFS_SECRET_KEY": request["secret"],
+              "RUSTFS_ADMIN_LEGACY_ON_S3": "false",
               "RUSTFS_ADDRESS": ":9000", "RUSTFS_CONSOLE_ADDRESS": ":9001", "RUSTFS_CONSOLE_ENABLE": "false",
               "RUSTFS_HEAL_TASK_TIMEOUT_SECS": "300"}
     env_file = state / "service.env"

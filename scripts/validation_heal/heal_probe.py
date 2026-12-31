@@ -201,6 +201,168 @@ class NoRedirect(request.HTTPRedirectHandler):
         raise ValueError("Admin redirects are prohibited")
 
 
+class HealJobId(str):
+    """Keep the admission revision with the handle until the owner can clean up."""
+
+    def __new__(cls, job_id, etag, digest):
+        value = super().__new__(cls, job_id)
+        value.etag, value.digest = etag, digest
+        return value
+
+    def __getnewargs__(self):
+        return str(self), self.etag, self.digest
+
+
+class JournalTask(str):
+    """The on-disk task identity is independent of the public job resource."""
+
+    def __new__(cls, task, job):
+        require(isinstance(job, HealJobId) and str(uuid.UUID(task)) == task and uuid.UUID(task).int
+                and hashlib.sha256(task.encode()).hexdigest() == job.digest,
+                "wrong admitted task for the journal")
+        value = super().__new__(cls, task)
+        value.job = job
+        return value
+
+    def __getnewargs__(self):
+        return str(self), self.job
+
+
+def admitted_journal_task(fleet, admission, *, scoped=False):
+    """Match only the admitted digest in bounded logs from this fleet's service units."""
+    handle = admission["response"].get("jobId")
+    require(isinstance(handle, HealJobId) and (bool(handle.bucket) if scoped else not handle.bucket and not handle.prefix),
+            "wrong V5 journal admission scope")
+    deadline = time.monotonic() + 10
+    while True:
+        for node in fleet.nodes:
+            log = fleet.remote(node, "logs")["journal"]
+            for task in re.findall(r"\b[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}\b", log):
+                if hashlib.sha256(task.encode()).hexdigest() == handle.digest:
+                    return JournalTask(task, handle)
+        require(time.monotonic() < deadline, "admitted task digest did not match a run-owned journal event")
+        time.sleep(.1)
+
+
+def journal_status(fleet, task, value):
+    """Compare the signed task aggregate with the separately captured physical report."""
+    if not isinstance(task, JournalTask) or value.get("summary") == "running":
+        return value
+    evidence = fleet.record("root-terminal-witness", {
+        node: fleet.remote(node, "task-records", taskId=str(task)) for node in fleet.nodes
+    })
+    reports = [row["value"] for sample in evidence.values() for row in sample["records"]
+               if row["kind"] == "report" and row["present"]]
+    require(len(reports) == 1 and reports[0].get("schema") == 1 and reports[0]["terminal"]["task_id"] == task,
+            "missing or ambiguous original terminal witness")
+    report = reports[0]
+    outcome, observed = report["outcome"], value["outcome"]
+    require(value.get("taskIdDigest") == task.job.digest
+            and all(canonical(outcome[key]) == canonical(observed[key]) for key in ("execution", "coverage", "counters")),
+            "signed aggregate differs from the original physical report")
+    if task.job.bucket:
+        rows = [{"identity": item["identity"], "disposition": item["disposition"]} for item in outcome["objects"]]
+        require(observed["objects"] == rows and observed["objectsTruncated"] == outcome["objectsTruncated"]
+                and all(row["identity"]["bucket"] == task.job.bucket
+                        and row["identity"]["object"].startswith(task.job.prefix) for row in rows),
+                "scoped task differs from the original physical report")
+    else:
+        require(observed["objects"] == []
+                and observed.get("objectsTruncated") is (outcome["objectsTruncated"] or bool(outcome["objects"])),
+                "root task exposed object identities or lost truncation")
+    # The signed control response omits diagnostic text. Use the independent
+    # disk report for the original failure assertions only after comparing it.
+    merged = {**value, "outcome": outcome, "outcomeSource": "original-physical-report"}
+    status = report["terminal"]["status"]
+    if isinstance(status, dict) and "Failed" in status:
+        merged["detail"] = status["Failed"]["error"]
+    return merged
+
+
+def management_origin(probe):
+    parsed = urlsplit(probe.endpoint)
+    port = probe.binding.get("managementPorts", {}).get(probe.endpoint_name, 9001 if parsed.port == 9000 else None)
+    require(type(port) is int and 1024 <= port <= 65535 and port != parsed.port,
+            "a distinct management port must be bound to this test node")
+    return parsed._replace(netloc=parsed.netloc.rsplit(":", 1)[0] + f":{port}").geturl()
+
+
+def heal_job_request(binding, target, query, body, *, allow_merge=False):
+    from uuid import uuid4
+
+    require("?" not in target and "#" not in target and len(body) <= 2 * 1024**2, "invalid Heal target or body")
+    bucket, _, prefix = unquote(target.removeprefix("heal/")).partition("/")
+    if bucket:
+        bucket_allowed(binding, bucket)
+    else:
+        require(target == "heal/", "invalid root target")
+    require(len(prefix.encode()) <= 1024 and "\x00" not in prefix
+            and not any(s in {".", ".."} for s in prefix.split("/")), "invalid Heal prefix")
+    collection = "/rustfs/admin/v5/healJobs"
+    if not query:
+        options = json.loads(body) if body else {}
+        require(isinstance(options, dict), "expected Heal options")
+        # Older fleet fixtures represented an unselected scope as a pair of
+        # nulls. Leave partial selectors intact for server validation.
+        if "pool" in options and "set" in options and options["pool"] is None and options["set"] is None:
+            del options["pool"], options["set"]
+        require(type(allow_merge) is bool and (not allow_merge or bucket), "only scoped scans may merge")
+        data = {"requireNew": not allow_merge, "options": options}
+        if bucket:
+            data["bucket"] = bucket
+        if prefix:
+            data["prefix"] = prefix
+        return ("POST", collection, [("requestId", str(uuid4()))], json.dumps(data).encode()), (bucket, prefix, None)
+    require(not body and query[0][0] == "jobId" and isinstance(query[0][1], HealJobId), "missing V5 admission")
+    handle = query[0][1]
+    require(re.fullmatch(r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}", handle), "invalid job ID")
+    require(handle.bucket == bucket and handle.prefix == prefix, "Heal selector differs from admission")
+    resource = f"{collection}/{handle}"
+    if len(query) == 1:
+        return ("GET", resource, [("view", "EXECUTION")], b""), (bucket, prefix, handle)
+    require(query[1:] == [("cancel", "true")], "unsupported Heal job control")
+    data = {"etag": handle.etag, "requestId": str(uuid4())}
+    return ("POST", resource + ":cancel", [], json.dumps(data).encode()), (bucket, prefix, handle)
+
+
+def heal_job_response(evidence, expected):
+    from uuid import UUID
+
+    if evidence["httpStatus"] != 200:
+        return evidence
+    raw = evidence["response"]
+    require(isinstance(raw, dict), "missing Heal receipt")
+    if evidence["path"].endswith(":cancel"):
+        require(raw.get("accepted") is True and raw.get("state") == "CANCELLED", "unconfirmed Heal cancellation")
+        return evidence
+    bucket, prefix, handle = expected
+    name = raw["name"]
+    identifier = UUID(name.removeprefix("healJobs/"))
+    require(identifier.int and name == f"healJobs/{identifier}"
+            and raw.get("bucket", "") == bucket and raw.get("prefix", "") == prefix
+            and re.fullmatch(r'"[0-9a-f]{64}"', raw["etag"])
+            and re.fullmatch(r"[0-9a-f]{64}", raw["taskIdDigest"]), "Heal job identity mismatch")
+    evidence["wireResponse"] = raw
+    if handle is None:
+        handle = HealJobId(str(identifier), raw["etag"], raw["taskIdDigest"])
+        handle.bucket, handle.prefix = bucket, prefix
+        evidence["response"] = {**raw, "jobId": handle}
+        return evidence
+    require(str(identifier) == handle and raw["etag"] == handle.etag and raw["taskIdDigest"] == handle.digest,
+            "Heal revision or task changed")
+    progress = raw["progress"]
+    state = progress["state"]
+    summary = {"RUNNING": "running", "SUCCEEDED": "finished", "CANCELLED": "stopped",
+               "PARTIAL": "stopped", "FAILED": "stopped"}[state]
+    require(isinstance(raw.get("resultsTruncated"), bool), "missing result completeness")
+    if state == "SUCCEEDED":
+        require(progress.get("executionComplete") is True and progress.get("coverageComplete") is True
+                and raw["outcome"]["execution"]["state"] == "completed" and raw["outcome"]["coverage"] == "complete",
+                "incomplete Heal traversal")
+    evidence["response"] = {**raw, "summary": summary, "truncated": raw["resultsTruncated"]}
+    return evidence
+
+
 class Probe:
     def __init__(self, binding: dict, endpoint: str | None = None, *, credential_pair=None):
         validate_binding(binding)
@@ -280,7 +442,7 @@ class Probe:
         return evidence
 
     def admin(self, path: str, query: list[tuple[str, str]], body: bytes,
-              method: str = "POST", auth: str = "signed", *, observation=None) -> dict:
+              method: str = "POST", auth: str = "signed", *, observation=None, allow_merge=False) -> dict:
         from botocore.awsrequest import AWSRequest
         try:
             from .heal_signing import sign_admin_request
@@ -288,8 +450,38 @@ class Probe:
             from heal_signing import sign_admin_request
         with observation_phase(observation, 'requestPreparation'):
             validate_binding(self.binding)
+            job = None
+            if path.startswith("heal/"):
+                require(method == "POST" and auth == "signed", "Heal jobs require a signed request")
+                request_fields, job = heal_job_request(self.binding, path, query, body, allow_merge=allow_merge)
+                method, path, query, body = request_fields
+            reading = path in {"/rustfs/admin/v5/healSummary", "/rustfs/admin/v5/backgroundHeal", "/rustfs/admin/v5/cluster", "/rustfs/admin/v5/replacementRecovery"}
+            reading = reading or path == "/rustfs/admin/v5/pools"
+            pool = re.fullmatch(r"/rustfs/admin/v5/pools/[a-f0-9]{64}", path)
+            v5_quota = re.fullmatch(r"/rustfs/admin/v5/buckets/([^/]+)/quota", path)
+            if pool:
+                require(method == "GET" and not query and not body and auth == "signed", "expected a signed pool read")
+            if v5_quota:
+                bucket_allowed(self.binding, v5_quota[1])
+                require(auth == "signed", "quota must be signed")
+                if method == "PATCH":
+                    require(len(query) == 2 and query[0] == ("updateMask", "limitBytes")
+                            and query[1][0] == "requestId"
+                            and re.fullmatch(r"[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}", query[1][1])
+                            and len(body) <= 1024, "expected an exact quota update")
+                    change = json.loads(body)
+                    require(isinstance(change, dict) and set(change) == {"name", "etag", "limitBytes"}
+                            and change["name"] == f"buckets/{v5_quota[1]}/quota"
+                            and isinstance(change["etag"], str) and re.fullmatch(r'"[a-f0-9]{64}"', change["etag"])
+                            and change["limitBytes"] in {str(1024**2), str(256 * 1024**2)}, "invalid hard quota")
+                else:
+                    require(method == "GET" and not query and not body, "expected an exact quota read")
+            if reading:
+                expected_query = [] if path.endswith("backgroundHeal") else [("view", "DETAIL")]
+                require(method == "GET" and auth == "signed" and not body and query == expected_query,
+                        "expected an exact signed management read")
             replacement = path == "/rustfs/admin/v5/replacementRecovery"
-            automatic = path.startswith("/rustfs/admin/v5/healJobs/")
+            automatic = not job and path.startswith("/rustfs/admin/v5/healJobs/")
             if automatic:
                 require(re.fullmatch(r"/rustfs/admin/v5/healJobs/[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}", path)
                         and method == "GET" and not body and auth == "signed"
@@ -304,7 +496,7 @@ class Probe:
             quota_path = path.startswith("/rustfs/admin/v3/quota/")
             quota_config_path = path == "/rustfs/admin/v3/get-bucket-quota"
             pool_path = path in {"/rustfs/admin/v3/pools/list", "/rustfs/admin/v3/pools/status"}
-            require(path.startswith("/rustfs/admin/v3/heal/") or quota_path or quota_config_path or pool_path or replacement or automatic or path in {
+            require(job or reading or pool or v5_quota or path.startswith("/rustfs/admin/v3/heal/") or quota_path or quota_config_path or pool_path or replacement or automatic or path in {
                 "/rustfs/admin/v3/background-heal/status", "/rustfs/admin/v4/heal/replacement-recovery",
                 "/rustfs/admin/v3/info"}, "only bounded Heal evidence routes are allowed")
             if path == "/rustfs/admin/v3/info":
@@ -344,14 +536,7 @@ class Probe:
             suffix = path.removeprefix("/rustfs/admin/v3/heal/")
             if path.startswith("/rustfs/admin/v3/heal/") and suffix:
                 bucket_allowed(self.binding, unquote(suffix.split("/", 1)[0]))
-            endpoint = self.endpoint
-            if replacement or automatic:
-                # Derive only the port on the bound fleet node. Never follow an arbitrary host.
-                parsed = urlsplit(endpoint)
-                port = self.binding.get("managementPorts", {}).get(self.endpoint_name, 9001 if parsed.port == 9000 else None)
-                require(type(port) is int and 1024 <= port <= 65535 and port != parsed.port,
-                        "a distinct management port must be bound to this test node")
-                endpoint = parsed._replace(netloc=parsed.netloc.rsplit(":", 1)[0] + f":{port}").geturl()
+            endpoint = management_origin(self) if job or reading or automatic or pool or v5_quota or self.binding.get("managementPorts") else self.endpoint
             encoded = urlencode(query, quote_via=quote) if automatic else urlencode(query)
             url = endpoint + path + ("?" + encoded if query else "")
             headers = {"Content-Type": "application/json", "x-amz-content-sha256": hashlib.sha256(body).hexdigest()}
@@ -405,7 +590,7 @@ class Probe:
         evidence["finishedAt"] = datetime.now(UTC).isoformat()
         if observation is not None:
             observation.update(callFinishedMonotonicNs=evidence['callFinishedMonotonicNs'], responseObserved=True)
-        return evidence
+        return heal_job_response(evidence, job) if job else evidence
 
     def _open_admin(self, outgoing):
         opener = request.build_opener(request.ProxyHandler({}), NoRedirect())

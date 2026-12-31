@@ -258,7 +258,7 @@ class RaceIoTests(unittest.TestCase):
                 fleet.snapshot.return_value = {'vm000':{'files':[],'formats':[]}}
                 fleet.remote.return_value = {}
                 fleet.cleanup.return_value = True
-                probe = Mock(); probe.admin.side_effect = lambda *a:(trace.append('admin') or {'httpStatus':200,'response':{'clientToken':'token'}})
+                probe = Mock(); probe.admin.side_effect = lambda *a:(trace.append('admin') or {'httpStatus':200,'response':{('jobId' if driver is race else 'clientToken'):'token'}})
                 probe.inventory.return_value = {'entries':expected}
                 def cap(f,c,b,enabled,*,nodes):
                     self.assertIs(f,fleet); self.assertEqual(nodes,['vm000']); trace.append('cap-on' if enabled else 'cap-off')

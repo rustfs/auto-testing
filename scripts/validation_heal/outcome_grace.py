@@ -259,7 +259,7 @@ def run(probe, fleet, binding, directory, expected, incarnation, active, preserv
             next_admissions = []
             recovered = run_task(probe, fleet, scope, 2, active, option_overrides=options,
                 status_endpoints=tuple(binding['endpoints'])[1:], admissions=next_admissions)
-            require(len(next_admissions) == 1 and next_admissions[0]['clientToken'] != admissions[0]['clientToken'],
+            require(len(next_admissions) == 1 and next_admissions[0]['jobId'] != admissions[0]['jobId'],
                     'J02 grace compensation reused the original completed token')
             fleet.record('J02-grace-new-token-product-terminal', recovered)
             result['compensation'] = grace_outcome(recovered, bucket, old, current, options, incarnation, time.time(), cleanup=True)
@@ -270,7 +270,7 @@ def run(probe, fleet, binding, directory, expected, incarnation, active, preserv
             orphan.verify_public(fleet, binding, bucket, expected, [old['versionId']], 'J02-grace-product-S3-before-rescue')
             preserve_token(probe, fleet, admissions[0], status, 'J02-grace-original-token-after-new-task-and-GET')
             clocks(fleet, binding, 'J02-grace-actual-process-clock-after-public-and-token-checks', before_clocks)
-            result.update(verdict='PASS', originalToken=admissions[0]['clientToken'], compensatingToken=next_admissions[0]['clientToken'],
+            result.update(verdict='PASS', originalToken=admissions[0]['jobId'], compensatingToken=next_admissions[0]['jobId'],
                 originalTokenUnchanged=True, currentPayloadMatchesIndependentlyVerifiedOriginal=True,
                 productCleanupBeforeFixtureRescue=True, oldVersionAbsentAfterProductCleanup=True)
     idle_fleet(fleet, binding); fleet.stop()

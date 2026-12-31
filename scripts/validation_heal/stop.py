@@ -12,7 +12,7 @@ from urllib.parse import quote
 import xml.etree.ElementTree as ET
 
 try:
-    from .heal_probe import Probe, canonical, require
+    from .heal_probe import HealJobId, JournalTask, journal_status, Probe, canonical, require
     from .healthy import BASE_OPTIONS, physical_content
     from .cursor import OBJECTS, TASK_SECONDS, Window, wanted_pairs, terminal_proof, main as dx_main
     from .shards import files, validate_repaired_physical
@@ -20,7 +20,7 @@ try:
     from .status import validate_background
     from .execution_policy import require_reviewed_candidate_or_sweep
 except ImportError:
-    from heal_probe import Probe, canonical, require
+    from heal_probe import HealJobId, JournalTask, journal_status, Probe, canonical, require
     from healthy import BASE_OPTIONS, physical_content
     from cursor import OBJECTS, TASK_SECONDS, Window, wanted_pairs, terminal_proof, main as dx_main
     from shards import files, validate_repaired_physical
@@ -50,9 +50,11 @@ POLICY = {"referenceCandidate": "072b57b37559fbe626aeda8abf61617fdcbdd926",
 
 
 def status(probe, fleet, path, token, label):
-    observed = fleet.record(label, probe.admin(path, [("clientToken", token)], b""))
+    handle = token.job if isinstance(token, JournalTask) else token
+    query = [("jobId", handle)] if isinstance(handle, HealJobId) else [("clientToken", token)]
+    observed = fleet.record(label, probe.admin(path, query, b""))
     require(observed.get("httpStatus") == 200 and isinstance(observed.get("response"), dict), "token status failed")
-    return observed["response"]
+    return journal_status(fleet, token, observed["response"])
 
 
 def start(probe, fleet, path, active, *, force=False):
@@ -193,7 +195,7 @@ def idle_fleet(fleet, binding):
         proofs = {}
         for endpoint in binding["endpoints"]:
             observed = fleet.record("task-exit-background", {"endpoint": endpoint, **Probe(binding, endpoint).admin(
-                "/rustfs/admin/v3/background-heal/status", [], b"")})
+                "/rustfs/admin/v5/healSummary", [("view", "DETAIL")], b"", method="GET")})
             require(observed.get("httpStatus") == 200 and isinstance(observed.get("response"), dict),
                     "task exit has no complete background status")
             value = observed["response"]

@@ -47,6 +47,12 @@ class ReplacementAdmissionBlocked(ValueError):
 def validate_rejection(observed, expected_code):
     require(observed.get("httpStatus") == 400, "invalid Heal request was not rejected with HTTP 400")
     body = observed.get("response")
+    if isinstance(body, dict) and observed.get("path") == "/rustfs/admin/v5/healJobs":
+        error = body.get("error") or {}
+        require(expected_code == "InvalidArgument" and error.get("code") == 400
+                and error.get("status") == "INVALID_ARGUMENT" and not body.get("name") and not body.get("jobId")
+                and error["details"][0]["reason"] == "INVALID_REQUEST", "invalid V5 request was not refused")
+        return
     if isinstance(body, str):
         code = next((element.text for element in ET.fromstring(body).iter()
                      if element.tag.rsplit("}", 1)[-1] == "Code"), None)
@@ -74,7 +80,7 @@ def invalid_requests(probe, fleet, bucket, before, baseline):
         validate_rejection(observed, code)
         for endpoint in probe.binding["endpoints"]:
             state = fleet.record("control-" + name, Probe(probe.binding, endpoint).admin(
-                "/rustfs/admin/v3/background-heal/status", [], b""))
+                "/rustfs/admin/v5/healSummary", [("view", "DETAIL")], b"", method="GET"))
             require(state.get("httpStatus") == 200 and isinstance(state.get("response"), dict),
                     "invalid-request task isolation status is unavailable")
             value = state["response"]
@@ -503,6 +509,7 @@ def run_topology(args, topology, nodes):
                "leaseExpiresAt": (datetime.now(timezone.utc) + timedelta(minutes=30)).isoformat(),
                "bucketPrefix": bucket, "endpoints": {f"node{index}": f"http://rustfs-node{index}:9000"
                    for index in range(1, len(nodes) + 1)}, "defaultEndpoint": "node1",
+               "managementPorts": {f"node{index}": 9001 for index in range(1, len(nodes) + 1)},
                "candidateCommit": candidate["source_sha"], "harnessCommit": args.testing_commit,
                "candidatePackageSha256": candidate["package_sha256"], "candidateBinarySha256": args.binary_sha,
                "rcBinarySha256": hashlib.sha256(args.rc_bin.read_bytes()).hexdigest(),
@@ -536,17 +543,17 @@ def run_topology(args, topology, nodes):
             receipts = []
             for entry in expected:
                 key = entry["key"]
-                path = "/rustfs/admin/v3/heal/" + quote(bucket, safe="") + "/" + quote(key, safe="/")
+                path = "heal/" + quote(bucket, safe="") + "/" + quote(key, safe="/")
                 options = {**BASE_OPTIONS, "scanMode": mode}
                 started = fleet.record("trigger-" + branch, probe.admin(path, [], json.dumps(options).encode()))
                 require(started.get("httpStatus") == 200 and isinstance(started.get("response"), dict),
                         f"healthy Heal task admission failed (HTTP {started.get('httpStatus')})")
-                token = started["response"].get("clientToken")
+                token = started["response"].get("jobId")
                 require(isinstance(token, str) and bool(token), "healthy Heal task admission omitted its token")
                 active.append((path, token))
                 deadline = time.monotonic() + 120
                 while True:
-                    observed = fleet.record("status-" + branch, probe.admin(path, [("clientToken", token)], b""))
+                    observed = fleet.record("status-" + branch, probe.admin(path, [("jobId", token)], b""))
                     require(observed.get("httpStatus") == 200 and isinstance(observed.get("response"), dict),
                             "Heal status request failed")
                     terminal = observed.get("response") or {}
@@ -557,7 +564,7 @@ def run_topology(args, topology, nodes):
                 validate_healthy(terminal, bucket, key, disposition)
                 active.remove((path, token))
                 for _ in range(2):
-                    repeated = fleet.record("repeat-" + branch, probe.admin(path, [("clientToken", token)], b""))
+                    repeated = fleet.record("repeat-" + branch, probe.admin(path, [("jobId", token)], b""))
                     require(repeated.get("httpStatus") == 200, "repeated Heal status request failed")
                     validate_healthy(repeated.get("response") or {}, bucket, key, disposition)
                     require(canonical(repeated["response"]["outcome"]) == canonical(terminal["outcome"]),
@@ -580,7 +587,7 @@ def run_topology(args, topology, nodes):
     finally:
         for path, token in active:
             try:
-                fleet.record("stop-unresolved", probe.admin(path, [("clientToken", token), ("forceStop", "true")], b""))
+                fleet.record("stop-unresolved", probe.admin(path, [("jobId", token), ("cancel", "true")] if path.startswith("heal/") else [("clientToken", token), ("forceStop", "true")], b""))
             except Exception as exc:
                 fleet.record("stop-error", {"error": str(exc)})
         result["cleanup"] = "PASS" if fleet.cleanup() else "FAIL"

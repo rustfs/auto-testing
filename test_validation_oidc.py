@@ -17,7 +17,7 @@ class OidcBoundaryTest(unittest.TestCase):
         from scripts.validation_oidc import realm_fixture
 
         state = {"subject": "user", "password": "fixture", "client_secret": "test", "wrong_client_secret": "wrong",
-                 "callback": "http://rustfs-node1:9000/rustfs/admin/v3/oidc/callback/default"}
+                 "callback": "http://rustfs-node1:9001/rustfs/admin/auth/v5/oidc/callback/default"}
         clients = {client["clientId"]: client for client in realm_fixture(state)["clients"]}
         self.assertTrue(clients["rustfs-validation"]["standardFlowEnabled"])
         self.assertEqual(clients["rustfs-validation"]["redirectUris"], [state["callback"]])
@@ -41,7 +41,7 @@ class OidcBoundaryTest(unittest.TestCase):
                 self.end_headers()
 
             def do_GET(self):
-                if self.path == "/rustfs/admin/v3/oidc/authorize/default":
+                if self.path == "/rustfs/admin/auth/v5/oidc/authorize/default":
                     query = urlencode({"state": "abc", "redirect_uri": origin + CALLBACK})
                     self.redirect(issuer + "/protocol/openid-connect/auth?" + query, set_cookie)
                 elif self.path.startswith("/realm/protocol/openid-connect/auth?"):

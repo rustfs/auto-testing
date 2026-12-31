@@ -176,10 +176,24 @@ class QueuePressureTests(unittest.TestCase):
         observed = {"httpStatus": 503, "response": {"Code": "SlowDown", "Message": "heal request not admitted: admission=full, reason=none"}}
         expected = dict(admission="full", reason="none", code="SlowDown", http=503)
         self.assertEqual(queue.rejection(observed, **expected)["independentRepairCount"], 0)
-        for changes in [{"httpStatus": 429}, {"transportError": "timeout"}, {"response": {**observed["response"], "clientToken": "invented"}},
+        for changes in [{"httpStatus": 429}, {"transportError": "timeout"}, {"response": {**observed["response"], "jobId": "invented"}},
+                        {"response": {**observed["response"], "clientToken": "invented"}},
                         {"response": {**observed["response"], "Message": "queue was busy"}}, {"response": {"Code": "OperationAborted"}}]:
             with self.subTest(changes=changes), self.assertRaises(ValueError):
                 queue.rejection({**observed, **changes}, **expected)
+
+    def test_v5_refusal_must_name_the_actual_scheduler_decision(self):
+        for http, status, reason, admission, why, code in (
+                (409, "ABORTED", "HEAL_OVERLAPPING_PATHS", "dropped", "overlapping_paths", "OperationAborted"),
+                (503, "UNAVAILABLE", "HEAL_QUEUE_FULL", "full", "none", "SlowDown")):
+            detail = {"domain": "admin.rustfs.com", "reason": reason}
+            value = {"httpStatus": http, "path": "/rustfs/admin/v5/healJobs", "response": {
+                "error": {"code": http, "status": status, "details": [detail]}}}
+            args = dict(admission=admission, reason=why, code=code, http=http)
+            self.assertEqual(queue.rejection(value, **args)["code"], reason)
+            detail["reason"] = "OPERATION_ABORTED"
+            with self.assertRaises(ValueError):
+                queue.rejection(value, **args)
 
     def test_dropped_xml_preserves_its_distinct_reason(self):
         value = {"httpStatus": 409, "response": "<Error><Code>OperationAborted</Code><Message>heal request not admitted: admission=dropped, reason=overlapping_paths</Message></Error>"}

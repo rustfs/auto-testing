@@ -261,7 +261,7 @@ class ExtendedScenariosTest(unittest.TestCase):
             def __init__(self, binding, endpoint=None): self.binding = binding
             def inventory(self, bucket, **params): return {"bucket": bucket, "entries": [{"key": "objects/0008.bin", "versionId": "null", "deleteMarker": False, "isLatest": True, "payload": {"size": 100, "sha256": "payload"}}]}
             def admin(self, path, query, body):
-                if not query: return {"httpStatus": 200, "response": {"clientToken": "task"}}
+                if not query: return {"httpStatus": 200, "response": {"jobId": "task"}}
                 status, expected = ExtendedScenariosTest().terminal()
                 row = status["outcome"]["objects"][0]["identity"]
                 from urllib.parse import unquote

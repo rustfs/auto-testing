@@ -55,7 +55,7 @@ inconclusive() {
 
 start() {
   local enabled=$1 phase=$2 deadline
-  local args=(-p 127.0.0.1::9000 "${mounts[@]}")
+  local args=(-p 127.0.0.1::9000 -p 127.0.0.1::9001 "${mounts[@]}")
   if (( heal_repair )); then
     # The volumes share a host device. Leave replica repair to the explicit Heal request.
     args+=(-e RUSTFS_UNSAFE_BYPASS_DISK_CHECK=true -e RUSTFS_SCANNER_ENABLED=false -e RUSTFS_HEAL_AUTO_HEAL_ENABLE=false)
@@ -67,11 +67,13 @@ start() {
     -e http_proxy= -e https_proxy= -e all_proxy= \
     -e RUSTFS_ACCESS_KEY="$access" -e RUSTFS_SECRET_KEY="$secret" \
     -e RUSTFS_ADDRESS=0.0.0.0:9000 -e RUSTFS_CONSOLE_ENABLE=false \
+    -e RUSTFS_CONSOLE_ADDRESS=0.0.0.0:9001 -e RUSTFS_ADMIN_LEGACY_ON_S3=false \
     -e RUSTFS_DURABILITY_MODE=strict -e RUSTFS_NEW_BUCKET_DURABILITY_MODE=strict -e RUSTFS_VOLUMES="${drives[*]}" \
     -e RUSTFS_DELETE_LOG_ENABLE="$enabled" -e RUSTFS_DELETE_LOG_SEGMENT_MIB=1 \
     "$image" "${drives[@]}" >/dev/null
   containers+=("$container")
   endpoint="http://$(docker port "$container" 9000/tcp)"
+  management="http://$(docker port "$container" 9001/tcp)/rustfs/admin/v5"
   deadline=$((SECONDS + 90))
   until curl --noproxy '*' -fsS --max-time 2 "$endpoint/health/ready" >/dev/null 2>&1; do
     [[ $(docker inspect -f '{{.State.Running}}' "$container") == true ]] || fail "$phase exited before readiness"
@@ -177,27 +179,30 @@ verify_prior_versions() {
 }
 
 heal_replayed_bucket() {
-  local dry_run=$1 label=$2 route="$endpoint/rustfs/admin/v3/heal/$bucket"
-  local request hash token summary deadline
-  printf -v request '{"recursive":true,"dryRun":%s,"remove":false,"scanMode":0}' "$dry_run"
+  local dry_run=$1 label=$2 route="$management/healJobs"
+  local request hash job summary deadline admission="$evidence/$label-heal-start.json"
+  request=$(jq -nc --arg bucket "$bucket" --argjson dry "$dry_run" \
+    '{bucket:$bucket,requireNew:true,options:{recursive:true,dryRun:$dry,remove:false,scanMode:1}}')
   hash=$(printf '%s' "$request" | openssl dgst -sha256 -r | awk '{print $1}')
   expect_status 200 -X POST -H 'Content-Type: application/json' \
-    -H "x-amz-content-sha256: $hash" --data-binary "$request" "$route"
-  cp "$evidence/response" "$evidence/$label-heal-start.json"
-  token=$(jq -er '.clientToken | select(type == "string" and test("^[A-Za-z0-9._-]+$"))' "$evidence/response") ||
-    fail "Admin Heal did not return a valid client token"
-
+    -H "x-amz-content-sha256: $hash" --data-binary "$request" "$route?requestId=$(python3 -c 'import uuid;print(uuid.uuid4())')"
+  cp "$evidence/response" "$admission"
+  job=$(jq -er --arg bucket "$bucket" 'select(.bucket == $bucket and (.prefix // "") == "") |
+    .name | select(test("^healJobs/[0-9a-f-]{36}$"))' "$admission") || fail "Invalid V5 Heal admission"
   deadline=$((SECONDS + 90))
   while :; do
-    expect_status 200 -X POST "$route?clientToken=$token"
-    summary=$(jq -er '.summary | strings' "$evidence/response") || fail "Admin Heal status is missing"
-    [[ $summary == running ]] || break
+    expect_status 200 -X GET "$management/$job?view=EXECUTION"
+    summary=$(jq -er --slurpfile admitted "$admission" '
+      select(.name == $admitted[0].name and .etag and .etag == $admitted[0].etag and
+             .taskIdDigest and .taskIdDigest == $admitted[0].taskIdDigest and .bucket == $admitted[0].bucket) |
+      .progress.state | strings' "$evidence/response") || fail "Admin Heal job changed"
+    [[ $summary == RUNNING ]] || break
     (( SECONDS < deadline )) || fail "Timed out waiting for the replay bucket's Admin Heal"
     sleep 1
   done
   cp "$evidence/response" "$evidence/$label-heal-terminal.json"
   jq -e --arg bucket "$bucket" --arg replaced "$replaced" --arg survivor "$survivor" --argjson dryRun "$dry_run" '
-    .summary == "finished" and
+    .progress.state == "SUCCEEDED" and .progress.executionComplete and .progress.coverageComplete and
     .settings.dryRun == $dryRun and
     .outcome.execution.state == "completed" and
     .outcome.coverage == "complete" and

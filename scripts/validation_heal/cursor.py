@@ -397,7 +397,7 @@ def run_topology(args, topology, nodes, *, observer=observe_task, branches=BRANC
     finally:
         for path, token in active:
             try:
-                fleet.record("stop-unresolved", probe.admin(path, [("clientToken", token), ("forceStop", "true")], b""))
+                fleet.record("stop-unresolved", probe.admin(path, [("jobId", token.job), ("cancel", "true")] if hasattr(token, "job") else [("clientToken", token), ("forceStop", "true")], b""))
             except Exception as exc:
                 fleet.record("stop-error", {"error": str(exc)})
         result["cleanup"] = "PASS" if fleet.cleanup() else "FAIL"

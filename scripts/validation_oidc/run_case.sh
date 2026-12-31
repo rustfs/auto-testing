@@ -94,8 +94,10 @@ python3 "${ROOT}/scripts/validation_result.py" --case-id "${VALIDATION_CASE}" \
   --verdict RUNNING --cleanup-status PENDING
 
 ENDPOINT="${RUSTFS_API_ENDPOINT:-${ENDPOINT_SINGLE_SINGLE}}"
+MANAGEMENT="${RUSTFS_ADMIN_ENDPOINT:-http://rustfs-node1:9001}"
+[ "${ENDPOINT%/}" != "${MANAGEMENT%/}" ] || die "OIDC requires a dedicated management listener"
 provider_active=1
-python3 -B "${ROOT}/scripts/validation_oidc.py" setup --directory "${TEST_TMP}" --endpoint "${ENDPOINT}" \
+python3 -B "${ROOT}/scripts/validation_oidc.py" setup --directory "${TEST_TMP}" --endpoint "${MANAGEMENT}" \
   > "${evidence}/provider-setup.log" 2>&1 || {
     cat "${evidence}/provider-setup.log"; exit 1;
   }
