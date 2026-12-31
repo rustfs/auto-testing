@@ -145,6 +145,104 @@ class DispatchContractTests(unittest.TestCase):
             self.assertNotIn("latest_alias_url", json.dumps(written["candidate"]))
             self.assertTrue(output.read_text().startswith("manifest="))
 
+    def formal_payload(self, **overrides):
+        version = "1.1.0"
+        body = {
+            "event_type": "formal-release-ready",
+            "source_repo": "rustfs/rustfs",
+            "version": version,
+            "source_sha": "d" * 40,
+            "package_url": resolver.formal_package_url(version),
+            "package_sha256": "ab" * 32,
+        }
+        body.update(overrides)
+        return body
+
+    def test_formal_release_payload_requires_exact_xyz_fields(self):
+        manifest = resolver.formal_manifest(self.formal_payload())
+        self.assertEqual(manifest["schema"], 4)
+        self.assertEqual(manifest["version"], "1.1.0")
+        self.assertEqual(manifest["package_url"], resolver.formal_package_url("1.1.0"))
+        for broken in (
+            self.formal_payload(version="v1.1.0"),
+            self.formal_payload(version="1.1.0-rc.1"),
+            self.formal_payload(source_repo="rustfs/other"),
+            self.formal_payload(package_url="https://example.invalid/rustfs.deb"),
+            self.formal_payload(package_sha256="ab" * 31),
+            self.formal_payload(source_sha="d" * 39),
+        ):
+            with self.subTest(payload=broken):
+                with self.assertRaises(ValueError):
+                    resolver.formal_manifest(broken)
+        extra = self.formal_payload()
+        extra["channel"] = "nightly"
+        with self.assertRaises(ValueError):
+            resolver.formal_manifest(extra)
+
+    def test_prepare_accepts_formal_release_ready(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            event = root / "event.json"
+            output = root / "output"
+            chain = root / "chain.json"
+            event.write_text(json.dumps({
+                "action": "formal-release-ready",
+                "client_payload": self.formal_payload(),
+            }))
+            env = {
+                "GITHUB_EVENT_PATH": str(event),
+                "GITHUB_EVENT_NAME": "repository_dispatch",
+                "GITHUB_SHA": "a" * 40,
+                "GITHUB_RUN_ID": "50",
+                "GITHUB_RUN_ATTEMPT": "2",
+                "GITHUB_OUTPUT": str(output),
+                "CHAIN_OUTPUT": str(chain),
+                "PATH": os.environ["PATH"],
+            }
+            with mock.patch.dict(os.environ, env, clear=True):
+                resolver.prepare()
+            written = json.loads(chain.read_text())
+            self.assertEqual(written["candidate"]["manifest"]["version"], "1.1.0")
+            self.assertEqual(written["candidate"]["workflow_ref"], "1.1.0")
+            self.assertEqual(written["candidate"]["manifest"]["source_sha"], "d" * 40)
+
+    def test_prepare_rejects_mismatched_formal_release_action(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            event = root / "event.json"
+            event.write_text(json.dumps({
+                "action": "formal-release-ready",
+                "client_payload": payload(),
+            }))
+            env = {
+                "GITHUB_EVENT_PATH": str(event),
+                "GITHUB_EVENT_NAME": "repository_dispatch",
+                "GITHUB_SHA": "a" * 40,
+                "GITHUB_RUN_ID": "1",
+                "GITHUB_RUN_ATTEMPT": "1",
+                "GITHUB_OUTPUT": str(root / "output"),
+                "CHAIN_OUTPUT": str(root / "chain.json"),
+                "PATH": os.environ["PATH"],
+            }
+            with mock.patch.dict(os.environ, env, clear=True):
+                with self.assertRaises(ValueError):
+                    resolver.prepare()
+
+    def test_formal_release_chain_is_accepted_by_the_suite_binder(self):
+        head = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=ROOT, text=True).strip()
+        manifest = resolver.formal_manifest(self.formal_payload())
+        chain = {
+            "schema": 1,
+            "run_id": 7,
+            "attempt": 1,
+            "workflow_sha": head,
+            "testing_sha": head,
+            "candidate": resolver.unverified_formal_candidate(manifest),
+        }
+        env = {"CHAIN_MANIFEST": json.dumps(chain), "GITHUB_RUN_ID": "7", "GITHUB_RUN_ATTEMPT": "1", "GITHUB_SHA": head}
+        with mock.patch.dict(os.environ, env, clear=False):
+            self.assertEqual(current_chain()["candidate"]["manifest"]["version"], "1.1.0")
+
     def test_prepare_rejects_workflow_run(self):
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary)
@@ -287,7 +385,7 @@ class DispatchContractTests(unittest.TestCase):
 
     def test_workflows_checkout_this_repo_for_the_harness(self):
         chain = (WORKFLOWS / "rustfs-functional-chain.yml").read_text()
-        self.assertIn("types: [nightly-candidate-ready]", chain)
+        self.assertIn("types: [nightly-candidate-ready, formal-release-ready]", chain)
         self.assertNotIn("\n  workflow_run:\n", chain)
         self.assertIn("performance_ready == 'online'", chain)
         self.assertIn("validation-cases:", chain)
