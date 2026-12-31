@@ -335,40 +335,63 @@ def _healthy_observations() -> dict:
 
 
 class TopologyAndLeaseTests(unittest.TestCase):
+    def test_scanner_observers_use_per_node_management_listeners(self):
+        topology = build_topology(nodes=["node1", "node2", "node3", "node4"])
+        self.assertEqual(topology.site_a.admin_endpoints, tuple(f"http://node{i}:9001" for i in range(1, 5)))
+        for port in (19000, 19001):
+            with self.subTest(port=port), self.assertRaisesRegex(ValueError, "endpoint collision"):
+                build_topology("configured-endpoint", site_a_admin_endpoints=[f"http://127.0.0.1:{port}"])
+        custom = ["https://node1:9443", "https://node2:9443"]
+        admins = ["https://node1:9444", "https://node2:9444"]
+        for invalid in (None, custom, custom[::-1], admins[:1], admins[:1] * 2):
+            with self.subTest(origins=invalid), self.assertRaises(ValueError):
+                build_topology("configured-endpoint", site_a_endpoints=custom, site_a_admin_endpoints=invalid)
+        topology = build_topology("configured-endpoint", site_a_endpoints=custom, site_a_admin_endpoints=admins)
+        self.assertEqual(topology.site_a.admin_endpoints, tuple(admins))
+
 
     def test_site_add_lost_reply_removes_only_the_group_created_by_this_case(self):
         with tempfile.TemporaryDirectory() as tmp:
             spec = build_topology(run_prefix="lost-add")
             sites = (spec.site_a.endpoints[0], spec.site_b.endpoints[0])
+            ready = {"operationPending": False, "retryQueueEmpty": True}
+            disabled = {"enabled": False, "consistency": ready, "sites": [], "etag": '"off"'}
             joined = {
-                "enabled": True, "serviceAccountAccessKey": "case-service",
-                "sites": [{"endpoint": endpoint, "deploymentID": f"deployment-{i}", "sync": "enable"} for i, endpoint in enumerate(sites)],
+                "enabled": True, "etag": '"on"', "localSite": "replicationSites/deployment-1",
+                "consistency": {**ready, "accountRevision": '"' + "e" * 64 + '"'},
+                "sites": [{"s3Endpoint": endpoint, "name": f"replicationSites/deployment-{i}", "state": "ENABLED"}
+                          for i, endpoint in enumerate(sites)],
             }
             for outcome in ("committed", "unchanged", "partial", "foreign", "already-active", "remove-kept-active", "remove-lost-reply"):
                 with self.subTest(outcome=outcome):
                     driver = LiveAllInOneDriver(spec, Evidence(Path(tmp)))
                     source, peer = Mock(), Mock()
                     driver._make_client = lambda *_: peer
-                    snapshots = [joined, joined] if outcome == "already-active" else [{"enabled": False}, {"enabled": False}]
+                    snapshots = [joined, joined] if outcome == "already-active" else [disabled, disabled]
                     mutations = []
 
                     def admin(client, method, path, **kwargs):
-                        if path.endswith("/info"):
+                        if path.endswith("/siteReplication"):
                             return snapshots[0 if client is source else 1]
-                        if path.endswith("/add"):
+                        if path.endswith(":addSites"):
                             mutations.append("add")
                             if outcome in {"committed", "remove-kept-active", "already-active", "remove-lost-reply"}:
                                 snapshots[:] = [joined, joined]
                             elif outcome == "partial":
                                 snapshots[0] = joined
                             elif outcome == "foreign":
-                                other = {**joined, "sites": [{"endpoint": "https://foreign.invalid", "deploymentID": "other"}]}
+                                other = {**joined, "sites": [{"s3Endpoint": "https://foreign.invalid", "name": "replicationSites/other", "state": "ENABLED"}]}
                                 snapshots[:] = [other, other]
                             raise ProbeError("lost response")
-                        self.assertTrue(path.endswith("/remove"))
+                        self.assertIs(client, peer)
+                        self.assertTrue(path.endswith(":removeSites"))
+                        self.assertEqual(kwargs["payload"]["sites"], ["replicationSites/deployment-0"])
+                        if kwargs["payload"]["validateOnly"]:
+                            return {"name": "operations/preview", "done": True, "response": {"planId": "p1"}}
+                        self.assertEqual(kwargs["payload"]["planId"], "p1")
                         mutations.append("remove")
                         if outcome != "remove-kept-active":
-                            snapshots[:] = [{"enabled": False}, {"enabled": False}]
+                            snapshots[:] = [disabled, disabled]
                         if outcome == "remove-lost-reply":
                             raise ProbeError("lost remove response")
                         return {}
@@ -383,7 +406,7 @@ class TopologyAndLeaseTests(unittest.TestCase):
                     self.assertEqual(mutations, expected)
                     self.assertEqual(bool(errors), outcome not in {"committed", "already-active", "remove-lost-reply"})
                     if outcome == "committed":
-                        self.assertEqual(snapshots, [{"enabled": False}, {"enabled": False}])
+                        self.assertEqual(snapshots, [disabled, disabled])
 
     def test_single_put_shard_selector_rejects_integrity_files_and_ambiguous_versions(self):
         import shlex
@@ -520,18 +543,18 @@ class TopologyAndLeaseTests(unittest.TestCase):
             driver._get_payload_sha256 = Mock(return_value=sample["sha256"])
             driver._s3_call = Mock(return_value={"ReplicationStatus": "PENDING"})
             with self.assertRaisesRegex(ProbeError, "Site replication did not finish"):
-                driver._seed_existing_bucket_replica("a", "b", "src", "dst")
+                driver._seed_existing_bucket_replica("a", "b", "tier", "src", "dst")
             driver._get_payload_sha256.assert_not_called()
             driver._s3_call.side_effect = [{"ReplicationStatus": "COMPLETED"}, {"Versions": [{"Key": sample["key"]}]}]
             with self.assertRaisesRegex(ProbeError, "already exists"):
-                driver._seed_existing_bucket_replica("a", "b", "src", "dst")
+                driver._seed_existing_bucket_replica("a", "b", "tier", "src", "dst")
             driver._get_payload_sha256.assert_called_once_with("b", "src", sample["key"], "v1")
 
     def test_fleet_metrics_include_work_done_on_a_follower_and_keep_missing_sources_unknown(self):
         with tempfile.TemporaryDirectory() as tmp:
             driver = LiveAllInOneDriver(build_topology(run_prefix="metrics"), Evidence(Path(tmp)))
             def admin(_client, _method, path, endpoint_index=0):
-                if path.endswith("datausageinfo"):
+                if path == "/rustfs/admin/v5/dataUsage?view=DETAIL":
                     return {"scanner_epoch": 9, "scanner_cycle": 12}
                 row = dict(source="heal", checked=endpoint_index, queued=1, executed=int(endpoint_index == 3),
                            failed=0, skipped=0, missed=0)
@@ -548,6 +571,7 @@ class TopologyAndLeaseTests(unittest.TestCase):
             driver = LiveAllInOneDriver(build_topology(run_prefix="restart"), Evidence(Path(tmp)), sleep_fn=lambda _: None)
             peers = []
             def admin(_client, _method, _path, endpoint_index=0):
+                self.assertEqual((_method, _path), ("GET", "/rustfs/admin/v5/scanner?view=DETAIL"))
                 peers.append(endpoint_index)
                 if endpoint_index == 1 and peers.count(1) == 1:
                     raise ProbeError("Admin returned HTTP 500")
@@ -567,7 +591,7 @@ class TopologyAndLeaseTests(unittest.TestCase):
             samples = Mock(side_effect=[observed, {**observed, "usage_snapshot_authoritative_baseline": root}])
 
             def admin(_client, _method, path, endpoint_index=0):
-                if path.endswith("datausageinfo"):
+                if path == "/rustfs/admin/v5/dataUsage?view=DETAIL":
                     return samples()
                 return {"metrics": {"leader_lock_held_by_this_process": endpoint_index == 1}}
 
@@ -672,6 +696,8 @@ class TopologyAndLeaseTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             driver = LiveAllInOneDriver(build_topology(run_prefix="teardown"), Evidence(Path(tmp)))
             driver._configured_tier_name = "WARM_FIXTURE"
+            driver._tier_etag = '"tier-v1"'
+
             driver.owned_site_a = {"src"}
             driver.owned_site_b = {"dst"}
             driver.owned_tier = {"warm-bucket"}
@@ -684,13 +710,17 @@ class TopologyAndLeaseTests(unittest.TestCase):
                 buckets.clear()
                 return []
             driver._cleanup_buckets = cleanup
-            driver._admin_request = lambda _client, method, path, **_kw: calls.append((method, path))
+            def remove(_client, method, path, **kwargs):
+                self.assertEqual(kwargs["query"], "etag=%22tier-v1%22")
+                calls.append((method, path))
+                return {"name": "operations/delete-tier", "done": True}
+            driver._admin_request = remove
             driver._scan_orphan_files_on_nodes = lambda _prefix: []
             lease = Mock(entered=False)
             lease.finish.return_value = {"state": "clean"}
             self.assertEqual(driver._finish_case("a", "b", "tier", lease, 0)["status"], "PASS")
             self.assertEqual(calls, [("a", ["dst", "src"]), ("b", ["dst", "src"]),
-                                     ("DELETE", "/rustfs/admin/v3/tier/WARM_FIXTURE"), ("tier", ["warm-bucket"])])
+                                     ("DELETE", "/rustfs/admin/v5/tiers/WARM_FIXTURE"), ("tier", ["warm-bucket"])])
 
     def test_operator_scanner_lease_uses_the_same_four_node_quarantine(self):
         run_id = "d7c1b640-bbb8-4c67-9759-4e9bb7641caa"
@@ -721,6 +751,65 @@ class TopologyAndLeaseTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "UUIDv4"):
             FleetLease(spec, env={"RUSTFS_SCANNER_OPERATOR_RUN_ID": "42"}, execute=transition).check()
 
+    def test_cannot_join_a_site_that_does_not_support_removal(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            driver = LiveAllInOneDriver(build_topology(run_prefix="precheck"), Evidence(Path(tmp)))
+            site_a = Mock()
+            driver._admin_request = Mock(return_value={"methods": [
+                "CreateTier", "DeleteTier", "CreateReplicationTarget", "DeleteReplicationTarget", "ListReplicationTargets",
+            ]})
+            with self.assertRaisesRegex(ProbeError, "Site A lacks Admin V5 methods: RemoveReplicationSites"):
+                driver._prepare_site_bindings(site_a, Mock())
+            driver._admin_request.assert_called_once_with(site_a, "GET", "/rustfs/admin/v5/apiCapabilities")
+            self.assertFalse(driver._site_replication_cleanup_required)
+
+    def test_site_health_requires_equal_account_revisions_and_clean_queues(self):
+        spec = build_topology(run_prefix="health")
+        sites = [{"name": "replicationSites/" + role, "state": "ENABLED", "s3Endpoint": site.endpoints[0]}
+                 for role, site in (("a", spec.site_a), ("b", spec.site_b))]
+        evidence = {"accountRevision": '"' + "a" * 64 + '"', "operationPending": False, "retryQueueEmpty": True}
+        first = {"enabled": True, "sites": sites, "consistency": evidence}
+        with tempfile.TemporaryDirectory() as tmp:
+            driver = LiveAllInOneDriver(spec, Evidence(Path(tmp)), client_factory=lambda *_: Mock())
+            for override, state in [({}, "active"), ({"accountRevision": '"' + "b" * 64 + '"'}, "malformed"),
+                                    ({"operationPending": True}, "pending"), ({"retryQueueEmpty": False}, "degraded")]:
+                driver._admin_request = Mock(side_effect=[first, {**first, "consistency": {**evidence, **override}}])
+                self.assertEqual(driver._site_group_state(Mock())[0], state)
+            driver._admin_request = Mock(return_value={"identityStatus": {"state": "AVAILABLE"}})
+            with self.assertRaises(ProbeError):
+                driver._site_group_state(Mock())
+
+    def test_completed_removal_only_accepts_the_previous_coordinators_own_record(self):
+        spec = build_topology(run_prefix="removal")
+        sites = [{"name": "replicationSites/" + role, "state": "ENABLED", "s3Endpoint": site.endpoints[0]}
+                 for role, site in (("a", spec.site_a), ("b", spec.site_b))]
+        proof = {"accountRevision": '"' + "c" * 64 + '"', "operationPending": False, "retryQueueEmpty": True}
+        old = {"enabled": True, "sites": sites, "localSite": sites[1]["name"], "consistency": proof}
+        left = {"enabled": False, "sites": [], "consistency": proof}
+        right = {**old, "enabled": False, "sites": sites[1:]}
+        with tempfile.TemporaryDirectory() as tmp:
+            driver = LiveAllInOneDriver(spec, Evidence(Path(tmp)), client_factory=lambda *_: Mock())
+            driver._admin_request = Mock(side_effect=[left, right])
+            self.assertEqual(driver._site_group_state(Mock(), removing=old)[0], "disabled")
+            driver._admin_request = Mock(side_effect=[left, right])
+            self.assertEqual(driver._site_group_state(Mock())[0], "malformed")
+            for override in ({"sites": sites[:1]}, {"localSite": sites[0]["name"]},
+                             {"consistency": {**proof, "accountRevision": '"' + "e" * 64 + '"'}},
+                             {"consistency": {**proof, "operationPending": True}}):
+                driver._admin_request = Mock(side_effect=[left, {**right, **override}])
+                self.assertNotEqual(driver._site_group_state(Mock(), removing=old)[0], "disabled")
+
+    def test_operation_requires_the_same_receipt_and_success(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            driver = LiveAllInOneDriver(build_topology(run_prefix="receipt"), Evidence(Path(tmp)), sleep_fn=lambda _: None)
+            start = {"name": "operations/add-site", "done": False}
+            for update in ({"name": "operations/other", "done": True}, {"error": {}}, {"done": "true"}):
+                driver._admin_request = Mock(return_value={**start, **update})
+                with self.assertRaises(ProbeError):
+                    driver._completed(Mock(), start)
+            driver._admin_request = Mock(return_value={**start, "done": True, "response": {"ok": True}})
+            self.assertEqual(driver._completed(Mock(), start), {"ok": True})
+
     def test_remote_target_cleanup_requires_confirmed_absence(self) -> None:
         arn = "arn:rustfs:replication::peer:archive"
         with tempfile.TemporaryDirectory() as tmp:
@@ -729,12 +818,14 @@ class TopologyAndLeaseTests(unittest.TestCase):
                                     ([{}], False), ({}, False), (ProbeError("unavailable"), False)):
                 with self.subTest(response=response):
                     driver._configured_remote_targets = [("source", arn)]
+                    driver._target_revisions[("source", arn)] = ("buckets/source/replicationTargets/item", '"r1"')
                     client = Mock()
-                    client.admin_request.side_effect = [ProbeError("already removed"), response]
+                    page = {"replicationTargets": response} if isinstance(response, list) else response
+                    client.admin_request.side_effect = [ProbeError("already removed"), page]
                     errors = driver._teardown_control_plane(client)
                     self.assertEqual(not errors, clean)
                     self.assertEqual(driver._configured_remote_targets, [] if clean else [("source", arn)])
-                    self.assertEqual(client.admin_request.call_args.args[1], "/rustfs/admin/v3/list-remote-targets")
+                    self.assertEqual(client.admin_request.call_args.args[1], "/rustfs/admin/v5/buckets/source/replicationTargets")
 
     def test_midcase_failure_records_cleanup_and_releases_the_lease(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -773,6 +864,9 @@ class TopologyAndLeaseTests(unittest.TestCase):
         self.assertTrue(spec.use_fleet_lease)
         for key, value in DEFAULT_ALL_IN_ONE_ENV.items():
             self.assertEqual(spec.site_a.env[key], value)
+        for site, port in ((spec.site_a, 9001), (spec.site_b, 19002)):
+            self.assertEqual(site.env["RUSTFS_ADMIN_LEGACY_ON_S3"], "false")
+            self.assertEqual(site.env["RUSTFS_CONSOLE_ADDRESS"], f":{port}")
         systemd = render_systemd_env(spec.site_a.env)
         self.assertIn('Environment="RUSTFS_SCANNER_ENABLED=true"', systemd)
         self.assertIn('Environment="RUSTFS_ILM_DEBUG_DAY_SECS=10"', systemd)
@@ -801,6 +895,7 @@ class TopologyAndLeaseTests(unittest.TestCase):
                 "smoke",
                 site_a_endpoints=["http://127.0.0.1:9000"],
                 site_b_endpoint="http://127.0.0.1:9000",
+                site_b_admin_endpoint="http://127.0.0.1:19002",
             )
         with self.assertRaisesRegex(ValueError, "at least 4 nodes"):
             build_topology("all-in-one-4x4-rep2-tier", nodes=["vm000", "vm001"])
@@ -1298,6 +1393,10 @@ class EndToEndReceiptGateTests(unittest.TestCase):
                 "scanner.all-in-one.steady-convergence",
                 "--profile",
                 "smoke",
+                "--site-b-endpoint",
+                "http://127.0.0.1:21300",
+                "--site-b-admin-endpoint",
+                "http://127.0.0.1:21309",
                 "--dry-run",
             ],
             capture_output=True,
@@ -1307,6 +1406,8 @@ class EndToEndReceiptGateTests(unittest.TestCase):
         parsed = json.loads(proc.stdout)
         self.assertEqual(parsed["cases"], ["scanner.all-in-one.steady-convergence"])
         self.assertEqual(parsed["topology"]["profile"], "smoke-single-4disk")
+        self.assertEqual(parsed["topology"]["site_b"]["admin_endpoints"], ["http://127.0.0.1:21309"])
+        self.assertEqual(parsed["topology"]["site_b"]["env"]["RUSTFS_CONSOLE_ADDRESS"], ":21309")
 
     def test_live_driver_releases_lease_and_populates_all_invariants(self) -> None:
         from scripts.validation_scanner_usage.client import Evidence, ProbeError
@@ -1333,14 +1434,14 @@ class EndToEndReceiptGateTests(unittest.TestCase):
                 tier = self.sites[topo.warm_tier.endpoints[0]]
                 # 1. Bucket replication (including delete markers)
                 for src_bkt, dst_bkt in self.bucket_repl_map.items():
-                    site_b.buckets.setdefault(dst_bkt, {})
-                    site_b.markers.setdefault(dst_bkt, [])
+                    tier.buckets.setdefault(dst_bkt, {})
+                    tier.markers.setdefault(dst_bkt, [])
                     for vid, obj in site_a.buckets.get(src_bkt, {}).items():
-                        site_b.buckets[dst_bkt][vid] = copy.deepcopy(obj)
-                    existing_dm = {(m["Key"], m["VersionId"]) for m in site_b.markers[dst_bkt]}
+                        tier.buckets[dst_bkt][vid] = copy.deepcopy(obj)
+                    existing_dm = {(m["Key"], m["VersionId"]) for m in tier.markers[dst_bkt]}
                     for dm in site_a.markers.get(src_bkt, []):
                         if (dm["Key"], dm["VersionId"]) not in existing_dm:
-                            site_b.markers[dst_bkt].append(copy.deepcopy(dm))
+                            tier.markers[dst_bkt].append(copy.deepcopy(dm))
                 # 2. Site replication across versioned buckets
                 if self.site_repl_enabled:
                     for bkt in (topo.buckets.site_repl_bucket, topo.buckets.bitrot_heal_bucket):
@@ -1537,49 +1638,73 @@ class EndToEndReceiptGateTests(unittest.TestCase):
                 self, method: str, path: str, *, query: str = "", payload: object = None, **_kw: object
             ) -> object:
                 self.cluster.admin_ops.append((method, path))
-                if method == "PUT" and path == "/rustfs/admin/v3/tier" and isinstance(payload, dict):
-                    r_cfg = payload["rustfs"]
-                    self.cluster.tier_name = r_cfg["name"]
-                    self.cluster.tier_bucket = r_cfg["bucket"]
-                    return {"status": "ok"}
-                if method == "DELETE" and path.startswith("/rustfs/admin/v3/tier/"):
+                done = {"name": "operations/site-test", "done": True}
+                if method == "GET" and path == "/rustfs/admin/v5/apiCapabilities":
+                    return {"methods": ["AddReplicationSites", "RemoveReplicationSites", "CreateTier",
+                                        "DeleteTier", "CreateReplicationTarget", "DeleteReplicationTarget",
+                                        "ListReplicationTargets"]}
+                if method == "GET" and path == "/rustfs/admin/v5/cluster":
+                    suffix = "1" if self.endpoint == topo.site_a.endpoints[0] else "2"
+                    return {"deploymentId": "aaaaaaaa-0000-4000-8000-00000000000" + suffix}
+                if path == "/rustfs/admin/v5/siteReplication/adminEndpoint":
+                    if method == "GET":
+                        return None
+                    assert method == "PUT" and payload["expectedRevision"] == 0
+                    return {"deploymentId": payload["expectedDeploymentId"], "revision": 1}
+                if method == "POST" and path == "/rustfs/admin/v5/tiers" and isinstance(payload, dict):
+                    self.cluster.tier_name = query.split("tierId=")[1]
+                    self.cluster.tier_bucket = payload["source"]["bucket"]
+                    return {"name": "tiers/" + self.cluster.tier_name, "etag": '"tier-1"'}
+                if method == "DELETE" and path.startswith("/rustfs/admin/v5/tiers/"):
                     self.cluster.tier_name = None
-                    return {"status": "ok"}
-                if method == "PUT" and path == "/rustfs/admin/v3/set-remote-target" and isinstance(payload, dict):
-                    src_bkt = query.split("bucket=")[-1]
-                    dst_bkt = payload["targetbucket"]
+                    return done
+                if method == "POST" and path.endswith("/replicationTargets") and isinstance(payload, dict):
+                    src_bkt = path.split("/")[-2]
+                    dst_bkt = payload["source"]["bucket"]
+                    assert payload["source"]["endpoint"] == topo.warm_tier.endpoints[0]
                     self.cluster.bucket_repl_map[src_bkt] = dst_bkt
-                    return f"arn:rustfs:replication::{src_bkt}:{dst_bkt}"
-                if method == "DELETE" and path == "/rustfs/admin/v3/remove-remote-target":
+                    return {"arn": f"arn:rustfs:replication::{src_bkt}:{dst_bkt}", "etag": '"target-1"',
+                            "name": f"buckets/{src_bkt}/replicationTargets/arn:rustfs:replication::{src_bkt}:{dst_bkt}"}
+                if method == "DELETE" and "/replicationTargets/arn%3A" in path:
                     self.cluster.bucket_repl_map.clear()
                     return {}
-                if method == "PUT" and path == "/rustfs/admin/v3/site-replication/add":
+                if method == "POST" and path == "/rustfs/admin/v5/siteReplication:addSites":
+                    assert self.endpoint == topo.site_b.endpoints[0]
+                    assert all(site["s3Endpoint"] != site["adminEndpoint"] for site in payload["sites"])
                     self.cluster.site_repl_enabled = True
-                    return {"success": True}
-                if method == "PUT" and path == "/rustfs/admin/v3/site-replication/remove":
+                    return done
+                if method == "POST" and path == "/rustfs/admin/v5/siteReplication:removeSites":
+                    assert self.endpoint == topo.site_b.endpoints[0]
+                    assert payload["sites"] == ["replicationSites/" + topo.site_a.role]
+                    if payload["validateOnly"]:
+                        return {**done, "response": {"planId": "plan1"}}
+                    assert payload["planId"] == "plan1"
                     self.cluster.site_repl_enabled = False
-                    return {"status": "ok"}
-                if method == "GET" and path == "/rustfs/admin/v3/site-replication/info":
+                    return done
+                if method == "GET" and path == "/rustfs/admin/v5/siteReplication":
+                    ready = {"retryQueueEmpty": True, "operationPending": False}
                     if not self.cluster.site_repl_enabled:
-                        return {"enabled": False}
+                        return {"enabled": False, "sites": [], "etag": '"empty"', "consistency": ready}
                     return {
-                        "enabled": True, "serviceAccountAccessKey": "case-service",
+                        "enabled": True, "etag": '"group"',
+                        "localSite": "replicationSites/" + topo.site_b.role,
+                        "consistency": {**ready, "accountRevision": '"' + 'b' * 64 + '"'},
                         "sites": [
-                            {"endpoint": site.endpoints[0], "deploymentID": site.role, "sync": "enable"}
+                            {"s3Endpoint": site.endpoints[0], "name": "replicationSites/" + site.role, "state": "ENABLED"}
                             for site in (topo.site_a, topo.site_b)
                         ],
                     }
-                if method == "GET" and path == "/rustfs/admin/v3/site-replication/status":
-                    return {"enabled": True, "Metrics": {"failedCount": 0}}
+                if method == "GET" and path == "/rustfs/admin/v5/siteReplication/status":
+                    return {"peers": [{"queue": {"failedCount": "0"}}]}
                 response = self.admin(path)
-                if path.endswith("/scanner/status") and self.cluster.current_case == "scanner.all-in-one.restart-and-recovery":
+                if path == "/rustfs/admin/v5/scanner?view=DETAIL" and self.cluster.current_case == "scanner.all-in-one.restart-and-recovery":
                     response["metrics"] = {"leader_lock_held_by_this_process": _kw.get("endpoint_index", 0) == 3,
                                            "current_cycle_active": True, "current_cycle": self.cycle}
                 return response
 
             def admin(self, path: str, **_kwargs: object) -> dict:
                 self.admin_calls += 1
-                if path.endswith("/scanner/status"):
+                if path == "/rustfs/admin/v5/scanner?view=DETAIL":
                     if self.admin_calls == 1:
                         st = _make_scanner_status(base=0, checked=5, queued=1, executed=1)
                         st.update({"leader_epoch": self.epoch, "scanner_cycle": self.cycle})
@@ -1601,7 +1726,7 @@ class EndToEndReceiptGateTests(unittest.TestCase):
                         }
                     )
                     return st
-                # /datausageinfo: first call establishes post-mutation fence; subsequent polls advance scanner cycle.
+                # /dataUsage: first call establishes post-mutation fence; subsequent polls advance scanner cycle.
                 self.usage_polls += 1
                 if self.usage_polls >= 2:
                     self.cluster.propagate_background_duties()
@@ -1759,11 +1884,11 @@ class EndToEndReceiptGateTests(unittest.TestCase):
                 obs = driver.run_case(case_id)
                 self.assertEqual(lease_outcomes, ["success"], "lease.finish must be called once with success")
                 self.assertGreaterEqual(cluster.wide_max_keys_seen, 65)
-                self.assertIn(("PUT", "/rustfs/admin/v3/tier"), cluster.admin_ops)
-                self.assertIn(("PUT", "/rustfs/admin/v3/set-remote-target"), cluster.admin_ops)
-                self.assertIn(("PUT", "/rustfs/admin/v3/site-replication/add"), cluster.admin_ops)
-                self.assertLess(cluster.admin_ops.index(("PUT", "/rustfs/admin/v3/site-replication/add")),
-                                cluster.admin_ops.index(("PUT", "/rustfs/admin/v3/set-remote-target")))
+                self.assertIn(("POST", "/rustfs/admin/v5/tiers"), cluster.admin_ops)
+                self.assertIn(("POST", f"/rustfs/admin/v5/buckets/{topo.buckets.bucket_repl_source}/replicationTargets"), cluster.admin_ops)
+                self.assertIn(("POST", "/rustfs/admin/v5/siteReplication:addSites"), cluster.admin_ops)
+                self.assertLess(cluster.admin_ops.index(("POST", "/rustfs/admin/v5/siteReplication:addSites")),
+                                cluster.admin_ops.index(("POST", f"/rustfs/admin/v5/buckets/{topo.buckets.bucket_repl_source}/replicationTargets")))
                 self.assertEqual(obs["cleanup"]["status"], "PASS")
                 self.assertTrue(obs["bitrot_propagated_objects"][0]["transitioned_to_tier"])
                 self.assertTrue(obs["bitrot_propagated_objects"][0]["replicated_to_site_b"])

@@ -880,6 +880,44 @@ class PerfGateReceiptAndCliTests(unittest.TestCase):
         self.assertEqual(parsed["seed_plan"]["total_objects"], 50_000)
         self.assertEqual(len(parsed["abba_schedule"]), 12)
 
+    def test_explicit_management_origins_are_paired_with_warp_hosts(self) -> None:
+        from unittest.mock import patch
+        from scripts.validation_scanner_usage.client import Evidence, ProbeError
+
+        def driver(admin_hosts):
+            return LivePerfGateDriver(
+                hosts=["a:9000", "b:9000"], nodes=["a", "b"], admin_hosts=admin_hosts,
+                workload_profile="smoke", ssh_user="", evidence=Evidence(self.root / "paired"),
+            )
+        for invalid in ([], ["a:9001"], ["a:9001", "a:9001"], ["a:9001", "b:9000"]):
+            with self.subTest(invalid=invalid), self.assertRaises(ProbeError):
+                driver(invalid)._get_admin_client()
+        with patch.dict("os.environ", RUSTFS_ACCESS_KEY="test", RUSTFS_SECRET_KEY="test"):
+            client = driver(["a:9001", "https://b:9443"])._get_admin_client()
+        self.assertEqual(client.admin_endpoints, ["http://a:9001", "https://b:9443"])
+        self.assertEqual(client.endpoints, ["http://a:9000", "http://b:9000"])
+
+    def test_scanner_detail_preserves_counters_and_does_not_count_folders_as_objects(self) -> None:
+        metrics = {
+            "current_cycle": 7, "usage_publication": {"scanner_epoch": 13},
+            "life_time_ops": {"scan_object": 4},
+            "source_work": [{"source": "usage", "checked": 19}, {"source": "heal", "failed": 2}],
+            "pacing_pressure": {"last_cycle_throttle_sleep_ratio": 0.5},
+            "current_cycle_throttle_sleep_events": 17,
+        }
+        detail = {"metrics": metrics, "disk_io_budget": [{"disk": "d", "iops": 7, "bytes_per_sec": 900}]}
+        parsed = parse_scanner_status(detail)
+        self.assertEqual((parsed["scanner_cycle"], parsed["leader_epoch"], parsed["objects_scanned"]), (7, 13, 4))
+        self.assertEqual(parsed["work_sources"]["heal"]["failed"], 2)
+        self.assertEqual(parsed["work_sources"]["usage"]["checked"], 19)
+        self.assertEqual(parsed["work_sources"]["lifecycle"]["present"], 0)
+        self.assertEqual(parsed["pacing_pressure"]["throttle_sleep_events"], 17)
+        self.assertEqual(parsed["pacing_pressure"]["last_cycle_throttle_sleep_ratio"], 0.5)
+        self.assertEqual(parsed["disk_io_budget"][0]["iops_limit"], 7)
+        self.assertEqual(parsed["disk_io_budget"][0]["bytes_per_sec_limit"], 900)
+        metrics["life_time_ops"] = {}
+        self.assertEqual(parse_scanner_status(detail)["objects_scanned"], 0)
+
     def test_live_perf_driver_supports_abba_speed_and_soak(self) -> None:
         from scripts.validation_scanner_usage.client import Evidence, ProbeError
 
@@ -895,7 +933,7 @@ class PerfGateReceiptAndCliTests(unittest.TestCase):
 
             def admin(self, path: str, **_kwargs: object) -> dict:
                 self.step += 1
-                if path.endswith("/scanner/status"):
+                if path == "/rustfs/admin/v5/scanner?view=DETAIL":
                     st = _scanner_status_fixture(
                         multiplier=self.step,
                         sleep_events=15 * self.step,
@@ -904,6 +942,8 @@ class PerfGateReceiptAndCliTests(unittest.TestCase):
                     # Cubic growth ensures scan_objects_per_sec increases strictly across speed profiles.
                     st["objects_scanned"] = (self.step ** 3) * 100
                     return st
+                if path != "/rustfs/admin/v5/dataUsage?view=DETAIL":
+                    raise AssertionError(path)
                 return {
                     "scanner_cycle": 10,
                     "scanner_epoch": 1,

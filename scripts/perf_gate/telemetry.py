@@ -377,7 +377,24 @@ def compute_net_dev_delta(
 
 
 def parse_scanner_status(payload: Mapping[str, Any]) -> dict[str, Any]:
-    """Normalize /rustfs/admin/v3/scanner/status into cycle, source, pacing, and disk-budget views."""
+    """Normalize GetScanner DETAIL and saved observations into cycle, source, pacing, and disk-budget views."""
+
+    # The detail view keeps disk budgets outside metrics. Source counters
+    # cover more work than objects, so only scan_object measures throughput.
+    if isinstance(payload.get("metrics"), Mapping):
+        metrics = payload["metrics"]
+        events = ("throttle_sleep_events", "disk_io_budget_wait_events", "yield_events")
+        payload = {
+            **metrics,
+            "leader_epoch": (metrics.get("usage_publication") or {}).get("scanner_epoch"),
+            "objects_scanned": (metrics.get("life_time_ops") or {}).get("scan_object", 0),
+            "work_sources": {row["source"]: row for row in metrics.get("source_work", [])},
+            "pacing_pressure": {
+                **(metrics.get("pacing_pressure") or {}),
+                **{key: metrics.get(f"current_cycle_{key}", 0) for key in events},
+            },
+            "disk_io_budget": payload.get("disk_io_budget"),
+        }
 
     cycle_work = payload.get("cycle_work") or payload.get("cycleWork") or {}
     raw_sources = (
@@ -464,9 +481,9 @@ def parse_scanner_status(payload: Mapping[str, Any]) -> dict[str, Any]:
             {
                 "disk": str(item.get("disk") or item.get("path") or item.get("device") or "unknown"),
                 "media": str(item.get("media") or item.get("media_class") or "unknown").lower(),
-                "iops_limit": _as_float(item.get("iops_limit", item.get("iopsLimit"))),
+                "iops_limit": _as_float(item.get("iops_limit", item.get("iopsLimit", item.get("iops")))),
                 "bytes_per_sec_limit": _as_float(
-                    item.get("bytes_per_sec_limit", item.get("bytesPerSecLimit"))
+                    item.get("bytes_per_sec_limit", item.get("bytesPerSecLimit", item.get("bytes_per_sec")))
                 ),
                 "charged_ops": _as_int(item.get("charged_ops", item.get("chargedOps"))),
                 "charged_bytes": _as_int(item.get("charged_bytes", item.get("chargedBytes"))),
@@ -485,7 +502,7 @@ def parse_scanner_status(payload: Mapping[str, Any]) -> dict[str, Any]:
             cycle_work.get("objects_scanned", cycle_work.get("objectsScanned", 0)),
         )
     )
-    if objects_scanned == 0:
+    if "objects_scanned" not in payload and objects_scanned == 0:
         objects_scanned = sum(src["checked"] for src in sources.values())
 
     return {
@@ -514,7 +531,7 @@ def parse_scanner_status(payload: Mapping[str, Any]) -> dict[str, Any]:
 
 
 def parse_datausageinfo(payload: Mapping[str, Any]) -> dict[str, Any]:
-    """Normalize /rustfs/admin/v3/datausageinfo for telemetry and soak certification checks."""
+    """Normalize GetDataUsage DETAIL for telemetry and soak certification checks."""
 
     raw_buckets = payload.get("buckets_usage") or {}
     buckets: dict[str, dict[str, Any]] = {}

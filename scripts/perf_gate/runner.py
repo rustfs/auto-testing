@@ -57,6 +57,10 @@ from scripts.validation_scanner_usage.client import (
 )
 
 
+SCANNER_DETAIL = "/rustfs/admin/v5/scanner?view=DETAIL"
+USAGE_DETAIL = "/rustfs/admin/v5/dataUsage?view=DETAIL"
+
+
 def _atomic_write_json(path: Path, payload: Mapping[str, Any]) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     with tempfile.NamedTemporaryFile("w", encoding="utf-8", dir=path.parent, delete=False) as handle:
@@ -139,6 +143,7 @@ class LivePerfGateDriver:
         ssh_user: str,
         evidence: Evidence,
         warp_bin: str = "warp",
+        admin_hosts: list[str] | None = None,
         admin_client: Any | None = None,
         mode_switcher: Callable[[dict[str, str]], None] | None = None,
         warp_executor: Callable[..., dict[str, Any]] | None = None,
@@ -150,6 +155,7 @@ class LivePerfGateDriver:
         ssh_runner: Callable[[str, str], dict[str, Any]] | None = None,
     ) -> None:
         self.hosts = hosts
+        self.admin_hosts = admin_hosts or []
         self.nodes = nodes
         self.profile = WORKLOAD_PROFILES[workload_profile]
         self.ssh_user = ssh_user
@@ -170,8 +176,18 @@ class LivePerfGateDriver:
     def _get_admin_client(self) -> Any:
         if self._admin_client is not None:
             return self._admin_client
-        endpoints = [endpoint_url(h) if "://" in h else endpoint_url(f"http://{h}") for h in self.hosts]
-        return Client(endpoints, endpoints, self.evidence)
+        def origin(host: str) -> str:
+            return endpoint_url(host if "://" in host else f"http://{host}")
+
+        endpoints = [origin(h) for h in self.hosts]
+        management = [origin(h) for h in self.admin_hosts]
+        if (len(management) != len(endpoints) or len(set(management)) != len(management)
+                or set(endpoints).intersection(management)):
+            raise ProbeError(
+                "Set RUSTFS_ADMIN_ENDPOINTS to one distinct management origin per WARP_HOST, in order",
+                "BLOCKED",
+            )
+        return Client(endpoints, management, self.evidence)
 
     def _exec_ssh(self, node: str, script: str, timeout: float = 60.0) -> dict[str, Any]:
         if self._ssh_runner is not None:
@@ -210,10 +226,7 @@ class LivePerfGateDriver:
             all_ready = True
             for idx in range(len(self.hosts)):
                 try:
-                    try:
-                        admin.admin("/rustfs/admin/v3/scanner/status", endpoint_index=idx)
-                    except TypeError:
-                        admin.admin("/rustfs/admin/v3/scanner/status")
+                    admin.admin(SCANNER_DETAIL, endpoint_index=idx)
                     if hasattr(admin, "s3"):
                         try:
                             admin.s3("list-buckets", endpoint_index=idx)
@@ -446,7 +459,7 @@ class LivePerfGateDriver:
                         current_mode = mode
                     snap_start = collector.collect_once()
                     status_before = (
-                        admin.admin("/rustfs/admin/v3/scanner/status") if mode == "C" else {}
+                        admin.admin(SCANNER_DETAIL) if mode == "C" else {}
                     )
                     workloads = []
                     for method in self.profile.methods:
@@ -466,7 +479,7 @@ class LivePerfGateDriver:
                                 )
                             )
                     status_after = (
-                        admin.admin("/rustfs/admin/v3/scanner/status") if mode == "C" else {}
+                        admin.admin(SCANNER_DETAIL) if mode == "C" else {}
                     )
                     snap_end = collector.collect_once()
                     phases.append(
@@ -504,7 +517,7 @@ class LivePerfGateDriver:
                     env["RUSTFS_SCANNER_SPEED"] = speed
                     self._apply_cluster_env(env, admin)
                     snap_start = collector.collect_once()
-                    st_before = parse_scanner_status(admin.admin("/rustfs/admin/v3/scanner/status"))
+                    st_before = parse_scanner_status(admin.admin(SCANNER_DETAIL))
                     t0 = self._clock_fn()
                     wl = self._run_tracked_warp(
                         "mixed",
@@ -518,7 +531,7 @@ class LivePerfGateDriver:
                         warp_bin=self.warp_bin,
                     )
                     elapsed_s = max(0.001, self._clock_fn() - t0)
-                    raw_after = admin.admin("/rustfs/admin/v3/scanner/status")
+                    raw_after = admin.admin(SCANNER_DETAIL)
                     snap_end = collector.collect_once()
                     st_after = parse_scanner_status(raw_after)
                     scanned_delta = max(0, st_after["objects_scanned"] - st_before["objects_scanned"])
@@ -540,7 +553,7 @@ class LivePerfGateDriver:
                 target_hours = 24.0 if case_id.endswith("24h") else 6.0
                 min_windows = max(4, int(os.environ.get("RUSTFS_SOAK_MIN_WINDOWS", "4")))
                 self._apply_cluster_env(dict(DEFAULT_ALL_IN_ONE_ENV), admin)
-                status_before = admin.admin("/rustfs/admin/v3/scanner/status")
+                status_before = admin.admin(SCANNER_DETAIL)
                 soak_samples: list[dict[str, Any]] = []
                 start_mono = self._clock_fn()
                 idx = 0
@@ -562,7 +575,7 @@ class LivePerfGateDriver:
                         warp_bin=self.warp_bin,
                     )
                     host_snap = collector.collect_once()
-                    st_raw = admin.admin("/rustfs/admin/v3/scanner/status")
+                    st_raw = admin.admin(SCANNER_DETAIL)
                     st = parse_scanner_status(st_raw)
                     node_metrics: dict[str, dict[str, Any]] = {}
                     node_errors: dict[str, str] = {}
@@ -614,8 +627,8 @@ class LivePerfGateDriver:
                                 cleanup_status="FAIL",
                             )
 
-                status_after = admin.admin("/rustfs/admin/v3/scanner/status")
-                final_usage = admin.admin("/rustfs/admin/v3/datausageinfo")
+                status_after = admin.admin(SCANNER_DETAIL)
+                final_usage = admin.admin(USAGE_DETAIL)
                 collector.stop()
                 cleanup_report = self._cleanup_cluster(admin)
                 cleanup_done = True
@@ -671,8 +684,10 @@ def execute_perf_case(
         else:
             hosts_raw = os.environ.get("WARP_HOST", "")
             nodes_raw = os.environ.get("RUSTFS_NODES", "")
+            admin_raw = os.environ.get("RUSTFS_ADMIN_ENDPOINTS", "")
             driver = LivePerfGateDriver(
                 hosts=[h for h in re.split(r"[\s,]+", hosts_raw.strip()) if h],
+                admin_hosts=[h for h in re.split(r"[\s,]+", admin_raw.strip()) if h],
                 nodes=[n for n in re.split(r"[\s,]+", nodes_raw.strip()) if n],
                 workload_profile=workload_profile,
                 ssh_user=os.environ.get("RUSTFS_SSH_USER", "azureuser"),

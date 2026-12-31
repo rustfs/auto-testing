@@ -29,10 +29,12 @@ trap cleanup EXIT
 # These credentials only exist inside this disposable localhost fixture.
 access_key=multipartetag
 secret_key=multipartetag-local-fixture
-container=$(docker run --detach --publish 127.0.0.1::9000 --volume /data \
+container=$(docker run --detach --publish 127.0.0.1::9000 --publish 127.0.0.1::9001 --volume /data \
   --env RUSTFS_ACCESS_KEY="$access_key" --env RUSTFS_SECRET_KEY="$secret_key" \
+  --env RUSTFS_ADMIN_LEGACY_ON_S3=false --env RUSTFS_CONSOLE_ADDRESS=0.0.0.0:9001 \
   --env RUSTFS_CONSOLE_ENABLE=false "$image")
 endpoint="http://$(docker port "$container" 9000/tcp)"
+admin="http://$(docker port "$container" 9001/tcp)"
 
 s3() {
   curl --noproxy '*' --silent --show-error --max-time 30 \
@@ -53,7 +55,7 @@ if [[ "$ready" != true ]]; then
 fi
 
 completion_counts() {
-  s3 --fail "$endpoint/rustfs/admin/v3/realtime?types=512&by-host=true&n=1" |
+  s3 --fail "$admin/rustfs/admin/media/v5/realtime?types=512&by-host=true&n=1" |
     jq -e '
       if .errors != [] or (.aggregated.http.requests | type) != "array" then
         error("missing HTTP request counters")

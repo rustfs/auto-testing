@@ -167,6 +167,11 @@ class EventRecorder:
                 )
 
 
+class NoAdminRedirect(urllib_request.HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        return None
+
+
 class IlmHarness:
     def __init__(self, args: argparse.Namespace) -> None:
         self.args = args
@@ -402,7 +407,7 @@ class IlmHarness:
 
     def admin_datausageinfo(self, case_id: str, name: str) -> dict[str, Any]:
         """Fetch and record the cluster Admin data usage snapshot."""
-        url = f"{self.args.endpoint.rstrip('/')}/rustfs/admin/v3/datausageinfo"
+        url = f"{self.args.admin_endpoint[0]}/rustfs/admin/v5/dataUsage?view=DETAIL"
         headers = {"x-amz-content-sha256": hashlib.sha256(b"").hexdigest()}
         signed = AWSRequest(method="GET", url=url, data=b"", headers=headers)
         SigV4Auth(
@@ -411,7 +416,7 @@ class IlmHarness:
             self.args.region,
         ).add_auth(signed)
         outgoing = urllib_request.Request(url, headers=dict(signed.headers.items()), method="GET")
-        opener = urllib_request.build_opener(urllib_request.ProxyHandler({}))
+        opener = urllib_request.build_opener(urllib_request.ProxyHandler({}), NoAdminRedirect())
         with time_budget(self.args.request_timeout, "Admin datausageinfo request", TimeoutError):
             with opener.open(outgoing, timeout=self.args.request_timeout) as response:
                 payload = json.loads(response.read().decode("utf-8"))
@@ -454,7 +459,7 @@ class IlmHarness:
             version=self.rc_version,
             binarySha256=self.rc_binary_sha256,
         )
-        for alias, endpoint in self.rc_aliases:
+        for (alias, endpoint), admin_endpoint in zip(self.rc_aliases, self.args.admin_endpoint, strict=True):
             command = [
                 self.rc_bin,
                 "--json",
@@ -465,6 +470,8 @@ class IlmHarness:
                 endpoint,
                 self.args.access_key,
                 self.args.secret_key,
+                "--admin-endpoint",
+                admin_endpoint,
                 "--bucket-lookup",
                 "path",
             ]
@@ -861,7 +868,7 @@ class IlmHarness:
     def rc_scanner_status(self, case_id: str, name: str) -> dict[str, Any]:
         nodes: list[dict[str, Any]] = []
         errors: list[str] = []
-        for alias, endpoint in self.rc_aliases:
+        for (alias, endpoint), admin_endpoint in zip(self.rc_aliases, self.args.admin_endpoint, strict=True):
             command = [
                 self.rc_bin,
                 "--json",
@@ -3078,6 +3085,8 @@ class IlmHarness:
 def parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--endpoint", default=os.environ.get("RUSTFS_ENDPOINT"))
+    parser.add_argument("--admin-endpoint", action="append", required=True,
+                        help="management origin for each --scanner-endpoint, in the same order")
     parser.add_argument(
         "--scanner-endpoint",
         action="append",
@@ -3159,7 +3168,17 @@ def parse_args() -> argparse.Namespace:
     )
     if IMMEDIATE_TRANSITION_CASE in (args.case or ()) and args.endpoint not in args.scanner_endpoint:
         parser.error("the PUT endpoint must be included in the scanner-disabled check")
+    args.admin_endpoint = [origin.rstrip("/") for origin in args.admin_endpoint]
+    if len(args.admin_endpoint) != len(args.scanner_endpoint) or len(set(args.admin_endpoint)) != len(args.admin_endpoint):
+        parser.error("provide one distinct --admin-endpoint for each scanner node")
     scanner_hosts: list[str] = []
+    for origin in args.admin_endpoint:
+        admin = urlparse(origin)
+        if (admin.scheme not in {"http", "https"} or not admin.hostname or admin.username is not None
+                or admin.path or admin.params or admin.query or admin.fragment
+                or origin in {url.rstrip("/") for url in [args.endpoint, *args.scanner_endpoint]}):
+            parser.error("admin endpoints must be separate HTTP(S) origins")
+        scanner_hosts.append(admin.hostname)
     for endpoint in args.scanner_endpoint:
         scanner_parsed = urlparse(endpoint)
         if (

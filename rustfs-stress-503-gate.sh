@@ -31,6 +31,7 @@ Options:
   --cluster-mode <mode>               `spawn-local` (default), `orbstack-4x4`, or `external`
   --rustfs-bin <path>                 Path to `rustfs` server binary (for spawn-local / orbstack-4x4)
   --endpoints <url1,url2,...>         Comma-separated S3 endpoints (for --cluster-mode external)
+  --admin-endpoints <url1,url2,...>   Management origins in S3 order for external spike diagnostics
   --out-dir <dir>                     Output artifact directory
   -h, --help                          Show this help message
 EOF

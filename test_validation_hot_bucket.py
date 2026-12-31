@@ -12,7 +12,7 @@ from scripts.validation_scanner_usage.client import ProbeError
 
 
 COUNT, SIZE = 2048, 7
-TARGET = ["--endpoint", "http://example.invalid:9000", "--results", "unused"]
+TARGET = ["--endpoint", "http://example.invalid:9000", "--admin-endpoint", "http://example.invalid:9001", "--results", "unused"]
 
 
 def measured(count, cycle):
@@ -100,6 +100,13 @@ class HotBucketTests(unittest.TestCase):
         with patch.object(probe, "time", clock), patch.object(probe, "Client", return_value=SimpleNamespace(admin=read)):
             probe.exercise(self.options, store, self.options.endpoint, self.report)
 
+    def test_remote_probe_requires_an_explicit_management_origin_and_v5_views(self):
+        self.assertEqual(probe.USAGE, "/rustfs/admin/v5/dataUsage?view=DETAIL")
+        self.assertEqual(probe.ACCOUNT, "/rustfs/admin/v5/account/usage?view=DETAIL")
+        for args in ([], ["--admin-endpoint", TARGET[1]]):
+            with self.assertRaises(SystemExit), patch("sys.stderr"):
+                probe.parse_args(["smoke", *TARGET[:2], *args, "--results", "unused"])
+
     def test_completed_observation_survives_smaller_progress_then_settles(self):
         self.exercise(live(1), live(2), quiet())
         self.assertEqual(self.report["distinct_cycles"], 2)
@@ -166,7 +173,7 @@ class HotBucketTests(unittest.TestCase):
 
             auth = {"RUSTFS_ACCESS_KEY": "example", "RUSTFS_SECRET_KEY": "fixture"}
             with patch.object(probe, "time", clock), patch.object(probe.Client, "_admin", side_effect=exchange):
-                probe.exercise(options, store, TARGET[1], report, auth)
+                probe.exercise(options, store, TARGET[1], report, auth, admin_endpoint=TARGET[3])
 
         with TemporaryDirectory() as temp, patch.object(probe, "run_local", side_effect=local), \
                 patch.object(probe.signal, "signal"), patch("builtins.print"):
@@ -283,7 +290,7 @@ class HotBucketTests(unittest.TestCase):
 
     def test_wire_failure_preserves_evidence_and_runs_remote_cleanup(self):
         with TemporaryDirectory() as temp:
-            options = probe.parse_args(["smoke", "--endpoint", TARGET[1], "--results", str(Path(temp) / "run")])
+            options = probe.parse_args(["smoke", *TARGET[:4], "--results", str(Path(temp) / "run")])
             store = Mock(hot="hot", cold="cold", appended=1)
             bad = {"snapshot_view": True, "buckets_usage": None, "observed_buckets": 7,
                    "usage_snapshot_pending_buckets": None}

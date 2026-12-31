@@ -19,38 +19,39 @@ def sample_payload(size: int, objects: int, *, bucket: str = BUCKET, prefix: str
         "bucket": bucket,
         "prefix": prefix,
         "usage": {"size": size, "objects": objects, "versions": 0, "deleteMarkers": 0},
-        "compacted": False,
-        "subPrefixesPartial": False,
-        "truncated": False,
-        "subPrefixes": [],
         "setsReporting": 1,
         "setsTotal": 1,
-        "lastUpdateUnixSecs": 1796000000,
     }
 
 
 class ScannerPrefixUsageInvalidationTests(unittest.TestCase):
     def test_response_verifier_validates_scope_and_counters(self):
-        good = json.dumps(sample_payload(1024, 1)).encode("utf-8")
+        def response(detail):
+            return json.dumps({"name": f"buckets/{BUCKET}/usage", "detail": detail}).encode("utf-8")
+        good = response(sample_payload(1024, 1))
         parsed = verify_prefix_usage_response(200, good, expected_bucket=BUCKET, expected_prefix=PREFIX)
         self.assertEqual(parsed["usage"]["size"], 1024)
 
         with self.assertRaisesRegex(ValueError, "HTTP 500"):
             verify_prefix_usage_response(500, b"error", expected_bucket=BUCKET, expected_prefix=PREFIX)
 
-        wrong_bucket = json.dumps(sample_payload(1024, 1, bucket="other")).encode("utf-8")
+        wrong_bucket = response(sample_payload(1024, 1, bucket="other"))
         with self.assertRaisesRegex(ValueError, "wrong scope"):
             verify_prefix_usage_response(200, wrong_bucket, expected_bucket=BUCKET, expected_prefix=PREFIX)
 
         bad_counter = sample_payload(1024, 1)
         bad_counter["usage"]["size"] = -1
         with self.assertRaisesRegex(ValueError, "non-negative int"):
-            verify_prefix_usage_response(200, json.dumps(bad_counter).encode("utf-8"), expected_bucket=BUCKET, expected_prefix=PREFIX)
+            verify_prefix_usage_response(200, response(bad_counter), expected_bucket=BUCKET, expected_prefix=PREFIX)
 
         bad_sets = sample_payload(1024, 1)
         bad_sets["setsTotal"] = 0
         with self.assertRaisesRegex(ValueError, "invalid set counts"):
-            verify_prefix_usage_response(200, json.dumps(bad_sets).encode("utf-8"), expected_bucket=BUCKET, expected_prefix=PREFIX)
+            verify_prefix_usage_response(200, response(bad_sets), expected_bucket=BUCKET, expected_prefix=PREFIX)
+
+        bad_sets["setsTotal"] = 2
+        with self.assertRaisesRegex(ValueError, "invalid set counts"):
+            verify_prefix_usage_response(200, response(bad_sets), expected_bucket=BUCKET, expected_prefix=PREFIX)
 
     def test_monotonic_verifier_rejects_stale_cache_overwrite(self):
         fresh = [sample_payload(3072, 2), sample_payload(3072, 2)]

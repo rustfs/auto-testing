@@ -56,6 +56,7 @@ from .pool_status import (
 )
 
 ADMIN = "/rustfs/admin/v3"
+ADMIN_V5 = "/rustfs/admin/v5/"
 CONFIG_PATH = "/etc/rustfs-gate/startup.env"
 BUCKET = "expansion-fixtures"
 VERSION_BUCKET = "expansion-versions"
@@ -964,12 +965,13 @@ class Fixture:
         data = None if payload is None else json.dumps(payload).encode()
         headers = {"Content-Type": "application/json"} if data is not None else {}
         request = AWSRequest(method=method, url=url, data=data, headers=headers)
-        if path.startswith(ADMIN):
+        signed_admin = path.startswith((ADMIN + "/", ADMIN_V5))
+        if signed_admin:
             S3SigV4Auth(self.credentials, "s3", "us-east-1").add_auth(request)
         try:
             reply = self.http.open(
                 urllib.request.Request(url, data, dict(request.headers), method=method),
-                timeout=90 if path.startswith(ADMIN) else 2,
+                timeout=90 if signed_admin else 2,
             )
         except urllib.error.HTTPError as error:
             reply = error

@@ -895,7 +895,7 @@ mod first_attempt_tests {
             Duration::from_millis(100),
         )
         .unwrap();
-        let diagnostics = AdminDiagnosticsCorrelator::start(client);
+        let diagnostics = AdminDiagnosticsCorrelator::start(client, &[]).unwrap();
         let counts = SharedStepCollector::new(
             "readiness-recovery",
             64,

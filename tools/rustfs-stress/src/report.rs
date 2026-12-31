@@ -324,7 +324,7 @@ fn code_hint_for_cause(cause: &str) -> (&'static str, &'static str) {
         ),
         _ => (
             "rustfs/src/error.rs & rustfs/src/server/gateway_handlers/error.rs",
-            "Inspect x-rustfs-503-subcause header, OTLP metric deltas, and /rustfs/admin/v3/top/locks snapshot in artifacts",
+            "Inspect x-rustfs-503-subcause, OTLP metric deltas, and available Admin V5 lock and cluster snapshots in admin-spike-snapshots.json",
         ),
     }
 }

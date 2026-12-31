@@ -1,4 +1,4 @@
-use crate::client::ZeroRetryS3Client;
+use crate::client::{AdminClient, ZeroRetryS3Client};
 use anyhow::Result;
 use axum::Router;
 use axum::body::Bytes;
@@ -17,6 +17,7 @@ use std::io::Read;
 use std::net::SocketAddr;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::{Duration, Instant};
 use tokio::net::TcpListener;
 use tokio::sync::Notify;
 
@@ -280,8 +281,7 @@ pub struct AdminSpikeEvidence {
     pub cluster_snapshot: Option<serde_json::Value>,
 }
 
-/// Continuously tracks `/minio/health/cluster` readiness and captures `/rustfs/admin/v3/top/locks`
-/// + `/rustfs/admin/v4/cluster/snapshot` immediately when notified of a 503 spike.
+/// Tracks S3 cluster readiness and captures Admin V5 evidence on a 503 spike.
 #[derive(Clone)]
 pub struct AdminDiagnosticsCorrelator {
     pub health_cluster_is_200: Arc<AtomicBool>,
@@ -291,7 +291,13 @@ pub struct AdminDiagnosticsCorrelator {
 }
 
 impl AdminDiagnosticsCorrelator {
-    pub fn start(client: ZeroRetryS3Client) -> Self {
+    /// Match trusted management origins to data endpoints by position.
+    /// An empty list enables only the unsigned S3 health probe.
+    ///
+    /// # Errors
+    /// Returns an error for invalid, overlapping or mismatched origins.
+    pub fn start(client: ZeroRetryS3Client, admin_endpoints: &[String]) -> Result<Self> {
+        let admin = AdminClient::new(&client, admin_endpoints)?;
         let health_cluster_is_200 = Arc::new(AtomicBool::new(true));
         let spike_notify = Arc::new(Notify::new());
         let evidence = Arc::new(RwLock::new(Vec::new()));
@@ -303,56 +309,49 @@ impl AdminDiagnosticsCorrelator {
         let stop_clone = Arc::clone(&stop_flag);
 
         tokio::spawn(async move {
-            let mut interval = tokio::time::interval(std::time::Duration::from_millis(500));
-            let mut last_spike_capture = std::time::Instant::now()
-                .checked_sub(std::time::Duration::from_secs(10))
-                .unwrap_or_else(std::time::Instant::now);
-
-            while !stop_clone.load(Ordering::Relaxed) {
-                tokio::select! {
-                    _ = interval.tick() => {
-                        if let Ok(resp) = client.send_unsigned_get(0, "/minio/health/cluster").await {
-                            health_clone.store(resp.status == StatusCode::OK, Ordering::Relaxed);
-                        }
+            let health = async {
+                let mut interval = tokio::time::interval(Duration::from_millis(500));
+                loop {
+                    interval.tick().await;
+                    if stop_clone.load(Ordering::Relaxed) {
+                        break;
                     }
-                    _ = notify_clone.notified() => {
-                        if last_spike_capture.elapsed() < std::time::Duration::from_secs(2) {
-                            continue;
+                    if let Ok(resp) = client.send_unsigned_get(0, "/minio/health/cluster").await {
+                        health_clone.store(resp.status == StatusCode::OK, Ordering::Relaxed);
+                    }
+                }
+            };
+            let diagnostics = async {
+                let Some(admin) = &admin else { return };
+                let mut next_capture = Instant::now();
+                loop {
+                    notify_clone.notified().await;
+                    if stop_clone.load(Ordering::Relaxed) {
+                        break;
+                    }
+                    if Instant::now() < next_capture {
+                        continue;
+                    }
+                    next_capture = Instant::now() + Duration::from_secs(2);
+                    for (idx, ep) in client.endpoints().iter().take(4).enumerate() {
+                        if stop_clone.load(Ordering::Relaxed) || evidence_clone.read().len() >= 24 {
+                            return;
                         }
-                        if evidence_clone.read().len() >= 24 {
-                            continue;
-                        }
-                        last_spike_capture = std::time::Instant::now();
-                        for idx in 0..client.endpoints().len().min(4) {
-                            let ep = client.endpoints()[idx].base_url.clone();
-                            let top_locks = client
-                                .admin_get_json(idx, "/rustfs/admin/v3/top/locks?count=50&stale=false")
-                                .await
-                                .ok();
-                            let cluster_snapshot = client
-                                .admin_get_json(idx, "/rustfs/admin/v4/cluster/snapshot")
-                                .await
-                                .ok();
-                            if top_locks.is_some() || cluster_snapshot.is_some() {
-                                evidence_clone.write().push(AdminSpikeEvidence {
-                                    captured_at_ms: chrono::Utc::now().timestamp_millis(),
-                                    endpoint: ep,
-                                    top_locks,
-                                    cluster_snapshot,
-                                });
-                            }
+                        if let Some(snapshot) = capture_spike(admin, idx, &ep.base_url).await {
+                            evidence_clone.write().push(snapshot);
                         }
                     }
                 }
-            }
+            };
+            tokio::join!(health, diagnostics);
         });
 
-        Self {
+        Ok(Self {
             health_cluster_is_200,
             spike_notify,
             evidence,
             stop_flag,
-        }
+        })
     }
 
     pub fn notify_503_spike(&self) {
@@ -361,17 +360,165 @@ impl AdminDiagnosticsCorrelator {
 
     pub fn stop_and_take_evidence(&self) -> Vec<AdminSpikeEvidence> {
         self.stop_flag.store(true, Ordering::Relaxed);
-        self.spike_notify.notify_waiters();
+        self.spike_notify.notify_one();
         self.evidence.read().clone()
     }
+}
+
+async fn capture_spike(
+    admin: &AdminClient,
+    idx: usize,
+    endpoint: &str,
+) -> Option<AdminSpikeEvidence> {
+    // Collect both samples concurrently. A denied or malformed read must not
+    // suppress evidence from the other resource or trigger a retry on S3.
+    let (locks, snapshot) = tokio::join!(
+        admin.get_json(idx, "topLocks?count=50"),
+        admin.get_json(idx, "clusterSnapshot?view=DETAIL"),
+    );
+    let top_locks = locks.ok().filter(|result| {
+        result["total"].is_u64()
+            && result["truncated"].is_boolean()
+            && result["locks"]
+                .as_array()
+                .is_some_and(|rows| rows.len() <= 50)
+    });
+    let cluster_snapshot = snapshot
+        .ok()
+        .filter(|result| result["snapshot"].is_object());
+    (top_locks.is_some() || cluster_snapshot.is_some()).then(|| AdminSpikeEvidence {
+        captured_at_ms: chrono::Utc::now().timestamp_millis(),
+        endpoint: endpoint.to_owned(),
+        top_locks,
+        cluster_snapshot,
+    })
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::config::HttpProtocolMode;
+    use crate::signer::SigV4Signer;
+    use axum::Json;
     use opentelemetry_proto::tonic::metrics::v1::{
         Metric, NumberDataPoint, ResourceMetrics, ScopeMetrics, Sum,
     };
+    use serde_json::json;
+
+    fn data_client(origin: &str) -> ZeroRetryS3Client {
+        ZeroRetryS3Client::new(
+            &[origin.into()],
+            SigV4Signer::new("test", "secret", "us-east-1"),
+            HttpProtocolMode::Http1,
+            true,
+            Duration::from_secs(2),
+        )
+        .unwrap()
+    }
+
+    #[tokio::test]
+    async fn admin_origins_are_explicit_and_separate_from_data() {
+        let client = data_client("http://localhost:9000");
+        assert!(AdminClient::new(&client, &[]).unwrap().is_none());
+        for origin in [
+            "http://LOCALHOST:9000/",
+            "https://localhost:9001",
+            "http://user:pw@localhost:9001",
+            "http://localhost:9001/proxy",
+            "http://localhost:9001/?query",
+            "http://localhost:9001#fragment",
+            "http://localhost:65536",
+        ] {
+            assert!(AdminClient::new(&client, &[origin.into()]).is_err());
+        }
+        let two = ["http://host-a:9001".into(), "http://host-b:9001".into()];
+        assert!(AdminClient::new(&client, &two).is_err());
+    }
+
+    #[tokio::test]
+    async fn spikes_sign_only_v5_management_reads_and_keep_health_on_s3() {
+        let data = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let origin = format!("http://{}", data.local_addr().unwrap());
+        let requests = Arc::new(RwLock::new(Vec::new()));
+        let data_log = Arc::clone(&requests);
+        let next_probe = Arc::new(Notify::new());
+        let probe = Arc::clone(&next_probe);
+        let health = Router::new().fallback(move |uri: http::Uri, headers: HeaderMap| async move {
+            let mut calls = data_log.write();
+            calls.push((uri.to_string(), headers.contains_key("authorization")));
+            if calls.len() == 2 {
+                probe.notify_one();
+            }
+            StatusCode::SERVICE_UNAVAILABLE
+        });
+        tokio::spawn(async move { axum::serve(data, health).await.unwrap() });
+
+        for lock_status in [StatusCode::OK, StatusCode::FORBIDDEN] {
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let authority = listener.local_addr().unwrap().to_string();
+            let admin = format!("http://{authority}");
+            let log = Arc::new(RwLock::new(Vec::new()));
+            let admin_log = Arc::clone(&log);
+            let heartbeat = Arc::clone(&next_probe);
+            let router = Router::new().fallback(move |uri: http::Uri, headers: HeaderMap| {
+                let path = uri.to_string();
+                let heartbeat = Arc::clone(&heartbeat);
+                admin_log.write().push(path.clone());
+                assert_eq!(headers["host"], authority);
+                assert!(
+                    headers["authorization"]
+                        .to_str()
+                        .unwrap()
+                        .starts_with("AWS4-HMAC-SHA256 ")
+                );
+                async move {
+                    // A slow management listener must not stall S3 readiness.
+                    if lock_status == StatusCode::OK && path.contains("topLocks") {
+                        heartbeat.notified().await;
+                    }
+                    match path.as_str() {
+                        "/rustfs/admin/v5/topLocks?count=50" => (
+                            lock_status,
+                            Json(json!({"total":0,"truncated":false,"locks":[]})),
+                        ),
+                        "/rustfs/admin/v5/clusterSnapshot?view=DETAIL" => (
+                            StatusCode::OK,
+                            Json(json!({"snapshot":{"runtime_status":{}}})),
+                        ),
+                        _ => panic!("unexpected request {path}"),
+                    }
+                }
+            });
+            tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+            let collector =
+                AdminDiagnosticsCorrelator::start(data_client(&origin), &[admin]).unwrap();
+            collector.notify_503_spike();
+            tokio::time::timeout(Duration::from_secs(3), async {
+                while collector.evidence.read().is_empty()
+                    || collector.health_cluster_is_200.load(Ordering::Relaxed)
+                {
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+            })
+            .await
+            .unwrap();
+            let entries = collector.stop_and_take_evidence();
+            assert_eq!(entries.len(), 1);
+            assert_eq!(entries[0].endpoint, origin);
+            assert_eq!(
+                entries[0].top_locks.is_some(),
+                lock_status == StatusCode::OK
+            );
+            assert!(entries[0].cluster_snapshot.is_some());
+            assert_eq!(log.read().len(), 2);
+        }
+        assert!(
+            requests
+                .read()
+                .iter()
+                .all(|(path, signed)| path == "/minio/health/cluster" && !signed)
+        );
+    }
 
     #[tokio::test]
     async fn embedded_otlp_receiver_ingests_protobuf_metrics() {

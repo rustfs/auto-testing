@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Race V5 IAM and storage pool changes across two isolated RustFS servers."""
+"""Exercise V5 writes and diagnostic transports across two isolated RustFS servers."""
 
 import argparse
 from concurrent.futures import ThreadPoolExecutor
@@ -14,7 +14,7 @@ import subprocess
 import tempfile
 from threading import Barrier
 import time
-from urllib.parse import urlencode
+from urllib.parse import quote, urlencode
 from uuid import uuid4
 
 from botocore.auth import S3SigV4Auth
@@ -327,10 +327,45 @@ def exercise_pools(nodes):
     print("PASS completion and byte-for-byte read-back on the opposite node", flush=True)
 
 
+def exercise_transports(nodes):
+    deployment = nodes[0].call("GET", "cluster")["deploymentId"]
+    logout = "/rustfs/admin/auth/v5/oidc/backchannel-logout/default"
+    media = "/rustfs/admin/media/v5/replicaRepair"
+    scope = {"bucket": "admin-transport", "key": "a b/+%", "sourceDeploymentId": deployment, "verifySource": "true"}
+    for node in nodes:
+        # A distributed diagnostic is read-only. It does not grant a generation for ForceUnlock.
+        locks = node.call("GET", "topLocks?count=1")
+        rows = locks["locks"]
+        require(isinstance(rows, list) and len(rows) <= 1 and locks["total"] >= len(rows), "Invalid lock snapshot")
+        require(locks["truncated"] is (locks["total"] > len(rows)), "Wrong lock truncation flag")
+        require(all("generation" not in row and "etag" not in row for row in rows), "Unexpected unlock tokens")
+        node.call("GET", "topLocks?count=1&count=2", expected=400)
+        snapshot = node.call("GET", "clusterSnapshot?view=DETAIL")
+        require("workload_admission" in snapshot["snapshot"], "Missing workload snapshot")
+        status, body = signed(node.admin_port, "GET", media + "?" + urlencode(scope, quote_via=quote), node.admin)
+        require((status, body) == (204, b""), f"Source deployment was not confirmed ({status})")
+        wrong = dict(scope, sourceDeploymentId=str(uuid4()))
+        status, _ = signed(node.admin_port, "GET", media + "?" + urlencode(wrong, quote_via=quote), node.admin)
+        require(status == 412, f"Wrong source deployment returned {status}")
+        status, _ = signed(node.admin_port, "POST", media + "?" + urlencode(scope, quote_via=quote), node.admin, b"")
+        require(status == 400, f"Read-only source verification accepted a write ({status})")
+        for path in (media, API + "topLocks", API + "clusterSnapshot?view=DETAIL"):
+            status, _ = signed(node.data_port, "GET", path, node.admin)
+            require(status == 404, f"Management endpoint exposed on data listener ({status})")
+        for port_number, expected in ((node.admin_port, 400), (node.data_port, 404)):
+            with closing(HTTPConnection(HOST, port_number, timeout=15)) as conn:
+                conn.request("POST", logout, b"logout_token=invalid", {"Content-Type": "application/x-www-form-urlencoded"})
+                response = conn.getresponse()
+                require(response.status == expected, f"Unexpected logout status {response.status}")
+                if expected == 400:
+                    require(response.getheader("Cache-Control") == "no-store" and not response.read(),
+                            "Invalid logout must return an empty, non-cacheable response")
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--rustfs-bin", type=Path, required=True)
-    parser.add_argument("--case", choices=("iam", "pools"), default="iam")
+    parser.add_argument("--case", choices=("iam", "pools", "transports"), default="iam")
     args = parser.parse_args()
     binary = args.rustfs_bin.resolve(strict=True)
     credentials = new_credentials()
@@ -348,6 +383,8 @@ def main():
         with running(binary, nodes, env):
             if args.case == "pools":
                 exercise_pools(nodes)
+            elif args.case == "transports":
+                exercise_transports(nodes)
             else:
                 state = exercise(nodes)
         if args.case == "iam":

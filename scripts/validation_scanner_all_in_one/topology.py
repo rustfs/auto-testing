@@ -2,13 +2,14 @@
 
 from __future__ import annotations
 
-from dataclasses import asdict, dataclass, field
+from dataclasses import asdict, dataclass, field, replace
 import os
 from pathlib import Path
 import re
 import secrets
 import sys
 from typing import Any, Callable, Mapping
+from urllib.parse import urlsplit
 
 ROOT = Path(__file__).resolve().parents[2]
 SCRIPTS_DIR = ROOT / "scripts"
@@ -107,13 +108,12 @@ class BucketWorkloadPlan:
         )
 
     def owned_site_b_buckets(self) -> tuple[str, ...]:
-        return (
-            self.bucket_repl_target,
-            self.site_repl_bucket,
-        )
+        return (self.site_repl_bucket,)
 
     def owned_tier_buckets(self) -> tuple[str, ...]:
-        return (self.warm_tier_bucket,)
+        # V5 reserves the peer endpoint for site-managed targets. Give the
+        # operator rule its own versioned bucket outside both member sites.
+        return (self.warm_tier_bucket, self.bucket_repl_target)
 
 
 @dataclass(frozen=True)
@@ -162,6 +162,25 @@ def build_bucket_plan(run_prefix: str | None = None) -> BucketWorkloadPlan:
     )
 
 
+def _management_origins(data: tuple[str, ...], configured: list[str] | tuple[str, ...] | None) -> tuple[str, ...]:
+    if configured is None:
+        if any(urlsplit(url).port != 9000 for url in data):
+            raise ValueError("Set --admin-endpoint for each custom S3 endpoint")
+        configured = tuple(url.removesuffix(":9000") + ":9001" for url in data)
+    origins = tuple(endpoint_url(url) for url in configured)
+    if len(origins) != len(data) or len(set(origins)) != len(data) or set(origins).intersection(data):
+        raise ValueError("Each Site A node needs a distinct management origin separate from S3")
+    return origins
+
+
+def _site_b_management(data: str, explicit: str | None) -> str:
+    if explicit:
+        return endpoint_url(explicit)
+    if urlsplit(data).port != 19000:
+        raise ValueError("Set --site-b-admin-endpoint for a custom Site B endpoint")
+    return data.removesuffix(":19000") + ":19002"
+
+
 def build_topology(
     profile: str = "all-in-one-4x4-rep2-tier",
     *,
@@ -169,6 +188,7 @@ def build_topology(
     site_a_endpoints: list[str] | tuple[str, ...] | None = None,
     site_a_admin_endpoints: list[str] | tuple[str, ...] | None = None,
     site_b_endpoint: str | None = None,
+    site_b_admin_endpoint: str | None = None,
     warm_tier_endpoint: str | None = None,
     ssh_user: str = "azureuser",
     run_prefix: str | None = None,
@@ -191,7 +211,7 @@ def build_topology(
             endpoint_url(u)
             for u in (site_a_endpoints or [f"http://{smoke_nodes[0]}:9000"])
         )
-        a_admin = tuple(endpoint_url(u) for u in (site_a_admin_endpoints or a_urls))
+        a_admin = _management_origins(a_urls, site_a_admin_endpoints)
         b_url = endpoint_url(site_b_endpoint or f"http://{smoke_nodes[0]}:19000")
         tier_url = endpoint_url(warm_tier_endpoint or f"http://{smoke_nodes[0]}:19001")
         site_a = SiteEndpointSpec(
@@ -210,7 +230,7 @@ def build_topology(
             disks_per_node=2,
             port=19000,
             endpoints=(b_url,),
-            admin_endpoints=(b_url,),
+            admin_endpoints=(_site_b_management(b_url, site_b_admin_endpoint),),
             volume_template="/tmp/rustfs-smoke/site-b/disk{1...2}",
             env={
                 "RUSTFS_SCANNER_ENABLED": "true",
@@ -245,7 +265,7 @@ def build_topology(
             endpoint_url(u)
             for u in (site_a_endpoints or ["http://127.0.0.1:9000"])
         )
-        a_admin = tuple(endpoint_url(u) for u in (site_a_admin_endpoints or a_urls))
+        a_admin = _management_origins(a_urls, site_a_admin_endpoints)
         b_url = endpoint_url(site_b_endpoint or "http://127.0.0.1:19000")
         tier_url = endpoint_url(warm_tier_endpoint or "http://127.0.0.1:19001")
         configured_nodes = tuple(nodes) if nodes else tuple(
@@ -267,7 +287,7 @@ def build_topology(
             disks_per_node=2,
             port=19000,
             endpoints=(b_url,),
-            admin_endpoints=(b_url,),
+            admin_endpoints=(_site_b_management(b_url, site_b_admin_endpoint),),
             volume_template="configured-endpoint",
             env={"RUSTFS_SCANNER_ENABLED": "true"},
         )
@@ -304,7 +324,7 @@ def build_topology(
             endpoint_url(u)
             for u in (site_a_endpoints or [f"http://{node}:9000" for node in a_nodes])
         )
-        a_admin = tuple(endpoint_url(u) for u in (site_a_admin_endpoints or a_urls))
+        a_admin = _management_origins(a_urls, site_a_admin_endpoints)
         rep2_host = a_nodes[0]
         tier_host = a_nodes[2]
         b_url = endpoint_url(site_b_endpoint or f"http://{rep2_host}:19000")
@@ -325,7 +345,7 @@ def build_topology(
             disks_per_node=4,
             port=19000,
             endpoints=(b_url,),
-            admin_endpoints=(b_url,),
+            admin_endpoints=(_site_b_management(b_url, site_b_admin_endpoint),),
             volume_template="/data/rustfs-rep2/disk{1...4}",
             env={
                 "RUSTFS_SCANNER_ENABLED": "true",
@@ -358,6 +378,14 @@ def build_topology(
             use_fleet_lease=True,
         )
 
+    def with_management(site: SiteEndpointSpec) -> SiteEndpointSpec:
+        ports = {urlsplit(origin).port for origin in site.admin_endpoints}
+        env = {**site.env, "RUSTFS_ADMIN_LEGACY_ON_S3": "false"}
+        if len(ports) == 1 and None not in ports:
+            env["RUSTFS_CONSOLE_ADDRESS"] = f":{next(iter(ports))}"
+        return replace(site, env=env)
+
+    spec = replace(spec, site_a=with_management(spec.site_a), site_b=with_management(spec.site_b))
     validate_topology_spec(spec)
     return spec
 
@@ -380,7 +408,9 @@ def validate_topology_spec(spec: TopologySpec) -> None:
     # never alias each other.
     endpoint_sets = [
         ("site_a", set(spec.site_a.endpoints)),
+        ("site_a_admin", set(spec.site_a.admin_endpoints)),
         ("site_b", set(spec.site_b.endpoints)),
+        ("site_b_admin", set(spec.site_b.admin_endpoints)),
         ("warm_tier", set(spec.warm_tier.endpoints)),
     ]
     for idx, (left_name, left_urls) in enumerate(endpoint_sets):

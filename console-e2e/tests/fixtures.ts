@@ -15,7 +15,13 @@ export const test = base.extend<ConsoleFixtures>({
   },
 });
 
-export const bucketTest = test.extend({
+export const bucketServerTest = test.extend({
+  baseURL: async ({ baseURL }, use) => {
+    await use(process.env.BUCKET_CONSOLE_URL || baseURL);
+  },
+});
+
+export const bucketTest = bucketServerTest.extend({
   page: async ({ page, baseURL }, use) => {
     // Serve the exported Console on the same origin as RustFS. Login, permissions,
     // Admin and S3 requests still go to the disposable server.
@@ -23,7 +29,12 @@ export const bucketTest = test.extend({
     if (dist) {
       const root = fs.realpathSync(dist);
       if (!baseURL) throw new Error("A Console base URL is required for the static export");
-      const origin = new URL(baseURL).origin;
+      const { origin, hostname } = new URL(baseURL);
+      // Chromium treats a fulfilled HTML document as a public network origin.
+      // Allow only this local Console to reach the loopback STS and S3 listener.
+      if (hostname === "127.0.0.1") {
+        await page.context().grantPermissions(["local-network-access"], { origin });
+      }
       const prefix = consolePath("");
       await page.route(
         (url) => url.origin === origin && url.pathname.startsWith(prefix) && url.pathname !== consolePath("version"),
