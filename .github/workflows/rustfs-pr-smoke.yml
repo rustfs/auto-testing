@@ -17,6 +17,7 @@ on:
       - scripts/validation_transport/**
       - scripts/validation_runtime/**
       - scripts/validation_heal/mount_restart.sh
+      - scripts/run-heal-pressure-regressions.sh
       - scripts/validation_heal/committed_delete_backup.sh
       - scripts/perf_gate/**
       - rustfs-scanner-all-in-one-test.sh
@@ -94,6 +95,7 @@ jobs:
           bash -n scripts/validation_runtime/nofile_limit_case.sh
           bash -n scripts/validation_runtime/cluster_storage_metrics_case.sh
           bash -n scripts/validation_heal/mount_restart.sh
+          bash -n scripts/run-heal-pressure-regressions.sh
           bash -n scripts/validation_heal/committed_delete_backup.sh
           bash -n scripts/run_validation_case.sh \
             rustfs-scanner-all-in-one-test.sh \
