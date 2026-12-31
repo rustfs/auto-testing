@@ -4153,6 +4153,20 @@ class HealWholeDriveReplacementTest(unittest.TestCase):
         fleet.remote = lambda *args: {**present, "originalArchiveUnchanged": False}
         with self.assertRaisesRegex(ValueError, "archive witness"): replacement.wait_format(fleet, "node1", 3)
 
+    def test_v5_replacement_is_bound_to_the_exact_generation_slot_and_time(self):
+        import hashlib
+        slot = "http://rustfs-node1:9000/data"
+        row = {"generation": "b5ef51ea-e8a7-4fe2-b608-d9b798ee1c44", "setDiskId": "pool_0_set_0",
+               "state": "COMPLETED", "verifiedAt": "1970-01-01T00:01:45Z", "hasReason": False,
+               "targetSlotDigests": [hashlib.sha256(slot.encode()).hexdigest()]}
+        detail = replacement.replacement_detail(row)
+        proof = replacement.generation([detail], slot, 100, completed=True)
+        self.assertEqual(proof["generation"], row["generation"])
+        for changes in [{"targetSlotDigests": ["0" * 64]}, {"generation": "00000000-0000-0000-0000-000000000000"},
+                        {"state": "UNKNOWN"}, {"hasReason": True}, {"verifiedAt": "1970-01-01T00:01:35Z"}]:
+            with self.subTest(changes=changes), self.assertRaises(ValueError):
+                replacement.generation([replacement.replacement_detail({**row, **changes})], slot, 100, completed=True)
+
     def test_automatic_replacement_generation_rejects_unknown_wrong_target_and_stale_completion(self):
         endpoint = "http://rustfs-node4:9000/private/new/data"
         row = {"taskId": "12345678-1234-4234-8234-123456789abc", "generation": "12345678-1234-4234-8234-123456789abc",

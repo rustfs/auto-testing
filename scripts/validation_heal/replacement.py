@@ -1,6 +1,8 @@
 """B03: full private-drive replacement with original same-slot shard oracles."""
 
 import copy
+from datetime import datetime
+import hashlib
 import time
 import uuid
 
@@ -27,33 +29,56 @@ CRASH_BRANCHES = ("target-partial-sigkill", "target-partial-sigkill-versioned")
 COORDINATOR_BRANCHES = ("replacement-coordinator-kill",)
 FORMAT_SECONDS = 90
 REBUILD_SECONDS = 300
-STATUS_PATH = "/rustfs/admin/v4/heal/replacement-recovery"
+STATUS_PATH = "/rustfs/admin/v5/replacementRecovery"
 
 
 def replacement_records(probe, fleet, label):
     observed = {}
     for endpoint in probe.binding["endpoints"]:
         value = fleet.record(label, {"endpoint": endpoint,
-            **Probe(probe.binding, endpoint).admin(STATUS_PATH, [], b"", method="GET")})
+            **Probe(probe.binding, endpoint).admin(STATUS_PATH, [("view", "DETAIL")], b"", method="GET")})
         body = value.get("response", {})
-        cluster = body.get("cluster", {})
-        require(value.get("httpStatus") == 200 and type(body.get("contractVersion")) is int
-                and body["contractVersion"] == 2 and body.get("scope") == "cluster_survivor_disks"
-                and cluster.get("definitive") is True and cluster.get("reason") is None
-                and isinstance(cluster.get("records"), list), "replacement source status is partial, unknown or incompatible")
-        observed[endpoint] = cluster["records"]
+        records = body.get("records")
+        progress = body.get("progress", {})
+        require(value.get("httpStatus") == 200 and body.get("name") == "replacementRecovery"
+                and progress.get("state") not in {None, "UNKNOWN"} and not progress.get("lastError")
+                and isinstance(records, list) and ((not records) == (progress["state"] == "IDLE"))
+                and (not records or progress.get("total") == str(len(records))),
+                "replacement source status is partial, unknown or incompatible")
+        observed[endpoint] = [replacement_detail(row) for row in records]
     return observed
+
+
+def replacement_detail(row):
+    # Keep the V5 slot digests. The physical oracle owns the expected raw endpoint.
+    require(isinstance(row, dict) and row.get("hasReason") is False
+            and row.get("state") in {"WAITING_FOR_REPLACEMENT", "RUNNING", "CLEANUP_PENDING", "COMPLETED"}
+            and isinstance(row.get("targetSlotDigests"), list), "replacement detail is not definitive")
+    record = {**row, "state": row["state"].lower()}
+    if "verifiedAt" in row:
+        stamp = row["verifiedAt"]
+        require(isinstance(stamp, str) and stamp.endswith("Z"), "missing UTC verification time")
+        record["verifiedAt"] = int(datetime.fromisoformat(stamp[:-1] + "+00:00").timestamp())
+    return record
 
 
 def generation(records, endpoint, earliest, *, original=None, completed=False):
     require(isinstance(records, list) and len(records) == 1 and isinstance(records[0], dict),
             "replacement did not expose exactly one owned target generation")
     record = records[0]
-    token = record.get("taskId")
-    require(isinstance(token, str) and str(uuid.UUID(token)) == token and record.get("generation") == token
-            and record.get("setDiskId") == "pool_0_set_0" and record.get("targetSlots") == [endpoint],
+    # Older evidence uses a raw slot. The V5 projection verifies task/generation
+    # equality on the server and exposes only the digest of each slot.
+    if "targetSlotDigests" in record:
+        token = record.get("generation")
+        same_slot = record["targetSlotDigests"] == [hashlib.sha256(endpoint.encode()).hexdigest()]
+        binding = {name: record.get(name) for name in ("generation", "setDiskId", "targetSlotDigests")}
+    else:
+        token = record.get("taskId")
+        same_slot = record.get("targetSlots") == [endpoint]
+        binding = {name: record.get(name) for name in ("taskId", "generation", "setDiskId", "targetSlots")}
+    require(isinstance(token, str) and str(uuid.UUID(token)) == token and uuid.UUID(token).int != 0
+            and record.get("generation") == token and record.get("setDiskId") == "pool_0_set_0" and same_slot,
             "replacement generation is not bound to the exact target endpoint/set")
-    binding = {name: record[name] for name in ("taskId", "generation", "setDiskId", "targetSlots")}
     require(original is None or binding == original, "automatic repair crossed replacement generations or target members")
     require(record.get("state") in {"waiting_for_replacement", "running", "cleanup_pending", "completed"}
             and record.get("reason") is None, "replacement generation is incomplete, unrecoverable or unknown")
@@ -195,7 +220,7 @@ def automatic_completion(probe, fleet, endpoint, earliest, *, interruption=None,
         if interruption is not None and interrupted is None:
             require(not ready, "NOT_OBSERVED: replacement completed before its required target interruption")
             if any(records and records[0]["state"] == "running" for records in observed.values()):
-                owner = coordinator(journal.capture(), original["taskId"], proofs[0]["node"])
+                owner = coordinator(journal.capture(), original["generation"], proofs[0]["node"])
                 fleet.record("replacement-distinct-coordinator-proof", {"node": owner,
                     "target": proofs[0]["node"], "originalGeneration": original, "source": "fresh accepted auto_heal and exact erasure task start"})
                 if interruption == "coordinator-sigkill":

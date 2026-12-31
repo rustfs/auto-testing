@@ -258,10 +258,14 @@ class Probe:
             from heal_signing import sign_admin_request
         with observation_phase(observation, 'requestPreparation'):
             validate_binding(self.binding)
+            replacement = path == "/rustfs/admin/v5/replacementRecovery"
+            if replacement:
+                require(method == "GET" and query == [("view", "DETAIL")] and not body and auth == "signed",
+                        "replacement evidence requires a signed DETAIL read")
             quota_path = path.startswith("/rustfs/admin/v3/quota/")
             quota_config_path = path == "/rustfs/admin/v3/get-bucket-quota"
             pool_path = path in {"/rustfs/admin/v3/pools/list", "/rustfs/admin/v3/pools/status"}
-            require(path.startswith("/rustfs/admin/v3/heal/") or quota_path or quota_config_path or pool_path or path in {
+            require(path.startswith("/rustfs/admin/v3/heal/") or quota_path or quota_config_path or pool_path or replacement or path in {
                 "/rustfs/admin/v3/background-heal/status", "/rustfs/admin/v4/heal/replacement-recovery",
                 "/rustfs/admin/v3/info"}, "only bounded Heal evidence routes are allowed")
             if path == "/rustfs/admin/v3/info":
@@ -301,7 +305,15 @@ class Probe:
             suffix = path.removeprefix("/rustfs/admin/v3/heal/")
             if path.startswith("/rustfs/admin/v3/heal/") and suffix:
                 bucket_allowed(self.binding, unquote(suffix.split("/", 1)[0]))
-            url = self.endpoint + path + ("?" + urlencode(query) if query else "")
+            endpoint = self.endpoint
+            if replacement:
+                # Derive only the port on the bound fleet node. Never follow an arbitrary host.
+                parsed = urlsplit(endpoint)
+                port = self.binding.get("managementPorts", {}).get(self.endpoint_name, 9001 if parsed.port == 9000 else None)
+                require(type(port) is int and 1024 <= port <= 65535 and port != parsed.port,
+                        "a distinct management port must be bound to this test node")
+                endpoint = parsed._replace(netloc=parsed.netloc.rsplit(":", 1)[0] + f":{port}").geturl()
+            url = endpoint + path + ("?" + urlencode(query) if query else "")
             headers = {"Content-Type": "application/json", "x-amz-content-sha256": hashlib.sha256(body).hexdigest()}
         with observation_phase(observation, 'signing'):
             require(auth in {"signed", "anonymous", "bad-signature", "expired-signature"}, "unsupported Admin auth mode")

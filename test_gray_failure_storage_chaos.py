@@ -11,6 +11,7 @@ import sys
 import tempfile
 import threading
 import unittest
+from unittest.mock import patch
 from typing import Sequence
 
 REPO_ROOT = Path(__file__).resolve().parent
@@ -500,6 +501,59 @@ class BlockedCapabilityTests(unittest.TestCase):
                 verdict = json.loads(verdict_file.read_text(encoding="utf-8"))
                 self.assertEqual(verdict["verdict"], "BLOCKED_CAPABILITY")
                 self.assertFalse(verdict["overall_passed"])
+
+
+class ManagementHealTests(unittest.TestCase):
+    name = "healJobs/80663a4d-3559-4214-a1ae-73561b8b1852"
+
+    @staticmethod
+    def response(name, state, **progress):
+        body = {"name": name, "progress": {"state": state, **progress}}
+        return gfc.HttpResponseData(200, {}, json.dumps(body).encode(), 0)
+
+    def setUp(self):
+        self.client = gfc.HttpS3ChaosClient(
+            "http://127.0.0.1:9000", "access", "secret", admin_endpoint="http://127.0.0.1:9001"
+        )
+
+    def test_only_management_listener_receives_bucket_heal(self):
+        with patch.object(self.client, "signed_request", side_effect=[
+            self.response(self.name, "ACCEPTED"),
+            self.response(self.name, "SUCCEEDED", coverageComplete=True, executionComplete=True, objectsFailed="0"),
+        ]) as send:
+            self.assertEqual(self.client.run_deep_heal("gray-bucket")["objectsFailed"], 0)
+        start, poll = send.call_args_list
+        self.assertEqual(start.args, ("POST", "/rustfs/admin/v5/healJobs"))
+        self.assertTrue(start.kwargs["management"])
+        self.assertTrue(start.kwargs["query"].startswith("requestId="))
+        payload = json.loads(start.kwargs["body"])
+        self.assertEqual(payload["bucket"], "gray-bucket")
+        self.assertEqual(payload["options"]["scanMode"], "deep")
+        self.assertTrue(payload["options"]["updateParity"])
+        self.assertEqual(poll.args, ("GET", f"/rustfs/admin/v5/{self.name}"))
+        self.assertTrue(poll.kwargs["management"])
+
+    def test_incomplete_or_mismatched_evidence_never_counts_as_success(self):
+        for response in [
+            self.response(self.name, "SUCCEEDED", coverageComplete=True, executionComplete=True),
+            self.response(self.name, "SUCCEEDED", objectsFailed="0", executionComplete=True),
+            self.response(self.name, "PARTIAL", objectsFailed="0"),
+            self.response("healJobs/other", "SUCCEEDED", objectsFailed="0"),
+        ]:
+            with self.subTest(response=response), patch.object(self.client, "signed_request", side_effect=[
+                self.response(self.name, "ACCEPTED"), response,
+            ]):
+                with self.assertRaises((RuntimeError, ValueError)):
+                    self.client.run_deep_heal("gray-bucket")
+
+    def test_no_fallback_to_object_listener_or_wider_scope(self):
+        client = gfc.HttpS3ChaosClient("http://127.0.0.1:9000", "access", "secret")
+        with self.assertRaisesRegex(ValueError, "management endpoint"):
+            client.run_deep_heal("gray-bucket")
+        with patch.object(self.client, "signed_request", return_value=gfc.HttpResponseData(404, {}, b"", 0)) as send:
+            with self.assertRaisesRegex(RuntimeError, "404"):
+                self.client.run_deep_heal("gray-bucket")
+            send.assert_called_once()
 
 
 class GrayFailureCasesBehaviorTests(unittest.TestCase):

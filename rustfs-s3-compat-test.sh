@@ -98,6 +98,7 @@ VALIDATION_TESTING_COMMIT=""
 VALIDATION_OBJECT_CLEANUP_STATUS=PASS
 VALIDATION_BINARY_SHA256=""
 ENDPOINT=""
+ADMIN_ENDPOINT="${RUSTFS_ADMIN_ENDPOINT:-http://rustfs-node1:9001}"
 VOLUMES=""
 S3_BULK_RESULTS_DIR="${RUSTFS_S3_BULK_RESULTS_DIR:-}"
 S3_BULK_PROFILE="compatibility"
@@ -212,6 +213,7 @@ RUSTFS_NOTIFY_WEBHOOK_ENDPOINT_PRIMARY=${NOTIFY_WEBHOOK_ENDPOINT}
 RUSTFS_ADDRESS="${RUSTFS_ADDRESS}"
 RUSTFS_CONSOLE_ADDRESS="${RUSTFS_CONSOLE_ADDRESS}"
 RUSTFS_CONSOLE_ENABLE=${RUSTFS_CONSOLE_ENABLE}
+RUSTFS_ADMIN_LEGACY_ON_S3=false
 RUSTFS_OBS_LOGGER_LEVEL=${RUSTFS_OBS_LOGGER_LEVEL}
 RUSTFS_OBS_LOG_DIRECTORY="${RUSTFS_OBS_LOG_DIRECTORY}"
 EOF
@@ -412,7 +414,7 @@ EOF
     # Retry credential initialization after the node readiness probe succeeds.
     local rc_attempts="${RC_ALIAS_RETRIES:-24}" rc_delay="${RC_ALIAS_RETRY_DELAY:-5}" rc_try=1
     while :; do
-      if rc alias set local "${ENDPOINT}" "${ACCESS_KEY}" "${SECRET_KEY}" >/dev/null 2>&1; then
+      if rc alias set local "${ENDPOINT}" "${ACCESS_KEY}" "${SECRET_KEY}" --admin-endpoint "$ADMIN_ENDPOINT" >/dev/null 2>&1; then
         break
       fi
       if [ "${rc_try}" -ge "${rc_attempts}" ]; then
@@ -677,6 +679,11 @@ assert_aws_fails_with() {
 # when we need custom headers such as conditional writes). Uses the S3
 # UNSIGNED-PAYLOAD marker. Prints the HTTP status code.
 # usage: s3_signed_curl <method> <path> [-H <header>...] [--data <file>] [--presign]
+admin_signed_curl() {
+  [[ $2 == /rustfs/admin/v5/* && ${ADMIN_ENDPOINT%/} != "${ENDPOINT%/}" ]] || return 1
+  ENDPOINT="${ADMIN_ENDPOINT%/}" s3_signed_curl "$@"
+}
+
 s3_signed_curl() {
   S3_ACCESS_KEY="${ACCESS_KEY}" S3_SECRET_KEY="${SECRET_KEY}" \
     python3 - "${ENDPOINT}" "${REGION}" "${TEST_TMP}/curl.out" "$@" <<'PY_SIGN'
@@ -704,8 +711,17 @@ amz_date = args.amz_date or datetime.datetime.now(datetime.timezone.utc).strftim
 date_stamp = amz_date[:8]
 scope = f'{date_stamp}/{args.region}/s3/aws4_request'
 headers = {'host': urlsplit(args.endpoint).netloc}
+payload_hash = 'UNSIGNED-PAYLOAD'
+if args.path.startswith('/rustfs/admin/v5/'):
+    if args.presign:
+        parser.error('admin requests require signed headers')
+    body = b''
+    if args.data:
+        with open(args.data, 'rb') as source:
+            body = source.read()
+    payload_hash = hashlib.sha256(body).hexdigest()
 if not args.presign:
-    headers.update({'x-amz-content-sha256': 'UNSIGNED-PAYLOAD', 'x-amz-date': amz_date})
+    headers.update({'x-amz-content-sha256': payload_hash, 'x-amz-date': amz_date})
 for header in args.headers:
     name, separator, value = header.partition(':')
     name = name.strip().lower()
@@ -731,7 +747,7 @@ canonical_query = '&'.join(f'{key}={value}' for key, value in sorted(
     (quote(key, safe='~'), quote(value, safe='~')) for key, value in query
 ))
 canonical_request = '\n'.join([
-    args.method, path, canonical_query, canonical_headers, signed_headers, 'UNSIGNED-PAYLOAD',
+    args.method, path, canonical_query, canonical_headers, signed_headers, payload_hash,
 ])
 string_to_sign = '\n'.join([
     'AWS4-HMAC-SHA256', amz_date, scope, hashlib.sha256(canonical_request.encode()).hexdigest(),
@@ -3792,13 +3808,15 @@ test_s3c1203() {
     assert_aws_ok || return 1
   done
   # A distinct bucket on this endpoint is sufficient for the disabled configuration.
-  S3C_AK="${ACCESS_KEY}" S3C_SK="${SECRET_KEY}" jq -n --arg ep "${ENDPOINT#*://}" --arg dst "${dst}" \
-    --argjson secure "$([[ "${ENDPOINT}" == https://* ]] && echo true || echo false)" \
-    '{endpoint:$ep, credentials:{accessKey:env.S3C_AK, secretKey:env.S3C_SK}, targetbucket:$dst, secure:$secure, type:"replication"}' > "${request}" || return 1
-  code="$(s3_signed_curl PUT "/rustfs/admin/v3/set-remote-target?bucket=${src}" -H 'Content-Type: application/json' --data "${request}")"
-  rm -f "${request}"
-  [ "${code}" = 200 ] || { echo "register replication target returned HTTP ${code}"; return 1; }
-  arn="$(jq -er 'strings | select(startswith("arn:"))' "${TEST_TMP}/curl.out")" || return 1
+  local targets="/rustfs/admin/v5/buckets/$src/replicationTargets" revision target_path
+  S3C_AK="$ACCESS_KEY" S3C_SK="$SECRET_KEY" jq -n --arg endpoint "${ENDPOINT%/}" --arg dst "$dst" \
+    '{source:{provider:"S3",endpoint:$endpoint,bucket:$dst}, credentials:{accessKey:env.S3C_AK, secretKey:env.S3C_SK}}' > "$request" || return 1
+  code="$(admin_signed_curl POST "$targets" -H 'Content-Type: application/json' --data "$request")"
+  rm -f "$request"
+  [ "$code" = 200 ] || { echo "register replication target returned HTTP $code"; return 1; }
+  arn="$(jq -er --arg dst "$dst" --arg src "$src" '
+    select(.source.bucket == $dst and .name == ("buckets/" + $src + "/replicationTargets/" + .arn))
+    | .arn | strings | select(startswith("arn:"))' "$TEST_TMP/curl.out")" || return 1
   config="$(jq -nc --arg arn "${arn}" '{Role:$arn, Rules:[{ID:"s3c1203", Status:"Disabled", Priority:1, Filter:{Prefix:""}, DeleteMarkerReplication:{Status:"Disabled"}, Destination:{Bucket:$arn}}]}')" || return 1
   aws_run s3api put-bucket-replication --bucket "${src}" --replication-configuration "${config}"
   assert_aws_ok || return 1
@@ -3808,11 +3826,14 @@ test_s3c1203() {
   assert_aws_ok || return 1
   aws_run s3api get-bucket-replication --bucket "${src}"
   assert_aws_fails_with ReplicationConfigurationNotFound || return 1
-  code="$(s3_signed_curl GET "/rustfs/admin/v3/list-remote-targets?bucket=${src}")"
-  [ "${code}" = 200 ] && jq -e 'type == "array"' "${TEST_TMP}/curl.out" >/dev/null || return 1
-  if jq -e --arg arn "${arn}" 'any(.[]; .arn == $arn)' "${TEST_TMP}/curl.out" >/dev/null; then
-    code="$(s3_signed_curl DELETE "/rustfs/admin/v3/remove-remote-target?bucket=${src}&arn=${arn}")"
-    [[ "${code}" = 200 || "${code}" = 204 ]] || return 1
+  code="$(admin_signed_curl GET "$targets")"
+  [ "$code" = 200 ] && jq -e '(.nextPageToken // "") == "" and (.replicationTargets | type == "array")' "$TEST_TMP/curl.out" >/dev/null || return 1
+  if jq -e --arg arn "$arn" 'any(.replicationTargets[]; .arn == $arn)' "$TEST_TMP/curl.out" >/dev/null; then
+    revision="$(jq -er --arg arn "$arn" --arg dst "$dst" '.replicationTargets[] | select(.arn == $arn and .source.bucket == $dst)
+      | .etag | strings | select(length > 0) | @uri' "$TEST_TMP/curl.out")" || return 1
+    target_path="$(jq -nr --arg arn "$arn" '$arn|@uri')" || return 1
+    code="$(admin_signed_curl DELETE "$targets/$target_path?etag=$revision")"
+    [[ "$code" = 200 || "$code" = 204 ]] || return 1
   fi
   aws_run s3api delete-bucket --bucket "${dst}"
   assert_aws_ok || return 1
@@ -3902,7 +3923,7 @@ test_s3c1206() (
       assert_aws_ok || return 1
     fi
     if [ "${tier_owned}" -eq 1 ]; then
-      rc_run ilm tier remove "${tier}" local --force
+      rc_run ilm tier remove "${tier}" local
       assert_rc_ok || return 1
       rc_run rm --recursive --force "local/${dst}/"
       assert_rc_ok || return 1
@@ -3936,8 +3957,12 @@ test_s3c1206() (
   tier_owned=1
   rc_run ilm rule add "local/${src}" --storage-class "${tier}" --transition-days 0
   assert_rc_ok || return 1
-  code="$(s3_signed_curl POST "/rustfs/admin/v3/ilm/transition/run?bucket=${src}")"
-  [[ "${code}" = 200 || "${code}" = 201 || "${code}" = 202 ]] || { echo "transition returned HTTP ${code}"; return 1; }
+  local transition="$TEST_TMP/transition.json" request_id
+  request_id="$(python3 -c 'import uuid; print(uuid.uuid4())')" || return 1
+  jq -n --arg src "$src" '{bucket:$src, mode:"ASYNC"}' > "$transition" || return 1
+  code="$(admin_signed_curl POST "/rustfs/admin/v5/transitionJobs?requestId=$request_id" -H 'Content-Type: application/json' --data "$transition")"
+  [[ "$code" = 200 || "$code" = 202 ]] || { echo "transition returned HTTP $code"; return 1; }
+  jq -e '(.name | startswith("transitionJobs/")) and (.progress.state | IN("RUNNING","SUCCEEDED"))' "$TEST_TMP/curl.out" >/dev/null || return 1
   deadline=$((SECONDS+120))
   while :; do
     aws_run s3api head-object --bucket "${src}" --key f
