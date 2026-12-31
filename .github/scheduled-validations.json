@@ -541,7 +541,7 @@
       "monitor": "complete-chain",
       "max_age_hours": 36,
       "result_owner": "rustfs-functional-chain.yml",
-      "disposition": "repository_dispatch nightly-candidate-ready plus manual replay; rustfs workflow_run chain stays active during dual-run",
+      "disposition": "repository_dispatch nightly-candidate-ready and formal-release-ready plus manual replay; rustfs workflow_run chain stays active during dual-run",
       "failure_owner": "watchdog",
       "origin": "baseline"
     },
