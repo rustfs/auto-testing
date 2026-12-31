@@ -2810,12 +2810,20 @@ class HealCancelledRestartOracleTest(unittest.TestCase):
                 self.assertTrue(observed["readOnly"])
                 self.assertEqual(len(observed["records"]), 12)
                 self.assertEqual(sum(entry["present"] for entry in observed["records"]), 1)
+                lookup = {"runId": "run", "taskIdDigest": hashlib.sha256(self.token.encode()).hexdigest(), "quiescent": True}
+                self.assertEqual(node_task_records(lookup), {"readOnly": True, "taskId": self.token})
+                self.assertEqual(node_task_records({**lookup, "taskIdDigest": "0" * 64}), {"readOnly": True, "taskId": None})
+                for bad in ({"taskIdDigest": "../unowned"}, {"taskIdDigest": None}, {"taskId": self.token}):
+                    with self.assertRaises(ValueError):
+                        node_task_records({**lookup, **bad})
                 self.assertNotIn("must not enter evidence", json.dumps(observed))
                 self.assertEqual(terminal.read_text(), '{"task_id":"' + self.token + '"}')
                 for invalid in ("../other", self.token.upper(), "not-a-uuid"):
                     with self.assertRaises(ValueError): node_task_records({"runId": "run", "taskId": invalid, "quiescent": True})
                 terminal.unlink()
                 terminal.symlink_to(unrelated)
+                with self.assertRaises(ValueError):
+                    node_task_records(lookup)
                 with self.assertRaises(ValueError): node_task_records({"runId": "run", "taskId": self.token, "quiescent": True})
 
     def test_restart_preserves_every_source_branch(self):
@@ -2826,6 +2834,11 @@ class HealOverlapOracleTest(unittest.TestCase):
     bucket = "rv-heal-overlap-unit"
 
     def retired_stop(self, path, query, body):
+        # Replay the original V3 receipt for the legacy validator.
+        if path.startswith("heal/"):
+            self.assertEqual(query, [("jobId", "old"), ("cancel", "true")])
+            path = "/rustfs/admin/v3/" + path
+            query = [("clientToken", "old"), ("forceStop", "true")]
         return {"httpStatus": 200, "query": query, "method": "POST", "auth": "signed",
             "requestBody": body.decode(), "path": path,
             "response": {"summary": "stopped", "detail": "", "startTime": "2026-10-23T02:00:00Z",

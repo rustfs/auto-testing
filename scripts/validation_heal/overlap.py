@@ -15,13 +15,13 @@ try:
     from .heal_probe import canonical, payload, require
     from .healthy import BASE_OPTIONS, physical_content
     from .cursor import SIZE, TASK_SECONDS, run_topology as dx_topology, main as dx_main, wanted_pairs
-    from .stop import start, status, idle_fleet, validate_retired_stop
+    from .stop import start, status as task_status, idle_fleet, validate_retired_stop
     from .versions import public_version_id
 except ImportError:
     from heal_probe import canonical, payload, require
     from healthy import BASE_OPTIONS, physical_content
     from cursor import SIZE, TASK_SECONDS, run_topology as dx_topology, main as dx_main, wanted_pairs
-    from stop import start, status, idle_fleet, validate_retired_stop
+    from stop import start, status as task_status, idle_fleet, validate_retired_stop
     from versions import public_version_id
 
 
@@ -43,6 +43,10 @@ POLICY = {"candidateCommit": "072b57b37559fbe626aeda8abf61617fdcbdd926",
                    "rustfs/src/admin/handlers/heal.rs:reject_heal_admission"],
     "itemRetention": 1024, "diagnosticObjects": 128,
     "retentionGapClaimed": False, "nativeCommitRaceClaimed": False}
+
+
+def status(probe, fleet, path, token, label):
+    return task_status(probe, fleet, path, token, label, window=True)
 
 
 def seed_scopes(recorder, bucket):
@@ -106,6 +110,12 @@ def monotonic(before, after, *, cancelled=False):
 
 
 def overlap_rejection(observed):
+    if observed.get("path") == "/rustfs/admin/v5/healJobs":
+        try:
+            from .queue_pressure import rejection
+        except ImportError:
+            from queue_pressure import rejection
+        return rejection(observed, admission="dropped", reason="overlapping_paths", code="OperationAborted", http=409)
     require(observed.get("httpStatus") == 409 and not observed.get("transportError"),
             "parent-child overlap violated the frozen HTTP contract")
     body = observed.get("response")
@@ -158,6 +168,10 @@ def scope_proof(current, bucket, expected, damaged, *, cancelled=False, healed=N
 def collect_scope_items(state, bucket, wanted, ledger, *, since=0):
     """Retain original same-token items before completed-report byte eviction."""
     next_seq, min_seq = state.get("nextSeq"), state.get("minSeq")
+    if type(min_seq) is int and type(next_seq) is int and min_seq == next_seq == 0:
+        require(state.get("summary") == "running" and not since and not ledger and state.get("items") == [],
+                "overlap task lost its result sequence")
+        return
     require(type(next_seq) is int and type(min_seq) is int and 1 <= min_seq <= next_seq <= SCOPE_OBJECTS + 1,
             "scope item sequence bounds are missing or invalid")
     require(next_seq > max(ledger, default=0), "same-token scope item sequence moved backwards")
@@ -203,7 +217,7 @@ def completed_scope(probe, fleet, path, token, bucket, expected, damaged, *, hea
     while first_page or cursor < SCOPE_OBJECTS:
         first_page = False
         observed = fleet.record("overlap-complete-items", probe.admin(path,
-            [("clientToken", token), ("sinceSeq", str(cursor))], b""))
+            [("jobId", token), ("afterSequence", str(cursor))], b""))
         require(observed.get("httpStatus") == 200 and isinstance(observed.get("response"), dict), "scope cursor failed")
         page = observed["response"]
         require(page.get("summary") == "finished" and page.get("nextSeq") == SCOPE_OBJECTS + 1
@@ -217,7 +231,8 @@ def completed_scope(probe, fleet, path, token, bucket, expected, damaged, *, hea
     seen = {(item.get("object"), public_version_id(item.get("versionId"))) for item in ledger.values()}
     require(set(ledger) == set(range(1, SCOPE_OBJECTS + 1)), "scope sequence ledger is incomplete")
     require(seen == set(wanted), "terminal scope missed a real object/version")
-    evidence = {"path": path, "clientToken": token, "bucket": bucket,
+    identity = {"jobId": token, "taskIdDigest": token.digest} if hasattr(token, "digest") else {"clientToken": token}
+    evidence = {"path": path, **identity, "bucket": bucket,
                 "items": [{"seq": seq, "item": ledger[seq]} for seq in sorted(ledger)]}
     fleet.record("overlap-complete-item-ledger", evidence)
     return current, {**proof, "completeItemIdentities": len(seen), "retentionGapClaimed": False,
@@ -236,7 +251,7 @@ def force_accounting(old, new, damaged):
 
 def observe_branch(branch, probe, fleet, binding, bucket, expected, targets, active, *, original):
     fleet.record("frozen-overlap-policy", POLICY)
-    path = "/rustfs/admin/v3/heal/" + quote(bucket, safe="") + "/" + PRIMARY
+    path = "heal/" + quote(bucket, safe="") + "/" + PRIMARY
     primary = scope_expected(expected, PRIMARY)
     damaged = {(entry["key"], entry["versionId"]) for entry in targets if entry["key"].startswith(PRIMARY)}
     old = start(probe, fleet, path, active)
@@ -244,9 +259,10 @@ def observe_branch(branch, probe, fleet, binding, bucket, expected, targets, act
     proof = {"oldTaskId": old, "runningBeforeRequest": counters(before), "policy": "merge"}
     if branch in {"same-scope", "parent-child"}:
         request_path = path if branch == "same-scope" else path + "child/"
-        observed = fleet.record("overlap-request", probe.admin(request_path, [], json.dumps({**BASE_OPTIONS, "recursive": True}).encode()))
+        observed = fleet.record("overlap-request", probe.admin(
+            request_path, [], json.dumps({**BASE_OPTIONS, "recursive": True}).encode(), allow_merge=True))
         if branch == "same-scope":
-            require(observed.get("httpStatus") == 200 and observed.get("response", {}).get("clientToken") == old,
+            require(observed.get("httpStatus") == 200 and observed.get("response", {}).get("taskIdDigest") == old.digest,
                     "same-scope start did not reuse the active token under merge policy")
         else:
             proof["typedRejection"] = overlap_rejection(observed)
@@ -258,9 +274,9 @@ def observe_branch(branch, probe, fleet, binding, bucket, expected, targets, act
             healed=len(damaged), observations=(before, after))
         active.remove((path, old))
     elif branch == "disjoint":
-        other_path = "/rustfs/admin/v3/heal/" + quote(bucket, safe="") + "/" + PREFIXES[1]
+        other_path = "heal/" + quote(bucket, safe="") + "/" + PREFIXES[1]
         new = start(probe, fleet, other_path, active)
-        require(new != old, "disjoint scope reused another scope's token")
+        require(new != old and getattr(new, "digest", new) != getattr(old, "digest", old), "disjoint scope reused another scope's token")
         after = status(probe, fleet, path, old, "original-after-disjoint-start")
         require(active_window(after), "NOT_OBSERVED: original task finished before the disjoint admission was bracketed")
         monotonic(before, after)
@@ -280,13 +296,13 @@ def observe_branch(branch, probe, fleet, binding, bucket, expected, targets, act
     else:
         require(branch == "force-start", "unregistered overlap branch")
         new = start(probe, fleet, path, active, force=True)
-        require(new != old, "forceStart reused the original token")
+        require(new != old and getattr(new, "digest", new) != getattr(old, "digest", old), "forceStart reused the original token")
         first_old = status(probe, fleet, path, old, "force-old-initial-cancellation")
         require(first_old.get("summary") != "finished", "NOT_OBSERVED: original task completed before forceStart could cancel it")
         initial = scope_proof(first_old, bucket, primary, damaged, cancelled=True)
         monotonic(before, first_old, cancelled=True)
         new_before = wait_window(probe, fleet, path, new)
-        retired = fleet.record("force-old-stop", probe.admin(path, [("clientToken", old), ("forceStop", "true")], b""))
+        retired = fleet.record("force-old-stop", probe.admin(path, [("jobId", old), ("cancel", "true")], b""))
         proof["oldStopIsolation"] = validate_retired_stop(retired, old)
         new_after = status(probe, fleet, path, new, "force-new-after-old-stop")
         require(new_after.get("summary") != "stopped", "old token stopped the replacement task")

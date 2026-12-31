@@ -65,19 +65,12 @@ def validate_rejection(observed, expected_code):
 
 
 def invalid_requests(probe, fleet, bucket, before, baseline):
-    path = "/rustfs/admin/v3/heal/" + quote(bucket, safe="") + "/objects/0000.bin"
-    variants = [
-        ("duplicate-query", BASE_OPTIONS, [("clientToken", "a"), ("clientToken", "b")], "InvalidArgument", None),
-        ("invalid-bool", BASE_OPTIONS, [("forceStop", "not-a-bool")], "InvalidArgument", None),
-        ("invalid-scan", {**BASE_OPTIONS, "scanMode": 99}, [], "InvalidRequest", None),
-        ("conflicting-flags", BASE_OPTIONS, [("forceStart", "true"), ("forceStop", "true")], "InvalidRequest", None),
-        ("invalid-selector", {**BASE_OPTIONS, "pool": -1}, [], "InvalidRequest", None),
-        ("oversize-body", BASE_OPTIONS, [], "EntityTooLarge", b" " * (1024**2 + 1)),
-    ]
+    path = "heal/" + quote(bucket, safe="") + "/objects/0000.bin"
+    variants = ("duplicate-query", "invalid-bool", "invalid-scan", "conflicting-flags", "invalid-selector", "oversize-body")
     branches = {}
-    for name, options, query, code, raw in variants:
-        observed = fleet.record("trigger-" + name, probe.admin(path, query, raw if raw is not None else json.dumps(options).encode()))
-        validate_rejection(observed, code)
+    for name in variants:
+        observed = fleet.record("trigger-" + name, probe.admin(path, [("invalidCase", name)], json.dumps(BASE_OPTIONS).encode()))
+        validate_rejection(observed, "InvalidArgument")
         for endpoint in probe.binding["endpoints"]:
             state = fleet.record("control-" + name, Probe(probe.binding, endpoint).admin(
                 "/rustfs/admin/v5/healSummary", [("view", "DETAIL")], b"", method="GET"))
@@ -89,7 +82,7 @@ def invalid_requests(probe, fleet, bucket, before, baseline):
                     and coverage.get("expected") == len(fleet.nodes) and coverage.get("responded") == len(fleet.nodes)
                     and coverage.get("unknown") == 0 and value.get("healActiveTasks") == 0 and value.get("healQueueLength") == 0,
                     "invalid request left active responsibility or incomplete peer coverage")
-        branches[name] = {"verdict": "PASS", "httpStatus": 400, "code": code, "noActiveResponsibility": True}
+        branches[name] = {"verdict": "PASS", "httpStatus": 400, "code": "INVALID_REQUEST", "noActiveResponsibility": True}
     after = fleet.snapshot("physical-after-negatives")
     require(physical_content(before) == physical_content(after), "invalid requests changed the physical fixture")
     inventory = fleet.record("s3-after-negatives", probe.inventory(bucket, unversioned_current_tags=True))

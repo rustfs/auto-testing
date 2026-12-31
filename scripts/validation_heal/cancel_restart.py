@@ -6,13 +6,13 @@ from __future__ import annotations
 import sys
 
 try:
-    from .heal_probe import canonical, require
+    from .heal_probe import admitted_journal_task, canonical, journal_status, require
     from .healthy import physical_content
     from .cursor import main as dx_main, wanted_pairs
     from .versions import public_version_id
     from .stop import observe_task as stop_task, status, idle_fleet
 except ImportError:
-    from heal_probe import canonical, require
+    from heal_probe import admitted_journal_task, canonical, journal_status, require
     from healthy import physical_content
     from cursor import main as dx_main, wanted_pairs
     from versions import public_version_id
@@ -82,6 +82,8 @@ def observe_task(probe, fleet, binding, bucket, expected, targets, active, *, or
     fleet.record("journal-source-contract", REFERENCE)
     archived = {}
     def restart(path, old, cancelled, quiet):
+        old = admitted_journal_task(fleet, {"response": {"jobId": old}}, scoped=True)
+        cancelled = journal_status(fleet, old, cancelled)
         fleet.stop()
         before = fleet.record("cancelled-journal-before-restart", {node: fleet.remote(node, "task-records", taskId=old,
             quiescent=True) for node in fleet.nodes})

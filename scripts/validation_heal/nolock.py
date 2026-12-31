@@ -140,9 +140,12 @@ def sample_overlap(ack, observed, path, token, reference=REFERENCE):
     a, z = foreground.get("callStartedMonotonicNs"), foreground.get("callFinishedMonotonicNs")
     b, c = observed.get("callStartedMonotonicNs"), observed.get("callFinishedMonotonicNs")
     processed = (value.get("outcome") or {}).get("counters", {}).get("processed")
+    current = path.startswith("heal/")
+    wire_path = f"/rustfs/admin/v5/healJobs/{token}" if current else path
+    query = [("view", "EXECUTION")] if current else [("clientToken", token)]
     return (foreground.get("acknowledged") is True and foreground.get("clientCallInvoked") is True
             and foreground.get("clockDomain") and foreground["clockDomain"] == observed.get("clockDomain")
-            and observed.get("path") == path and [tuple(row) for row in observed.get("query", [])] == [("clientToken", token)]
+            and observed.get("path") == wire_path and [tuple(row) for row in observed.get("query", [])] == query
             and all(type(tick) is int for tick in (a, z, b, c)) and 0 < a < b < c < z
             and value["summary"] == "running" and type(processed) is int and processed > 0)
 
@@ -298,7 +301,7 @@ def terminal_proof(status, bucket, before, final):
 
 
 def observe(probe, fleet, path, token, reference=REFERENCE):
-    value = fleet.record("original-token-status", probe.admin(path, [("clientToken", token)], b""))
+    value = fleet.record("original-token-status", probe.admin(path, [("jobId", token)], b""))
     settings(value, reference)
     return value
 
@@ -416,10 +419,18 @@ def run_branch(args, topology, nodes, branch):
         set_race_io_cap(fleet, CASE_ID, branch, True, nodes=fault_hosts)
         require(physical_content(faulted) == physical_content(fleet.snapshot("attribution-before-START")),
                 "NOT_OBSERVED: A09 missing shards changed before manual admission")
-        path = "/rustfs/admin/v3/heal/" + quote(bucket, safe="")
+        path = "heal/" + quote(bucket, safe="")
         fleet.record("prepared-Admin-request", {"path": path, "query": [], "options": reference["requested"]})
-        start = fleet.record("original-Admin-start", probe.admin(path, [], json.dumps(reference["requested"]).encode()))
-        token = start.get("response", {}).get("clientToken") if isinstance(start.get("response"), dict) else None
+        try:
+            from .healthy import validate_rejection
+        except ImportError:
+            from healthy import validate_rejection
+        # V5 refuses unsafe admission. Exercise the race under the exact
+        # effective locking settings of the historical normalization test.
+        refused = fleet.record("nolock-refusal", probe.admin(path, [], json.dumps(reference["requested"]).encode()))
+        validate_rejection(refused, "InvalidArgument")
+        start = fleet.record("original-Admin-start", probe.admin(path, [], json.dumps(reference["effective"]).encode()))
+        token = start.get("response", {}).get("jobId") if isinstance(start.get("response"), dict) else None
         require(start.get("httpStatus") == 200 and isinstance(token, str) and token, "A09 admission lacks an original token")
         active.append((path, token))
         wait_running(probe, fleet, path, token, len(expected), reference)
@@ -481,7 +492,7 @@ def run_branch(args, topology, nodes, branch):
         except Exception as capture: fleet.record("failure-scene-error", {"error": str(capture)})
     finally:
         for path, token in active:
-            try: fleet.record("cancel-original-token", probe.admin(path, [("clientToken", token), ("forceStop", "true")], b""))
+            try: fleet.record("cancel-original-token", probe.admin(path, [("jobId", token), ("cancel", "true")], b""))
             except Exception as exc: fleet.record("cancel-error", {"error": str(exc)})
         unresolved = any(item is not None and item.pending is not None for item in (recorder, writer))
         mutated = writer is not None and writer.sequence > 0

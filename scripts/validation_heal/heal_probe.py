@@ -229,7 +229,7 @@ class JournalTask(str):
 
 
 def admitted_journal_task(fleet, admission, *, scoped=False):
-    """Match only the admitted digest in bounded logs from this fleet's service units."""
+    """Match the admitted digest to a run-owned service event or durable record."""
     handle = admission["response"].get("jobId")
     require(isinstance(handle, HealJobId) and (bool(handle.bucket) if scoped else not handle.bucket and not handle.prefix),
             "wrong V5 journal admission scope")
@@ -240,6 +240,12 @@ def admitted_journal_task(fleet, admission, *, scoped=False):
             for task in re.findall(r"\b[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}\b", log):
                 if hashlib.sha256(task.encode()).hexdigest() == handle.digest:
                     return JournalTask(task, handle)
+        # A busy service can rotate the admission event before a restart check.
+        for node in fleet.nodes:
+            owner = fleet.remote(node, "task-records", taskIdDigest=handle.digest)
+            require(owner.get("readOnly") is True, "unexpected task lookup response")
+            if owner["taskId"] is not None:
+                return JournalTask(owner["taskId"], handle)
         require(time.monotonic() < deadline, "admitted task digest did not match a run-owned journal event")
         time.sleep(.1)
 
@@ -299,15 +305,45 @@ def heal_job_request(binding, target, query, body, *, allow_merge=False):
     require(len(prefix.encode()) <= 1024 and "\x00" not in prefix
             and not any(s in {".", ".."} for s in prefix.split("/")), "invalid Heal prefix")
     collection = "/rustfs/admin/v5/healJobs"
-    if not query:
+    invalid = query[0][1] if len(query) == 1 and query[0][0] == "invalidCase" else None
+    if invalid is not None:
+        # Build the six frozen invalid admissions in the V5 grammar. Never
+        # accept a caller-supplied destination or unbounded raw request.
+        require(invalid in {"duplicate-query", "invalid-bool", "invalid-scan", "conflicting-flags",
+                            "invalid-selector", "partial-root-selector", "oversize-body"}, "unknown invalid fixture")
+        fields, admission = heal_job_request(binding, target, [], body)
+        method, resource, params, encoded = fields
+        data = json.loads(encoded)
+        if invalid == "duplicate-query":
+            params.append(("requestId", str(uuid4())))
+        elif invalid == "invalid-bool":
+            data["forceStart"] = "not-a-bool"
+        elif invalid == "invalid-scan":
+            data["options"]["scanMode"] = 99
+        elif invalid == "conflicting-flags":
+            data["forceStart"] = data["requireNew"] = True
+        elif invalid == "invalid-selector":
+            data["options"]["pool"] = -1
+        elif invalid == "partial-root-selector":
+            data["options"].pop("set", None)
+            data["options"]["pool"] = 0
+        payload = json.dumps(data).encode()
+        if invalid == "oversize-body":
+            payload = payload.ljust(16 * 1024 + 1)
+        return (method, resource, params, payload), admission
+    force = query == [("forceStart", "true")]
+    if not query or force:
         options = json.loads(body) if body else {}
         require(isinstance(options, dict), "expected Heal options")
         # Older fleet fixtures represented an unselected scope as a pair of
         # nulls. Leave partial selectors intact for server validation.
         if "pool" in options and "set" in options and options["pool"] is None and options["set"] is None:
             del options["pool"], options["set"]
-        require(type(allow_merge) is bool and (not allow_merge or bucket), "only scoped scans may merge")
-        data = {"requireNew": not allow_merge, "options": options}
+        require(type(allow_merge) is bool and (not allow_merge or (bucket and not force)),
+                "only scoped, non-forced scans may merge")
+        data = {"requireNew": not (allow_merge or force), "options": options}
+        if force:
+            data["forceStart"] = True
         if bucket:
             data["bucket"] = bucket
         if prefix:
@@ -320,9 +356,54 @@ def heal_job_request(binding, target, query, body, *, allow_merge=False):
     resource = f"{collection}/{handle}"
     if len(query) == 1:
         return ("GET", resource, [("view", "EXECUTION")], b""), (bucket, prefix, handle)
+    if len(query) == 2 and query[1][0] == "afterSequence":
+        sequence(query[1][1])
+        return ("GET", resource, [("view", "EXECUTION"), query[1]], b""), (bucket, prefix, handle)
     require(query[1:] == [("cancel", "true")], "unsupported Heal job control")
     data = {"etag": handle.etag, "requestId": str(uuid4())}
     return ("POST", resource + ":cancel", [], json.dumps(data).encode()), (bucket, prefix, handle)
+
+
+def require_invalid_job(observed):
+    body = observed.get("response")
+    require(observed.get("httpStatus") == 400 and not observed.get("transportError")
+            and isinstance(body, dict) and not set(body).intersection({"jobId", "name", "taskIdDigest", "progress"})
+            and isinstance(body.get("error"), dict), "invalid Heal request was not rejected")
+    error = body["error"]
+    details = error.get("details")
+    require(error.get("status") == "INVALID_ARGUMENT" and error.get("code") == 400
+            and isinstance(details, list) and len(details) == 1 and details[0].get("reason") == "INVALID_REQUEST"
+            and details[0].get("domain") == "admin.rustfs.com", "unexpected Heal refusal")
+
+
+def sequence(value):
+    require(isinstance(value, str) and re.fullmatch(r"0|[1-9][0-9]{0,19}", value)
+            and int(value) < 2**64, "invalid unsigned V5 counter")
+    return int(value)
+
+
+def result_window(raw, handle, after):
+    window = raw.get("resultWindow")
+    require(isinstance(window, dict) and type(window.get("truncated")) is bool, "missing V5 result window")
+    fields = {"minSeq", "nextSeq", "truncated", "items" if handle.bucket else "returnedCount"}
+    require(set(window) == fields and isinstance(window.get("items", []), list), "wrong V5 window scope")
+    low, high = sequence(window["minSeq"]), sequence(window["nextSeq"])
+    count = len(window["items"]) if handle.bucket else window["returnedCount"]
+    available = max(0, high - max(low, after + 1))
+    require((low == high == 0 or 1 <= low <= high) and type(count) is int and 0 <= count <= min(1024, available)
+            and (window["truncated"] or (after + 1 >= low and count == available)),
+            "inconsistent V5 sequence bounds or missing truncation")
+    rows = []
+    for item in window.get("items", []):
+        require(isinstance(item, dict) and item.get("bucket") == handle.bucket, "wrong result bucket")
+        if set(item) == {"bucket"}:
+            rows.append(item)
+            continue
+        require(set(item) == {"bucket", "object", "versionId", "objectSize"}
+                and isinstance(item["object"], str) and item["object"] and item["object"].startswith(handle.prefix)
+                and isinstance(item["versionId"], str), "wrong V5 result target")
+        rows.append({**item, "objectSize": sequence(item["objectSize"])})
+    return {"minSeq": low, "nextSeq": high, "items": rows, "returnedCount": count, "truncated": window["truncated"]}
 
 
 def heal_job_response(evidence, expected):
@@ -360,6 +441,9 @@ def heal_job_response(evidence, expected):
                 and raw["outcome"]["execution"]["state"] == "completed" and raw["outcome"]["coverage"] == "complete",
                 "incomplete Heal traversal")
     evidence["response"] = {**raw, "summary": summary, "truncated": raw["resultsTruncated"]}
+    query = dict(evidence.get("query", ()))
+    if "afterSequence" in query:
+        evidence["response"].update(result_window(raw, handle, sequence(query["afterSequence"])))
     return evidence
 
 
@@ -452,7 +536,7 @@ class Probe:
             validate_binding(self.binding)
             job = None
             if path.startswith("heal/"):
-                require(method == "POST" and auth == "signed", "Heal jobs require a signed request")
+                require(method == "POST" and (auth == "signed" or not allow_merge), "merge requires signed admission")
                 request_fields, job = heal_job_request(self.binding, path, query, body, allow_merge=allow_merge)
                 method, path, query, body = request_fields
             reading = path in {"/rustfs/admin/v5/healSummary", "/rustfs/admin/v5/backgroundHeal", "/rustfs/admin/v5/cluster", "/rustfs/admin/v5/replacementRecovery"}

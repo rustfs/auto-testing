@@ -2065,18 +2065,47 @@ def journal_retained_audit_finalize(request):
             "sceneSha256": scene_sha, "backupRestorationUsed": False, "productRepairClaimed": False}
 
 
+def journal_task_for_digest(roots, expected):
+    """Resolve the admitted digest without reading or returning other journal contents."""
+    for root in roots:
+        data = root / "data"
+        directory = checked(data / ".rustfs.sys", data)
+        if not directory.exists():
+            continue
+        with os.scandir(directory) as entries:
+            for index, entry in enumerate(entries):
+                require(index < 4096, "run journal lookup exceeded its entry budget")
+                match = re.fullmatch(r"(?:(?:terminal-)?root-heal-|heal-terminal-report-)([a-f0-9-]{36})\.json", entry.name)
+                if not match or hashlib.sha256(match[1].encode()).hexdigest() != expected:
+                    continue
+                token = match[1]
+                require(str(uuid.UUID(token)) == token and uuid.UUID(token).int, "noncanonical journal owner")
+                path = checked(directory / entry.name, data)
+                require(path.is_file() and path.stat().st_nlink == 1, "unexpected Admin journal file")
+                return token
+    return None
+
+
 def task_records(request):
     """Read three exact Admin journal names; never mutate system metadata."""
     state, roots, owner = owned(request["runId"])
     roots = volume_views(state, roots, owner)
     token = request.get("taskId")
-    require(isinstance(token, str) and str(uuid.UUID(token)) == token, "noncanonical Admin journal task ID")
+    lookup = "taskIdDigest" in request
+    if lookup:
+        expected = request["taskIdDigest"]
+        require("taskId" not in request and isinstance(expected, str) and re.fullmatch(r"[0-9a-f]{64}", expected),
+                "expected only the admitted task digest")
+    else:
+        require(isinstance(token, str) and str(uuid.UUID(token)) == token, "noncanonical Admin journal task ID")
     require(digest(state / "rustfs") == owner["binarySha256"], "journal candidate changed")
     if request.get("quiescent") is True:
         stopped(owner)
     else:
         pid = int(command("systemctl", "show", "-p", "MainPID", "--value", owner["unit"]).stdout.strip() or "0")
         require(pid > 0 and Path(f"/proc/{pid}/exe").resolve(strict=True) == state / "rustfs", "journal service is not run-owned")
+    if lookup:
+        return {"readOnly": True, "taskId": journal_task_for_digest(roots, expected)}
     records = []
     for disk, root in enumerate(roots):
         data = root / "data"
