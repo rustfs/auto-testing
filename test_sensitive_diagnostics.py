@@ -27,7 +27,7 @@ class SensitiveDiagnosticsTests(unittest.TestCase):
         self.temp = tempfile.TemporaryDirectory()
         self.addCleanup(self.temp.cleanup)
         self.public_log = Path(self.temp.name) / "suite.log"
-        self.valid = {"backend": "VaultKV2", "cache_enabled": True}
+        self.valid = {"provider": "VaultKV2", "cacheEnabled": True}
 
     def run_case(self, body, http, expected, context, function="test_kms106", secret=CANARY):
         definitions = self.functions[function]
@@ -60,7 +60,7 @@ exec > >(tee "$TEST_LOG") 2>&1
 
     def test_rejected_response_never_prints_sensitive_values(self):
         cases = [({"token": CANARY}, 503, "HTTP 503"),
-                 ({"diagnostic": CANARY}, 200, "backend field missing"),
+                 ({"diagnostic": CANARY}, 200, "provider field missing"),
                  ({**self.valid, "diagnostic": CANARY}, 200, "config view leaks secret material")]
         for field in FIELDS:
             cases.append(({**self.valid, field: CANARY}, 200, f"sensitive field {field} exposed"))

@@ -141,6 +141,9 @@ jobs:
           mkdir -p "${ARTIFACT_DIR}"
           echo "POOL_ARTIFACT_DIR=${ARTIFACT_DIR}" >> "${GITHUB_ENV}"
 
+      - name: Prepare V5 request signing
+        run: bash scripts/prepare_validation_signer.sh
+
       - name: Show environment
         run: |
           uname -a
