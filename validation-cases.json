@@ -9146,7 +9146,8 @@
             "admin-api"
           ],
           "assertions": [
-            "TIER-113 executes the existing isolated procedure from rustfs-tier-test.sh.",
+            "TIER-113 rejects an occupied prefix and allows an empty disjoint prefix after a real transition.",
+            "After one injected DELETE 503, validation removes only its own probe, preserves the sentinel contents and version, and allows a non-force add to the same prefix in both unversioned and versioned buckets.",
             "The procedure retains its original response assertions, cleanup handling, and failure evidence."
           ],
           "probes": {

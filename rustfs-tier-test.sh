@@ -2920,6 +2920,78 @@ test_tier112() {
   remove_tier "${tier}" || true
 }
 
+# Only the probe's first DELETE fails. The original signed requests go to the
+# real target. Scope the listener to this add and its normal removal.
+tier113_probe_add() (
+  local tier="$1" bucket="$2" trace pid attempt
+  trace="$(mktemp "${TEST_TMP}/probe.XXXXXX")" || return 1
+  python3 "${SCRIPT_DIR}/rustfs-tier-probe.py" "${HEAL_IP}" "${TARGET_ENDPOINT}" "${bucket}" > "${trace}" &
+  pid=$!
+  trap 'kill "${pid}" 2>/dev/null || true; wait "${pid}" 2>/dev/null || true' EXIT
+  for ((attempt=0; attempt<100; attempt++)); do
+    [ -s "${trace}" ] && break
+    kill -0 "${pid}" 2>/dev/null || break
+    sleep 0.05
+  done
+  jq -se '.[0].ready == true' "${trace}" >/dev/null || { echo "TIER-113 probe listener did not start"; return 1; }
+
+  add_tier rustfs "${tier}" "http://${HEAL_IP}:19999" "${bucket}" "${ACCESS_KEY}" "${SECRET_KEY}" fresh/
+  assert_rc_ok || return 1
+  assert_tier_present "${tier}" || return 1
+  remove_tier "${tier}" || return 1
+  assert_tier_absent "${tier}" || return 1
+  jq -se '
+    (map(select(.op == "PUT")) | map(.status)) == [200] and
+    (map(select(.blocked)) | map(.guarded)) == [true] and
+    (map(select(.op == "DELETE")) | map([.guarded, .status])) == [[true, 204]]
+  ' "${trace}" >/dev/null || { echo "Expected a single probe PUT and recovery of the same failed DELETE"; cat "${trace}"; return 1; }
+)
+
+tier113_check_backend() {
+  local bucket="$1" version="$2" file="${TEST_TMP}/tier113-sentinel"
+  aws_target_run s3api get-object --bucket "${bucket}" --key occupied/sentinel "${file}"
+  assert_aws_ok || return 1
+  cmp -s "${TEST_TMP}/tier-f1" "${file}" || { echo "TIER-113 sentinel contents changed"; return 1; }
+  aws_target_run s3api list-object-versions --bucket "${bucket}" --no-paginate --output json
+  assert_aws_ok || return 1
+  jq -e --arg version "${version}" '
+    .IsTruncated == false and (.DeleteMarkers // [] | length) == 0 and
+    (.Versions | length) == 1 and .Versions[0].Key == "occupied/sentinel" and
+    (.Versions[0].VersionId // "null") == $version
+  ' <<< "${AWS_OUT}" >/dev/null || { echo "TIER-113 changed the sentinel version or left probe data"; return 1; }
+}
+
+tier113_prefix_case() {
+  local bucket="$1" tier="$2" versioning="$3" version
+  new_remote_bucket "${bucket}" || return 1
+  if [ "${versioning}" = enabled ]; then
+    aws_target_run s3api put-bucket-versioning --bucket "${bucket}" --versioning-configuration Status=Enabled
+    assert_aws_ok || return 1
+  fi
+  aws_target_run s3api put-object --bucket "${bucket}" --key occupied/sentinel --body "${TEST_TMP}/tier-f1" --output json
+  assert_aws_ok || return 1
+  version="$(jq -er '.VersionId // "null"' <<< "${AWS_OUT}")" || return 1
+  if [ "${versioning}" = enabled ] && { [ -z "${version}" ] || [ "${version}" = null ]; }; then
+    echo "TIER-113 expected an explicit sentinel version"
+    return 1
+  fi
+  wait_remote_state "${bucket}" occupied/ nonempty || return 1
+  wait_remote_state "${bucket}" fresh/ empty || return 1
+  register_case_tier "${tier}" || return 1
+  tier113_probe_add "${tier}" "${bucket}" || return 1
+  unregister_case_tier "${tier}"
+  tier113_check_backend "${bucket}" "${version}" || return 1
+
+  # A fresh non-force add to exactly the same prefix must still succeed.
+  add_tier rustfs "${tier}" "${TARGET_ENDPOINT}" "${bucket}" "${ACCESS_KEY}" "${SECRET_KEY}" fresh/
+  assert_rc_ok || return 1
+  assert_tier_present "${tier}" || return 1
+  remove_tier "${tier}" || return 1
+  assert_rc_ok || return 1
+  assert_tier_absent "${tier}" || return 1
+  tier113_check_backend "${bucket}" "${version}"
+}
+
 test_tier113() {
   local topo_tag token out job
   local used_remote fresh_remote prefix_remote source
@@ -2944,7 +3016,7 @@ test_tier113() {
   make_test_file "${TEST_TMP}/tier-f1" 65536
   aws_run s3api put-object --bucket "${source}" --key f1 --body "${TEST_TMP}/tier-f1"
   assert_aws_ok || return 1
-  rc_run ilm rule add "local/${source}" --storage-class "${used_tier}" --transition-days 0
+  rc_run ilm rule add "local/${source}" --prefix f1 --storage-class "${used_tier}" --transition-days 0
   assert_rc_ok || return 1
   out="$(run_transition "${source}")" || return 1
   job="$(printf '%s' "${out}" | jq -r '.job_id // empty' 2>/dev/null)"
@@ -2967,16 +3039,8 @@ test_tier113() {
   assert_tier_absent "${fresh_tier}" || return 1
 
   # Same bucket, disjoint prefixes are valid; a prefix containing data is not.
-  new_remote_bucket "${prefix_remote}" || return 1
-  aws_target_run s3api put-object --bucket "${prefix_remote}" --key occupied/sentinel --body "${TEST_TMP}/tier-f1"
-  assert_aws_ok || return 1
-  wait_remote_state "${prefix_remote}" occupied/ nonempty || return 1
-  wait_remote_state "${prefix_remote}" fresh/ empty || return 1
-  add_tier rustfs "${prefix_ok}" "${TARGET_ENDPOINT}" "${prefix_remote}" "${ACCESS_KEY}" "${SECRET_KEY}" fresh/
-  assert_rc_ok || return 1
-  remove_tier "${prefix_ok}"
-  assert_rc_ok || return 1
-  assert_tier_absent "${prefix_ok}" || return 1
+  tier113_prefix_case "${prefix_remote}" "${prefix_ok}" disabled || return 1
+  tier113_prefix_case "t113-${topo_tag}-${RUN_TOKEN}-versions" "T113V${token}" enabled || return 1
   expect_add_tier_error "${prefix_bad}" "${prefix_remote}" occupied/ 409 XMinioAdminTierBackendInUse
 }
 
