@@ -11,7 +11,8 @@ export class BucketSettingsPage {
     const row = this.page.getByRole("row").filter({ has: this.page.getByText(bucketName, { exact: true }) });
     // Use the Console's own navigation. A full reload starts a new account
     // refresh that can invalidate the settings page's permission checks.
-    await row.getByRole("button", { name: "Settings", exact: true }).click();
+    await row.getByRole("button", { name: `Actions: ${bucketName}`, exact: true }).click();
+    await this.page.getByRole("menuitem", { name: "Settings", exact: true }).click();
     await expect(this.page).toHaveURL((url) => url.searchParams.get("bucket") === bucketName);
     await expect(
       this.page.getByRole("navigation", { name: "Bucket navigation" }).getByRole("link", { name: "Bucket Settings" }),
