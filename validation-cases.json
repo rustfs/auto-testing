@@ -4621,7 +4621,10 @@
           ],
           "assertions": [
             "Deleting and recreating the suite-owned bucket converges to the successor's exact keys and bytes.",
-            "An old incarnation cannot contribute to carry, overlay, certification or ACK after recreation."
+            "An old incarnation cannot contribute to carry, overlay, certification or ACK after recreation.",
+            "Stamped quota usage rejects stale identities and becomes unavailable when the matching disk identity is corrupted.",
+            "A recreated bucket excludes identity-less prefix cache rows while a verified legacy bucket can still read them.",
+            "Missing set coverage or a recreated bucket preserves certified totals, timestamp and convergence. A current full-source observation is visible only in the admin projection."
           ],
           "probes": {
             "designCode": "USAGE-11",
@@ -4985,6 +4988,33 @@
             "executionMode": "configured-endpoint",
             "runner": "scripts/validation_scanner_usage/run_case.sh",
             "publicScenario": null
+          },
+          "reuse_candidates": {
+            "suites": [
+              "rustfs-scanner-usage-test.sh"
+            ],
+            "case_ids": []
+          }
+        },
+        {
+          "id": "scanner.usage-25-usage-reset-recovery",
+          "source_status": "procedure-ready",
+          "priority": "P1",
+          "channels": [
+            "admin-api",
+            "s3-api",
+            "native-test"
+          ],
+          "assertions": [
+            "A full-rebuild usage-state reset reports a bootstrap-pending marker, fences a leader epoch above the previous scanner epoch and a cycle above the previous cycle, and the scanner rebuilds exact bucket usage from an independent inventory after the reset.",
+            "A full-rebuild usage-state reset supersedes a stale bootstrap-pending primary marker when a persisted backup has an epoch at or above it: the reset fences an epoch above the backup, removes the stale backup slot, and leaves the bootstrap-pending rebuild marker ready for startup recovery."
+          ],
+          "probes": {
+            "designCode": "USAGE-25",
+            "procedure": "docs/scanner-usage-validation.md",
+            "executionMode": "configured-endpoint",
+            "runner": "scripts/validation_scanner_usage/run_case.sh",
+            "publicScenario": "reset-recovery"
           },
           "reuse_candidates": {
             "suites": [
@@ -5680,6 +5710,32 @@
             ],
             "case_ids": [
               "S3C-216"
+            ]
+          }
+        },
+        {
+          "id": "s3.compatibility.s3c-217",
+          "source_status": "procedure-ready",
+          "priority": "P1",
+          "channels": [
+            "s3-api"
+          ],
+          "assertions": [
+            "Concurrent DeleteObjects clients in distinct buckets each acknowledge all 64 requested keys with no per-key errors before the client read timeout.",
+            "Both buckets list empty after the requests and can be removed."
+          ],
+          "probes": {
+            "sourceCase": "S3C-217",
+            "executionMode": "configured-endpoint",
+            "runner": "rustfs-s3-compat-test.sh",
+            "topology": "single-1disk"
+          },
+          "reuse_candidates": {
+            "suites": [
+              "rustfs-s3-compat-test.sh"
+            ],
+            "case_ids": [
+              "S3C-217"
             ]
           }
         },

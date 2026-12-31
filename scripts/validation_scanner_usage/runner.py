@@ -192,8 +192,17 @@ class PublicProbe:
     def check(self, index, facts):
         self.passed[index] = self.evidence.save("assertion", facts)
 
-    def sample(self, bucket, endpoint_index=0):
+    def sample(self, bucket, endpoint_index=0, *, min_epoch=None, min_cycle=None):
         snapshot = self.client.admin(endpoint_index=endpoint_index)
+        if min_epoch is not None or min_cycle is not None:
+            epoch, cycle = snapshot.get("scanner_epoch"), snapshot.get("scanner_cycle")
+            if not (integer(epoch) and (min_epoch is None or epoch >= min_epoch)
+                    and (min_cycle is None or integer(cycle) and cycle >= min_cycle)):
+                row = {"collected_at": utc_now(), "bucket": bucket, "ignored_pre_reset": True,
+                       "scanner_cycle": cycle, "scanner_epoch": epoch,
+                       "raw_evidence": self.client.last_evidence}
+                self.observed.append(row)
+                return None
         cycle = self.cycles.observe(snapshot, endpoint_index)
         view = bucket_view(snapshot, bucket)
         row = {"collected_at": utc_now(), "bucket": bucket, "view": view,
@@ -216,6 +225,33 @@ class PublicProbe:
                 self.evidence.save("convergence-timeout", {"bucket": bucket, "expected": expected,
                                                            "actual": view, "samples": samples})
                 raise ProbeError("Usage did not converge to exact independently listed values within the configured deadline", "FAIL")
+            time.sleep(min(self.options.poll_interval, max(0, deadline - time.monotonic())))
+
+    def wait_reset_usage(self, bucket, expected, leader_epoch, next_cycle):
+        deadline = time.monotonic() + self.options.convergence_timeout
+        samples = 0
+        fence_observed = False
+        while True:
+            view = self.sample(bucket, min_epoch=None if fence_observed else leader_epoch,
+                               min_cycle=None if fence_observed else next_cycle)
+            samples += 1
+            if view is not None:
+                fence_observed = True
+                if view["converged"] and all(view[field] == value for field, value in expected.items()):
+                    return self.evidence.save("convergence", {"bucket": bucket, "expected": expected,
+                                                              "actual": view, "samples": samples,
+                                                              "resetLeaderEpoch": leader_epoch,
+                                                              "resetNextCycle": next_cycle})
+                if time.monotonic() >= deadline:
+                    self.evidence.save("convergence-timeout", {"bucket": bucket, "expected": expected,
+                                                               "actual": view, "samples": samples})
+                    raise ProbeError("Usage did not converge to exact independently listed values within the configured deadline", "FAIL")
+            elif time.monotonic() >= deadline:
+                self.evidence.save("convergence-timeout", {"bucket": bucket, "expected": expected,
+                                                           "actual": None, "samples": samples,
+                                                           "resetLeaderEpoch": leader_epoch,
+                                                           "resetNextCycle": next_cycle})
+                raise ProbeError("Usage did not publish at or above the reset leader epoch and cycle fence within the configured deadline", "FAIL")
             time.sleep(min(self.options.poll_interval, max(0, deadline - time.monotonic())))
 
     def seed(self, bucket, count=None, *, endpoints=False):
@@ -326,6 +362,123 @@ class PublicProbe:
         self.check(0, {"before": before, "oracle": oracle, "convergence": convergence,
                        "limits": "A new bucket is not proof of cluster cold startup or missing internal LKG."})
 
+    def snapshot_estimate(self, bucket):
+        """Validate a separate verified estimate beside a measured snapshot row."""
+        snapshot = self.client.admin("/rustfs/admin/v3/datausageinfo?view=snapshot")
+        if "snapshot_view" not in snapshot:
+            raise ProbeError("Candidate lacks the strict usage snapshot view", "UNSUPPORTED")
+        require(snapshot.get("snapshot_view") is True, "Strict usage snapshot view is not enabled", "FAIL")
+        observed = snapshot.get("observed_buckets", {})
+        require(isinstance(observed, dict), "Strict usage snapshot observed_buckets must be an object", "FAIL")
+        view = bucket_view(snapshot, bucket)
+        if not view["present"]:
+            return None
+        require(view["state"] in {"certified", "carried"} and view["certificate"] is not None,
+                "Strict usage snapshot returned an uncertified measured row", "FAIL")
+        estimate = observed.get(bucket)
+        if estimate is None:
+            return None
+        require(isinstance(estimate, dict), "Strict usage snapshot observed bucket entry is malformed", "FAIL")
+        objects, size = estimate.get("objects"), estimate.get("size")
+        require(integer(objects) and integer(size), "Strict usage snapshot observed counters must be non-negative integers", "FAIL")
+        completed = estimate.get("completed_at")
+        require(isinstance(completed, dict) and integer(completed.get("secs_since_epoch"))
+                and integer(completed.get("nanos_since_epoch")) and completed["nanos_since_epoch"] < 10**9,
+                "Strict usage snapshot observed completion time is malformed", "FAIL")
+        completed_ms = completed["secs_since_epoch"] * 1000 + completed["nanos_since_epoch"] // 1_000_000
+        require(completed_ms > 0, "Strict usage snapshot observed completion time is zero", "FAIL")
+        cert_ms = (view["certificate"]["certified_at"]["secs_since_epoch"] * 1000
+                   + view["certificate"]["certified_at"]["nanos_since_epoch"] // 1_000_000)
+        account = self.client.admin("/rustfs/admin/v3/accountinfo?view=snapshot")
+        buckets = account.get("buckets")
+        require(isinstance(buckets, list), "Account snapshot response has no buckets list", "FAIL")
+        entries = [item for item in buckets if isinstance(item, dict) and item.get("name") == bucket]
+        require(len(entries) == 1, "Account snapshot did not return one bucket entry", "FAIL")
+        info = entries[0]
+        require(info.get("initial_scan") is False, "Measured bucket was marked as an initial scan", "FAIL")
+        row_objects, row_size = info.get("objects"), info.get("size")
+        require(integer(row_objects) and integer(row_size), "Account snapshot measured counters must be non-negative integers", "FAIL")
+        require(info.get("usage_value_state") in {"certified", "carried"}, "Account snapshot measured row lost its provenance", "FAIL")
+        usage_updated_at = info.get("usage_updated_at")
+        require(integer(usage_updated_at) and usage_updated_at > 0, "Account snapshot measured row lost its certificate time", "FAIL")
+        require(usage_updated_at >= cert_ms,
+                "Account snapshot certificate timestamp moved backwards across admin reads", "FAIL")
+        if usage_updated_at == cert_ms:
+            # The two reads can straddle a publication; compare only when both describe the same certificate.
+            # Certified and carried are both certified values: mark_carried preserves the certificate and totals.
+            require((row_objects, row_size) == (view["count"], view["size"]),
+                    "Account snapshot changed certified bucket totals", "FAIL")
+        progress = info.get("scan_progress")
+        if progress is None:
+            # Between the two Admin reads, a baseline publication, a companion
+            # timeout, or a newer certificate can legitimately omit the separate
+            # estimate on a healthy server. Treat this sample as no estimate
+            # evidence; freshness still requires at least one validated sample.
+            return None
+        else:
+            require(isinstance(progress, dict), "Account snapshot estimate is malformed", "FAIL")
+            require(progress.get("stage") == "completed" and progress.get("partial") is False
+                    and progress.get("converged") is True,
+                    "Carried bucket estimate is not a completed traversal", "FAIL")
+            require(integer(progress.get("sources_observed")) and progress["sources_observed"] > 0
+                    and progress.get("sources_observed") == progress.get("sources_total"),
+                    "Carried bucket estimate source counts are incomplete", "FAIL")
+            require(integer(progress.get("objects")) and integer(progress.get("size")),
+                    "Account snapshot estimate counters must be non-negative integers", "FAIL")
+            progress_updated_at = progress.get("updated_at")
+            require(integer(progress_updated_at) and progress_updated_at > 0,
+                    "Account snapshot estimate timestamp is malformed", "FAIL")
+            require(progress_updated_at >= completed_ms,
+                    "Account snapshot estimate timestamp moved backwards across admin reads", "FAIL")
+            # completed_at is the minimum across erasure sets, so it can stay
+            # frozen across cycles while a newer observation changes counters.
+        return {"bucket": bucket, "row": view, "observed": {
+            "objects": objects, "size": size, "completed_at_ms": completed_ms},
+            "account_progress": progress}
+
+    def reset_recovery(self):
+        bucket = self.fixture.create("reset-recovery")
+        self.seed(bucket)
+        values, oracle = self.fixture.oracle(bucket, verify_payloads=True)
+        initial = self.wait_usage(bucket, values)
+        before = self.observed[-1]
+        epoch, cycle = before.get("scanner_epoch"), before.get("scanner_cycle")
+        require(integer(epoch) and integer(cycle),
+                "Usage reset recovery requires the published scanner epoch and cycle identity", "UNSUPPORTED")
+        reset = self.client.admin_post("/rustfs/admin/v3/scanner/usage-state/reset",
+                                       b'{"mode":"full-rebuild"}')
+        require(reset.get("status") == "reset" and reset.get("mode") == "full-rebuild"
+                and reset.get("usage_state") == "bootstrap-pending",
+                "Full-rebuild usage reset did not report a bootstrap-pending reset", "FAIL")
+        leader_epoch, next_cycle = reset.get("leader_epoch"), reset.get("next_cycle")
+        paths = reset.get("reset_paths")
+        usage_slots = {"buckets/.usage.v2.json", "buckets/.usage.v2.json.bkp", "buckets/.usage.json",
+                       "buckets/.usage.json.bkp", "buckets/.usage.observed.json"}
+        require(integer(leader_epoch) and integer(next_cycle) and isinstance(paths, list)
+                and all(isinstance(path, str) for path in paths),
+                "Full-rebuild usage reset response is malformed", "FAIL")
+        require(leader_epoch > epoch,
+                "Usage reset did not fence a leader epoch above the previous scanner epoch", "FAIL")
+        require(next_cycle > cycle,
+                "Usage reset did not advance the cycle fence above the previous cycle", "FAIL")
+        require("buckets/.usage.v2.json" in paths,
+                "Usage reset did not replace the primary usage slot", "FAIL")
+        require(set(paths) <= usage_slots,
+                "Usage reset reported a slot outside the scanner usage-state files", "FAIL")
+        # The reset fences a fresh leader epoch; ignore cached or stale pre-reset
+        # snapshots until a publication at or above the reset fence is observed.
+        self.cycles = CycleTracker()
+        values, oracle = self.fixture.oracle(bucket, verify_payloads=True)
+        converged = self.wait_reset_usage(bucket, values, leader_epoch, next_cycle)
+        after = self.observed[-1]
+        require(integer(after.get("scanner_epoch")) and after["scanner_epoch"] >= leader_epoch
+                and integer(after.get("scanner_cycle")) and after["scanner_cycle"] >= next_cycle,
+                "Rebuilt usage publication did not adopt the reset leader epoch and cycle fence", "FAIL")
+        self.check(0, {"before_reset": {"scanner_epoch": epoch, "scanner_cycle": cycle},
+                       "initial_convergence": initial, "reset": reset, "independent_inventory": oracle,
+                       "after_reset": {"scanner_epoch": after["scanner_epoch"], "scanner_cycle": after["scanner_cycle"]},
+                       "convergence": converged})
+
     def freshness(self):
         bucket = self.fixture.create("freshness")
         self.seed(bucket)
@@ -340,6 +493,7 @@ class PublicProbe:
         reference_cycle = initial_cycle
         sampled_cycles = set()
         carried_or_observed = []
+        snapshot_estimates = []
         deadline = time.monotonic() + self.options.convergence_timeout
         writes = 0
         while len(sampled_cycles) < self.options.freshness_samples and time.monotonic() < deadline:
@@ -372,14 +526,21 @@ class PublicProbe:
             if view["state"] == "observed":
                 require(view["certificate"] is None, "Observed value inherited a certificate")
                 carried_or_observed.append(view)
+            estimate = self.snapshot_estimate(bucket)
+            if estimate is not None:
+                snapshot_estimates.append(estimate)
             time.sleep(min(self.options.poll_interval, max(0, deadline - time.monotonic())))
         require(carried_or_observed, "No carried or observed value was exposed during this public sampling window", "BLOCKED")
+        require(snapshot_estimates,
+                "No separate verified snapshot estimate accompanied a measured bucket during this sampling window",
+                "BLOCKED")
         require(len(sampled_cycles) == self.options.freshness_samples,
                 f"Observed {len(sampled_cycles)} of {self.options.freshness_samples} distinct post-mutation publications", "BLOCKED")
         values, oracle = self.fixture.oracle(bucket)
         settled = self.wait_usage(bucket, values)
         self.check(0, {"baseline": baseline, "writes": writes, "published_cycles": sorted(sampled_cycles),
-                       "carried_or_observed": carried_or_observed, "final_inventory": oracle, "convergence": settled})
+                       "carried_or_observed": carried_or_observed, "snapshot_estimates": snapshot_estimates,
+                       "final_inventory": oracle, "convergence": settled})
 
     def recreation(self):
         bucket = self.fixture.create("recreated")

@@ -3,11 +3,17 @@ name: S3 Script Tests
 on:
   pull_request:
     paths:
+      - scripts/codec_streaming_*.sh
+      - scripts/lib/codec_streaming.sh
       - rustfs-s3-compat-test.sh
       - scripts/campaign/run-worm-object-lock.sh
       - test_rustfs_s3_usage.py
       - test_rustfs_s3_signing.py
       - test_rustfs_s3_regressions.py
+      - scripts/s3_compat_regressions.py
+      - scripts/lib/s3_sigv4.py
+      - scripts/lib/s3_strict_checks.py
+      - test_s3_compat_regressions.py
       - test_rustfs_s3c305.py
       - scripts/multi_sdk_compat_runner.py
       - test_multi_sdk_compat_runner.py
@@ -15,9 +21,11 @@ on:
       - scripts/s3_conformance_runner.py
       - test_s3_conformance_runner.py
       - scripts/s3_bulk_delete_regressions.py
+      - scripts/s3_sigv2_delete.py
       - scripts/s3_bulk_delete_keys.py
       - scripts/performance_s3.py
       - scripts/local_rustfs.py
+      - scripts/heal_delete_residue_upgrade.py
       - scripts/heal_timeout_followup.py
       - scripts/mrf_long_root_refresh.py
       - scripts/scanner_prefix_usage_invalidation.py
@@ -30,6 +38,7 @@ on:
       - scripts/multi_cluster_replication_chaos.py
       - test_multi_cluster_replication_chaos.py
       - test_s3_delete_recovery_discovery.py
+      - test_heal_delete_residue_upgrade.py
       - test_heal_timeout_followup.py
       - test_mrf_long_root_refresh.py
       - test_scanner_prefix_usage_invalidation.py
@@ -50,11 +59,17 @@ on:
   push:
     branches: [main]
     paths:
+      - scripts/codec_streaming_*.sh
+      - scripts/lib/codec_streaming.sh
       - rustfs-s3-compat-test.sh
       - scripts/campaign/run-worm-object-lock.sh
       - test_rustfs_s3_usage.py
       - test_rustfs_s3_signing.py
       - test_rustfs_s3_regressions.py
+      - scripts/s3_compat_regressions.py
+      - scripts/lib/s3_sigv4.py
+      - scripts/lib/s3_strict_checks.py
+      - test_s3_compat_regressions.py
       - test_rustfs_s3c305.py
       - scripts/multi_sdk_compat_runner.py
       - test_multi_sdk_compat_runner.py
@@ -62,9 +77,11 @@ on:
       - scripts/s3_conformance_runner.py
       - test_s3_conformance_runner.py
       - scripts/s3_bulk_delete_regressions.py
+      - scripts/s3_sigv2_delete.py
       - scripts/s3_bulk_delete_keys.py
       - scripts/performance_s3.py
       - scripts/local_rustfs.py
+      - scripts/heal_delete_residue_upgrade.py
       - scripts/heal_timeout_followup.py
       - scripts/mrf_long_root_refresh.py
       - scripts/scanner_prefix_usage_invalidation.py
@@ -77,6 +94,7 @@ on:
       - scripts/multi_cluster_replication_chaos.py
       - test_multi_cluster_replication_chaos.py
       - test_s3_delete_recovery_discovery.py
+      - test_heal_delete_residue_upgrade.py
       - test_heal_timeout_followup.py
       - test_mrf_long_root_refresh.py
       - test_scanner_prefix_usage_invalidation.py
@@ -107,7 +125,10 @@ jobs:
         with:
           persist-credentials: false
       - name: Validate shell syntax
-        run: bash -n rustfs-s3-compat-test.sh scripts/campaign/run-worm-object-lock.sh
+        run: |
+          for script in rustfs-s3-compat-test.sh scripts/campaign/run-worm-object-lock.sh scripts/codec_streaming_*.sh scripts/lib/codec_streaming.sh; do
+            bash -n "$script"
+          done
       - name: Install independent SigV4 verifier
         run: python3 -m pip install botocore==1.43.19 'boto3>=1.43.19,<1.43.20'
       - name: Test the multi-SDK runner against loopback
@@ -122,11 +143,13 @@ jobs:
           python3 -B -m unittest -v test_multi_sdk_compat_runner
       - name: Test S3 cases and signatures without a cluster
         run: python3 -B -m unittest test_rustfs_s3_usage.py test_rustfs_s3_signing.py test_rustfs_s3_regressions.py test_rustfs_s3c305.py test_rustfs_worm_object_lock.py test_s3_bulk_delete_regressions.py test_s3_bulk_delete_keys.py test_s3_bulk_delete_observations.py test_sse_contract_cases.py
+      - name: Test S3 compatibility regressions on loopback
+        run: python3 -B -m unittest test_s3_compat_regressions.py
       - name: Test the S3 conformance runner
         run: python3 -B -m unittest -v test_s3_conformance_runner
       - name: Test multi-cluster replication scenarios on loopback
         run: python3 -B -m unittest test_multi_cluster_replication_chaos.py
       - name: Test standalone S3 probe oracles
-        run: python3 -B -m unittest test_heal_timeout_followup.py test_mrf_long_root_refresh.py test_scanner_prefix_usage_invalidation.py test_s3_mixed_replication_delete.py test_site_replication_warp_partition.py test_harness_hardening_236.py test_s3_request_id_parity.py test_s3_delete_recovery_discovery.py test_s3_upload_part_timeout.py test_s3_veeam_sosapi_capacity.py
+        run: python3 -B -m unittest test_heal_delete_residue_upgrade.py test_heal_timeout_followup.py test_mrf_long_root_refresh.py test_scanner_prefix_usage_invalidation.py test_s3_mixed_replication_delete.py test_site_replication_warp_partition.py test_harness_hardening_236.py test_s3_request_id_parity.py test_s3_delete_recovery_discovery.py test_s3_upload_part_timeout.py test_s3_veeam_sosapi_capacity.py
       - name: Test validation S3 round trip without a cluster
         run: bash test_validation_s3_basic.sh

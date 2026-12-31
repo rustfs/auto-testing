@@ -65,7 +65,10 @@ CASES = (
         ("native", "A bucket that exhausts its checkpoint reload budget records a hard failure instead of requeueing again."))),
     Case(11, "bucket-recreation", "Same-name bucket recreation", "recreation", (
         ("public", "Deleting and recreating the suite-owned bucket converges to the successor's exact keys and bytes."),
-        ("native", "An old incarnation cannot contribute to carry, overlay, certification or ACK after recreation."))),
+        ("native", "An old incarnation cannot contribute to carry, overlay, certification or ACK after recreation."),
+        ("native", "Stamped quota usage rejects stale identities and becomes unavailable when the matching disk identity is corrupted."),
+        ("native", "A recreated bucket excludes identity-less prefix cache rows while a verified legacy bucket can still read them."),
+        ("native", "Missing set coverage or a recreated bucket preserves certified totals, timestamp and convergence. A current full-source observation is visible only in the admin projection."))),
     Case(12, "watch-proof", "Watch capability, gaps, replay and ABA", None, (
         ("native", "A missing producer watch proof stays unknown and retains the strict mutation fallback."),
         ("native", "A peer without watch capability cannot authorize cross-cycle reuse."),
@@ -115,6 +118,9 @@ CASES = (
         ("native", "A signed receipt for durable partial progress is accepted when only the worker and leader publication epochs differ. A companion observation retains the worker identity and is rejected if its epoch differs from the receipt."),)),
     Case(24, "local-checkpoint-retry-bucket", "Requeue and converge retry bucket during local worker checkpoint recovery", None, (
         ("native", "A local worker checkpoint recovery that classifies a bucket into RetryBucket requeues that bucket across scanner rounds with zero hard failures and converges to a complete usage snapshot."),)),
+    Case(25, "usage-reset-recovery", "Usage-state reset supersedes stale bootstrap state and rebuilds usage", "reset-recovery", (
+        ("public", "A full-rebuild usage-state reset reports a bootstrap-pending marker, fences a leader epoch above the previous scanner epoch and a cycle above the previous cycle, and the scanner rebuilds exact bucket usage from an independent inventory after the reset."),
+        ("native", "A full-rebuild usage-state reset supersedes a stale bootstrap-pending primary marker when a persisted backup has an epoch at or above it: the reset fences an epoch above the backup, removes the stale backup slot, and leaves the bootstrap-pending rebuild marker ready for startup recovery."))),
 )
 
 

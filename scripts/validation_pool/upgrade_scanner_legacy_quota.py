@@ -153,7 +153,6 @@ def run_case(plan, source, target, digests, image, evidence, scratch, results, *
         status, quota = cluster.admin(node, "GET", f"/quota/{BUCKET}")
         pre["quotaProtocol"] = {"status": status, "data": quota}
 
-
         cluster.server_env["RUSTFS_SCANNER_ENABLED"] = "true"
         cluster.replace_binary(nodes, target, "target-enable-scanner")
         cluster.wait_ready(nodes)
@@ -165,9 +164,9 @@ def run_case(plan, source, target, digests, image, evidence, scratch, results, *
         )
         ledger.checkpoint(cluster, nodes, "after-v2-converged")
         results["afterV2"] = {"stats": stats, "media": media, "scannerPublication": publication}
-        pre = results["preV2"]
         results["pass"] = (
-            pre["statsContract"]
+            ("fixture-create-bucket" not in results or results["fixture-create-bucket"]["pass"])
+            and pre["statsContract"]
             and pre["quotaProtocol"]["status"] == 200
             and isinstance(pre["quotaProtocol"]["data"], dict)
             and pre["quotaProtocol"]["data"].get("reservation_protocol") == 2
