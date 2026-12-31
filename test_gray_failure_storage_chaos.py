@@ -546,6 +546,16 @@ class ManagementHealTests(unittest.TestCase):
                 with self.assertRaises((RuntimeError, ValueError)):
                     self.client.run_deep_heal("gray-bucket")
 
+    def test_existing_server_requires_management_before_provisioning(self):
+        with tempfile.TemporaryDirectory() as directory, patch.object(gfc, "DmBlockFaultDriver") as driver:
+            for value in ("", "http://example.test:80/", "http://example.test:99999"):
+                for case in ("GRAY-103", "GRAY-104"):
+                    with self.subTest(value=value, case=case):
+                        result = gfc.main(["--endpoint", "http://example.test", "--admin-endpoint", value,
+                                           "--cases", case, "--results-dir", directory])
+                        self.assertEqual(result, gfc.EXIT_USAGE)
+            driver.assert_not_called()
+
     def test_no_fallback_to_object_listener_or_wider_scope(self):
         client = gfc.HttpS3ChaosClient("http://127.0.0.1:9000", "access", "secret")
         with self.assertRaisesRegex(ValueError, "management endpoint"):

@@ -71,14 +71,15 @@ def generation(records, endpoint, earliest, *, original=None, completed=False):
     if "targetSlotDigests" in record:
         token = record.get("generation")
         same_slot = record["targetSlotDigests"] == [hashlib.sha256(endpoint.encode()).hexdigest()]
-        binding = {name: record.get(name) for name in ("generation", "setDiskId", "targetSlotDigests")}
     else:
         token = record.get("taskId")
         same_slot = record.get("targetSlots") == [endpoint]
-        binding = {name: record.get(name) for name in ("taskId", "generation", "setDiskId", "targetSlots")}
     require(isinstance(token, str) and str(uuid.UUID(token)) == token and uuid.UUID(token).int != 0
             and record.get("generation") == token and record.get("setDiskId") == "pool_0_set_0" and same_slot,
             "replacement generation is not bound to the exact target endpoint/set")
+    # The checkpoint reader verifies the original target in the on-disk
+    # journal. Supply only the trusted fixture endpoint after the digest match.
+    binding = {"taskId": token, "generation": token, "setDiskId": record["setDiskId"], "targetSlots": [endpoint]}
     require(original is None or binding == original, "automatic repair crossed replacement generations or target members")
     require(record.get("state") in {"waiting_for_replacement", "running", "cleanup_pending", "completed"}
             and record.get("reason") is None, "replacement generation is incomplete, unrecoverable or unknown")

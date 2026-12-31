@@ -4161,7 +4161,8 @@ class HealWholeDriveReplacementTest(unittest.TestCase):
                "targetSlotDigests": [hashlib.sha256(slot.encode()).hexdigest()]}
         detail = replacement.replacement_detail(row)
         proof = replacement.generation([detail], slot, 100, completed=True)
-        self.assertEqual(proof["generation"], row["generation"])
+        self.assertEqual(proof, {"taskId": row["generation"], "generation": row["generation"],
+                                 "setDiskId": "pool_0_set_0", "targetSlots": [slot]})
         for changes in [{"targetSlotDigests": ["0" * 64]}, {"generation": "00000000-0000-0000-0000-000000000000"},
                         {"state": "UNKNOWN"}, {"hasReason": True}, {"verifiedAt": "1970-01-01T00:01:35Z"}]:
             with self.subTest(changes=changes), self.assertRaises(ValueError):

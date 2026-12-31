@@ -1029,6 +1029,18 @@ class ChaosTargetClient(Protocol):
     def run_deep_heal(self, bucket: str, timeout_sec: float = 120.0) -> dict[str, object]: ...
 
 
+def management_origin(endpoint: str, admin_endpoint: str) -> urllib.parse.SplitResult:
+    data, admin = map(urllib.parse.urlsplit, (endpoint, admin_endpoint))
+    if (admin.scheme not in ("http", "https") or not admin.hostname or admin.username is not None
+            or admin.path not in ("", "/") or admin.query or admin.fragment or admin.port == 0):
+        raise ValueError("a valid management endpoint is required for Heal")
+    data_port = data.port or (443 if data.scheme == "https" else 80)
+    admin_port = admin.port or (443 if admin.scheme == "https" else 80)
+    if (data.hostname, data_port) == (admin.hostname, admin_port):
+        raise ValueError("Heal requires a separate management endpoint")
+    return admin
+
+
 class HttpS3ChaosClient:
     """Thread-safe stdlib HTTP/HTTPS S3 + RustFS Admin V5 client."""
 
@@ -1047,13 +1059,7 @@ class HttpS3ChaosClient:
         parsed = urllib.parse.urlsplit(endpoint)
         if parsed.scheme not in ("http", "https") or not parsed.hostname:
             raise ValueError(f"invalid S3 endpoint URL: {endpoint!r}")
-        self.admin = urllib.parse.urlsplit(admin_endpoint) if admin_endpoint else None
-        if self.admin is not None and (
-            self.admin.scheme not in ("http", "https") or not self.admin.hostname
-            or self.admin.username is not None or self.admin.path not in ("", "/")
-            or self.admin.query or self.admin.fragment
-        ):
-            raise ValueError("invalid RustFS management endpoint")
+        self.admin = management_origin(endpoint, admin_endpoint) if admin_endpoint else None
         self.endpoint = endpoint.rstrip("/")
         self.scheme = parsed.scheme
         self.hostname = parsed.hostname
@@ -2144,6 +2150,8 @@ def main(argv: Sequence[str] | None = None) -> int:
     try:
         args = parser.parse_args(argv)
         selected_cases = parse_case_selection(args.cases)
+        if args.mode == "run" and args.endpoint and args.rustfs_bin is None and {"GRAY-103", "GRAY-104"}.intersection(selected_cases):
+            management_origin(args.endpoint, args.admin_endpoint)
     except (SystemExit, ValueError) as exc:
         if isinstance(exc, SystemExit):
             return int(exc.code) if isinstance(exc.code, int) else EXIT_USAGE
