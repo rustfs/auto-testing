@@ -264,7 +264,7 @@ class RaceIoTests(unittest.TestCase):
                     if body and json.loads(body).get('nolock'):
                         trace.append('refused-nolock')
                         return {'path':'/rustfs/admin/v5/healJobs','httpStatus':400,
-                                'response':{'error':{'code':400,'status':'INVALID_ARGUMENT','details':[{'reason':'INVALID_REQUEST'}]}}}
+                                'response':{'error':{'code':400,'status':'INVALID_ARGUMENT','details':[{'reason':'INVALID_REQUEST','domain':'admin.rustfs.com'}]}}}
                     trace.append('admin')
                     return {'httpStatus':200,'response':{'jobId':'token'}}
                 probe = Mock(); probe.admin.side_effect = admin

@@ -61,6 +61,15 @@ class V5WindowTest(unittest.TestCase):
             with self.subTest(change=change), self.assertRaises(ValueError):
                 read(**change)
 
+    def test_oversize_and_malformed_requests_have_distinct_refusals(self):
+        for code, status, reason in ((400, "INVALID_ARGUMENT", "INVALID_REQUEST"),
+                                     (413, "RESOURCE_EXHAUSTED", "PAYLOAD_TOO_LARGE")):
+            details = [{"domain": "admin.rustfs.com", "reason": reason}]
+            observed = {"httpStatus": code, "response": {"error": dict(code=code, status=status, details=details)}}
+            probe.require_invalid_job(observed, oversize=code == 413)
+            with self.assertRaises(ValueError):
+                probe.require_invalid_job(observed, oversize=code != 413)
+
     def test_root_accepts_counts_only(self):
         self.handle.bucket, self.handle.prefix = "", ""
         row = dict(minSeq="1", nextSeq="2", truncated=False, returnedCount=1)

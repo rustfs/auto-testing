@@ -364,15 +364,17 @@ def heal_job_request(binding, target, query, body, *, allow_merge=False):
     return ("POST", resource + ":cancel", [], json.dumps(data).encode()), (bucket, prefix, handle)
 
 
-def require_invalid_job(observed):
+def require_invalid_job(observed, *, oversize=False):
+    code, status, reason = ((413, "RESOURCE_EXHAUSTED", "PAYLOAD_TOO_LARGE") if oversize
+                            else (400, "INVALID_ARGUMENT", "INVALID_REQUEST"))
     body = observed.get("response")
-    require(observed.get("httpStatus") == 400 and not observed.get("transportError")
+    require(observed.get("httpStatus") == code and not observed.get("transportError")
             and isinstance(body, dict) and not set(body).intersection({"jobId", "name", "taskIdDigest", "progress"})
             and isinstance(body.get("error"), dict), "invalid Heal request was not rejected")
     error = body["error"]
     details = error.get("details")
-    require(error.get("status") == "INVALID_ARGUMENT" and error.get("code") == 400
-            and isinstance(details, list) and len(details) == 1 and details[0].get("reason") == "INVALID_REQUEST"
+    require(error.get("status") == status and error.get("code") == code
+            and isinstance(details, list) and len(details) == 1 and details[0].get("reason") == reason
             and details[0].get("domain") == "admin.rustfs.com", "unexpected Heal refusal")
 
 

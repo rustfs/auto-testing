@@ -21,11 +21,11 @@ from urllib.parse import quote
 import xml.etree.ElementTree as ET
 
 try:
-    from .heal_probe import Probe, canonical, compare_inventories, require, save
+    from .heal_probe import Probe, canonical, compare_inventories, require, require_invalid_job, save
     from .heal_workload import Recorder, seed, verify_seed
     from .inspector import verify as verify_inspector
 except ImportError:
-    from heal_probe import Probe, canonical, compare_inventories, require, save
+    from heal_probe import Probe, canonical, compare_inventories, require, require_invalid_job, save
     from heal_workload import Recorder, seed, verify_seed
     from inspector import verify as verify_inspector
 
@@ -45,14 +45,12 @@ class ReplacementAdmissionBlocked(ValueError):
 
 
 def validate_rejection(observed, expected_code):
-    require(observed.get("httpStatus") == 400, "invalid Heal request was not rejected with HTTP 400")
     body = observed.get("response")
-    if isinstance(body, dict) and observed.get("path") == "/rustfs/admin/v5/healJobs":
-        error = body.get("error") or {}
-        require(expected_code == "InvalidArgument" and error.get("code") == 400
-                and error.get("status") == "INVALID_ARGUMENT" and not body.get("name") and not body.get("jobId")
-                and error["details"][0]["reason"] == "INVALID_REQUEST", "invalid V5 request was not refused")
+    if observed.get("path") == "/rustfs/admin/v5/healJobs":
+        require(expected_code in {"InvalidArgument", "EntityTooLarge"}, "unknown V5 negative fixture")
+        require_invalid_job(observed, oversize=expected_code == "EntityTooLarge")
         return
+    require(observed.get("httpStatus") == 400, "invalid Heal request was not rejected with HTTP 400")
     if isinstance(body, str):
         code = next((element.text for element in ET.fromstring(body).iter()
                      if element.tag.rsplit("}", 1)[-1] == "Code"), None)
@@ -70,7 +68,7 @@ def invalid_requests(probe, fleet, bucket, before, baseline):
     branches = {}
     for name in variants:
         observed = fleet.record("trigger-" + name, probe.admin(path, [("invalidCase", name)], json.dumps(BASE_OPTIONS).encode()))
-        validate_rejection(observed, "InvalidArgument")
+        validate_rejection(observed, "EntityTooLarge" if name == "oversize-body" else "InvalidArgument")
         for endpoint in probe.binding["endpoints"]:
             state = fleet.record("control-" + name, Probe(probe.binding, endpoint).admin(
                 "/rustfs/admin/v5/healSummary", [("view", "DETAIL")], b"", method="GET"))
@@ -82,7 +80,8 @@ def invalid_requests(probe, fleet, bucket, before, baseline):
                     and coverage.get("expected") == len(fleet.nodes) and coverage.get("responded") == len(fleet.nodes)
                     and coverage.get("unknown") == 0 and value.get("healActiveTasks") == 0 and value.get("healQueueLength") == 0,
                     "invalid request left active responsibility or incomplete peer coverage")
-        branches[name] = {"verdict": "PASS", "httpStatus": 400, "code": "INVALID_REQUEST", "noActiveResponsibility": True}
+        branches[name] = {"verdict": "PASS", "httpStatus": observed["httpStatus"],
+                          "code": observed["response"]["error"]["details"][0]["reason"], "noActiveResponsibility": True}
     after = fleet.snapshot("physical-after-negatives")
     require(physical_content(before) == physical_content(after), "invalid requests changed the physical fixture")
     inventory = fleet.record("s3-after-negatives", probe.inventory(bucket, unversioned_current_tags=True))
