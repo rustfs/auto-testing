@@ -298,7 +298,7 @@ def validate_outcome(status, mapped, selected, repaired, options, *, absent=froz
         require(not repaired and len(buckets) == 1, 'A10 absent prefix changed its physical scope or claimed a repair')
         # A trailing-slash listing artifact is not a missing object. Keep the
         # original exact permanent-error proof for historic terminal records.
-        if str(status.get('name', '')).startswith('healJobs/') and status.get('summary') == 'finished':
+        if str(status.get('name', '')).startswith('healJobs/'):
             return validate_directory_candidate(status, next(iter(buckets)), options, mapped)
         proof = validate_absent_request(status, next(iter(buckets)), 'scope/', options)
         return {**proof, 'exactPrefixNotFound': True, 'selectedACKs': 0, 'repairedACKs': 0}

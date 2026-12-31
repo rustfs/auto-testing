@@ -255,7 +255,7 @@ class OptionsTests(unittest.TestCase):
             return options.validate_outcome(status, self.mapped(), set(), set(), request)
         self.assertFalse(check()["repairPassClaimed"])
         for field, change in ((row["identity"], {"object": "scope/one"}), (counters, {"healed": 1}),
-                              (counters, {"skipped": 0}), (row["disposition"], {"state": "repaired"})):
+                              (counters, {"skipped": 0}), (status, {"summary": "stopped"}), (row["disposition"], {"state": "repaired"})):
             with patch.dict(field, change), self.assertRaises(ValueError):
                 check()
 
