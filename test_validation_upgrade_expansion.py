@@ -2,13 +2,16 @@
 
 from contextlib import nullcontext
 import hashlib
+from http.client import HTTPException
 from io import BytesIO
 import json
 from pathlib import Path
+import shlex
 from tempfile import TemporaryDirectory
 import time
 import unittest
 from unittest.mock import Mock, patch
+from urllib.error import URLError
 from uuid import UUID
 
 from botocore.awsrequest import AWSRequest
@@ -16,20 +19,21 @@ from botocore.credentials import Credentials
 from botocore.exceptions import ClientError
 
 from scripts import resolve_upgrade_expansion as resolver
-from scripts.validation_pool import upgrade_admin_admission
+from scripts.validation_pool import upgrade_admin_admission, upgrade_scanner_legacy_quota as legacy_quota
 from scripts.validation_pool.upgrade_admin_admission import (
     ADMIN_ADMISSION_CASE, INTEGRITY_BUCKET, LEGACY_DECOMMISSION_CASE, MIGRATED_KEY, SOURCE_KEY, AdminAdmission,
 )
 from scripts.validation_pool.upgrade_expansion import (
     CASES, DEFAULT_CASES, FROZEN_TIER_ADD_SOURCE, FULL_CASES, RC_CASES, UBUNTU_26_04_FIXTURE, Artifact, Plan,
-    attempt_rebalance_delete, candidate_qualification, exercise_multipart_fence, frozen_tier_add_failure,
+    attempt_rebalance_delete, candidate_qualification, exercise_multipart_fence, frozen_tier_add_failure, move,
     retry_rebalance_delete, rolling_delete, run_attempt, tier_candidate_compatibility, verify_aborted_upload,
+    wait_for_rolling_readmission,
 )
-from scripts.validation_pool.upgrade_features import Features, REPL_BUCKET, TIER_BUCKET, inject_before_expansion
+from scripts.validation_pool.upgrade_features import Features, REPL_BUCKET, TIER_BUCKET, expiry_catch_up_wait, inject_before_expansion
 from scripts.validation_pool.upgrade_integrity import (
     Ledger, METADATA, MPU_ABORT_KEY, MPU_KEY, NIL_UUID, Object, PendingUpload, TAGS, VERSIONED, Version,
     create_fixture_bucket, delete_noncurrent_version, delete_with_marker, local_object_reads, overwrite_version,
-    verify_object, verify_versions, wait_fixture_write_quorum,
+    verify_current, verify_object, verify_versions, wait_fixture_object_reads, wait_fixture_write_quorum,
 )
 from scripts.validation_pool.upgrade_tier_capture import client_state, issue_tier_add
 from scripts.validation_pool.upgrade_tier_transactions import (
@@ -69,6 +73,24 @@ class PlanTests(unittest.TestCase):
             path.write_text(json.dumps(document))
             with self.assertRaisesRegex(AssertionError, "Unsupported upgrade fixture image"):
                 Plan.load(path, None)
+
+    @patch.object(resolver, "version")
+    def test_quota_intermediate_release_is_independent_of_staged_runtime(self, version):
+        workflow = (ROOT / ".github/workflows/rustfs-upgrade-expansion.yml").read_text()
+        commands = workflow.replace("\\\n", " ").splitlines()
+        [intermediate] = [line for line in commands if "--output-dir resolved-upgrade/intermediate" in line]
+        command = shlex.split(intermediate.replace("$FIXTURE_RUNTIME", "ubuntu-26.04"))
+        args = command[command.index("scripts.resolve_upgrade_expansion") + 1:]
+        example = json.loads(EXAMPLE.read_text())
+        version.side_effect = lambda selector, directory, role: example[role]
+        with TemporaryDirectory() as directory:
+            output = Path(directory) / "intermediate"
+            args[args.index("--output-dir") + 1] = str(output)
+            resolver.main(args)
+            plan = Plan.load(output / "plan.json", None)
+        self.assertEqual([call.args[0] for call in version.call_args_list], ["1.0.0-beta.11", "1.0.7"])
+        self.assertEqual(plan.cases, ("upgrade-only",))
+        self.assertEqual(plan.fixture_image, "ubuntu:24.04")
 
     def test_rejects_an_unknown_case_and_repeat_selection(self):
         for cases in (["unknown"], ["hot-no-rebalance", "hot-no-rebalance"]):
@@ -307,6 +329,11 @@ class FrozenTierTests(unittest.TestCase):
                          "Remote tier mutation committed replay failed: tier mutation peer store error: Precondition failed")
         self.assertEqual(frozen_tier_add_failure(artifact, prepare), "prepare-lock-timeout")
         self.assertEqual(frozen_tier_add_failure(artifact, commit_replay), "commit-replay-precondition")
+        commit_lock = commit_replay.replace("Precondition failed", (
+            "Lock error: Lock acquisition timeout for resource '.rustfs.sys/tier/mutation-intents/records/fixture.json@latest'"
+        ))
+        self.assertEqual(frozen_tier_add_failure(artifact, commit_lock), "commit-replay-lock-timeout")
+        self.assertIsNone(frozen_tier_add_failure(artifact, commit_lock.replace("/tier/mutation-intents/records/", "/bucket/")))
         self.assertIsNone(frozen_tier_add_failure(artifact, "HTTP 500: <Code>TierAddFailed</Code> Access denied"))
         self.assertIsNone(frozen_tier_add_failure(Artifact("/fixture", "a" * 64, "zip", source_sha=commit), prepare))
 
@@ -430,7 +457,128 @@ class FrozenTierTests(unittest.TestCase):
                 TierCapture.load(root, "prepared", observed)
 
 
+class RollingReadmissionTests(unittest.TestCase):
+    def setUp(self):
+        evidence = self.enterContext(TemporaryDirectory())
+        self.cluster = Mock(evidence=Path(evidence))
+        self.receipt = self.cluster.evidence / "rolling-readmission.json"
+        self.healthy = (200, '{"details":{"storage":{"unavailableDrives":[],"missingDrives":[]}}}')
+        self.online = (200, {"info": {"disks": [{"endpoint": "disk1", "runtimeState": "online"}]}})
+
+    @patch("time.sleep")
+    def test_retries_transient_reads_on_both_probe_paths(self, sleep):
+        errors = [URLError("refused"), ConnectionError(), TimeoutError(), HTTPException(), OSError(), RuntimeError()]
+        self.cluster.request.side_effect = errors + [(200, "{}")] * (len(errors) + 1)
+        self.cluster.admin.side_effect = [*errors, self.online]
+        wait_for_rolling_readmission(self.cluster, (1,), 1, "rolling", 5)
+        self.assertEqual(sleep.call_count, len(errors) * 2)
+        self.assertEqual(json.loads(self.receipt.read_text())["1"]["onlineDrives"], 1)
+
+    @patch("time.sleep")
+    def test_legacy_nulls_and_transient_errors_require_one_complete_round(self, sleep):
+        legacy = (200, '{"details":{"storage":null}}')
+        self.cluster.request.side_effect = [
+            self.healthy, (200, '{"details":null}'),
+            ConnectionError(), legacy,
+            self.healthy, legacy,
+        ]
+        self.cluster.admin.side_effect = [(200, {"info": {"disks": None}}), self.online, self.online]
+        wait_for_rolling_readmission(self.cluster, (1, 2), 1, "rolling", 5)
+        self.assertEqual(sleep.call_count, 2)
+        self.assertEqual(self.cluster.admin.call_count, 3)
+        self.assertEqual(json.loads(self.receipt.read_text())["1"]["missing"], [])
+
+    @patch("time.sleep")
+    def test_ready_status_and_distinct_online_disks_are_required(self, sleep):
+        unavailable = (200, '{"details":{"storage":{"unavailableDrives":["disk1"],"missingDrives":[]}}}')
+        self.cluster.request.side_effect = [(503, "{}"), unavailable, (200, "{}"), (200, "{}")]
+        disk = {"endpoint": "disk1", "state": "ok"}
+        self.cluster.admin.side_effect = [
+            (200, {"disks": [disk, disk, {"endpoint": "disk2", "state": "offline"}]}),
+            (200, {"disks": [disk, {"endpoint": "disk2", "state": "ok"}]}),
+        ]
+        wait_for_rolling_readmission(self.cluster, (1,), 2, "rolling", 5)
+        self.assertEqual(sleep.call_count, 3)
+        self.assertEqual(self.cluster.admin.call_count, 2)
+
+    @patch("time.monotonic", return_value=0)
+    def test_timeout_keeps_last_failed_probe_without_exception_text(self, clock):
+        def legacy_health(*args, timeout):
+            self.assertEqual(timeout, 1)
+            clock.return_value += 0.25
+            return 200, "{}"
+
+        def storage_timeout(*args, timeout):
+            self.assertEqual(timeout, 0.75)
+            clock.return_value += timeout
+            raise TimeoutError("private details")
+
+        self.cluster.request.side_effect = legacy_health
+        self.cluster.admin.side_effect = storage_timeout
+        with self.assertRaisesRegex(AssertionError, "Timed out waiting for rolling"):
+            wait_for_rolling_readmission(self.cluster, (1,), 1, "rolling", 1)
+        self.assertEqual(json.loads(self.receipt.read_text())["1"], {"ready": 200, "errorType": "TimeoutError"})
+
+    @patch("time.monotonic", return_value=0)
+    def test_late_success_does_not_reopen_the_deadline(self, clock):
+        def late_health(*args, timeout):
+            clock.return_value += timeout + 0.25
+            return self.healthy
+
+        self.cluster.request.side_effect = late_health
+        with self.assertRaisesRegex(AssertionError, "Timed out waiting for rolling"):
+            wait_for_rolling_readmission(self.cluster, (1,), 1, "rolling", 1)
+
+    @patch("time.sleep", side_effect=AssertionError("unexpected retry"))
+    def test_permission_failures_are_not_retried(self, _sleep):
+        for error in (PermissionError(), URLError(PermissionError())):
+            self.cluster.request.side_effect = error
+            with self.assertRaises(type(error)):
+                wait_for_rolling_readmission(self.cluster, (1,), 1, "rolling", 1)
+        self.cluster.request.side_effect = None
+        self.cluster.request.return_value = (401, None)
+        with self.assertRaisesRegex(AssertionError, "HTTP 401"):
+            wait_for_rolling_readmission(self.cluster, (1,), 1, "rolling", 1)
+        self.cluster.admin.assert_not_called()
+        self.cluster.request.return_value = (200, "{}")
+        self.cluster.admin.return_value = (403, None)
+        with self.assertRaisesRegex(AssertionError, "HTTP 403"):
+            wait_for_rolling_readmission(self.cluster, (1,), 1, "rolling", 1)
+
+
 class IntegrityTests(unittest.TestCase):
+    def test_ilm_wait_follows_only_one_healthy_scanner_catch_up_slot(self):
+        backlog = {
+            "phase": "catching_up", "durable": True, "rate_limited": True, "retry_exhausted": False,
+            "last_attempt_at_unix_secs": 100, "next_attempt_at_unix_secs": 400, "attempts_in_current_window": 1,
+            "thresholds": {"catch_up_min_interval_seconds": 300, "catch_up_max_attempts_per_window": 4},
+        }
+        scanner = {"data_movement_pause": {"paused": False}, "pause_backlog": backlog}
+        self.assertEqual(expiry_catch_up_wait(scanner, 350, 240), 70)
+        self.assertIsNone(expiry_catch_up_wait(scanner, 350, 60))
+        self.assertIsNone(expiry_catch_up_wait(scanner, 400, 240))
+        self.assertIsNone(expiry_catch_up_wait({}, 350, 240))
+        self.assertIsNone(expiry_catch_up_wait({**scanner, "data_movement_pause": {"paused": True}}, 350, 240))
+        for change in (
+            {"durable": False}, {"rate_limited": False}, {"retry_exhausted": True}, {"attempts_in_current_window": 4},
+            {"phase": "idle"}, {"next_attempt_at_unix_secs": 401},
+        ):
+            with self.subTest(change=change):
+                self.assertIsNone(expiry_catch_up_wait({**scanner, "pause_backlog": {**backlog, **change}}, 350, 240))
+
+    def test_rebalance_start_refusal_is_recorded_and_never_replayed(self):
+        with TemporaryDirectory() as directory:
+            cluster = Mock(evidence=Path(directory), secret="fixture-secret")
+            cluster.admin.return_value = (500, "Timeout from fixture-secret " + "x" * 9000)
+            with self.assertRaisesRegex(AssertionError, "Rebalance start failed: HTTP 500"):
+                move(cluster, (1,), (), "restart", Ledger(), 60, {}, allocations=())
+            cluster.admin.assert_called_once_with(1, "POST", "/rebalance/start")
+            refusal = json.loads((cluster.evidence / "rebalance-start-refusal.json").read_text())
+            self.assertEqual(refusal["coordinator"], 1)
+            self.assertEqual(refusal["status"], 500)
+            self.assertEqual(len(refusal["response"]), 8192)
+            self.assertTrue(refusal["response"].startswith("Timeout from [REDACTED] "))
+
     def setUp(self):
         self.data = b"data-" * 20
         self.item = Object.from_bytes(self.data)
@@ -439,6 +587,22 @@ class IntegrityTests(unittest.TestCase):
             "ContentLength": len(self.data), "Metadata": METADATA, "ContentType": "application/octet-stream",
         }
         self.s3.get_object_tagging.return_value = {"TagSet": TAGS}
+
+    def test_listing_evidence_preserves_order_and_first_failure(self):
+        paginator = self.s3.get_paginator.return_value
+        paginator.paginate.return_value = iter([
+            {"Contents": [{"Key": "z", "Size": self.item.size}], "IsTruncated": True,
+             "NextContinuationToken": "opaque", "ResponseMetadata": {"RequestId": "page-1"}},
+            {"Contents": [{"Key": "a", "Size": self.item.size}], "IsTruncated": False},
+        ])
+        failures = []
+        verify_current(self.s3, "bucket", {"a": self.item, "z": self.item}, read=False, failures=failures)
+        self.assertEqual(failures[0]["check"], "current-inventory")
+        listing = failures[0]["listing"]
+        self.assertTrue(listing["outOfOrder"])
+        self.assertEqual(listing["observed"][0][0], "z")
+        self.assertEqual(listing["pages"][0]["requestId"], "page-1")
+        self.assertEqual(listing["pages"][0]["cursorDigests"], [hashlib.sha256(b"opaque").hexdigest()])
 
     def test_explicit_version_checked_by_full_and_range_get(self):
         self.s3.get_object.side_effect = [
@@ -450,6 +614,42 @@ class IntegrityTests(unittest.TestCase):
         self.assertEqual(self.s3.get_object.call_count, 2)
         for call in self.s3.get_object.call_args_list:
             self.assertEqual(call.kwargs["VersionId"], "version")
+
+    def test_restart_readiness_records_503_and_requires_verified_object(self):
+        pending = ClientError({
+            "ResponseMetadata": {"HTTPStatusCode": 503, "RequestId": "not-ready"},
+            "Error": {"Code": "503"},
+        }, "ListObjectsV2")
+        self.s3.list_objects_v2.side_effect = [pending, {"Contents": [{"Key": "key", "Size": self.item.size}]}]
+        self.s3.get_object.side_effect = [
+            {"Body": BytesIO(self.data)},
+            {"Body": BytesIO(self.data[1:64]), "ContentRange": "bytes 1-63/100",
+             "ResponseMetadata": {"HTTPStatusCode": 206}},
+        ]
+        cluster = Mock(evidence=Path("/evidence"))
+        cluster.s3.side_effect = lambda _node: nullcontext(self.s3)
+
+        def poll(_label, ready, **_kwargs):
+            self.assertFalse(ready())
+            self.assertTrue(ready())
+
+        with (
+            patch("scripts.validation_pool.upgrade_integrity.wait_for", side_effect=poll),
+            patch("scripts.validation_pool.upgrade_integrity.write_json") as report,
+        ):
+            wait_fixture_object_reads(cluster, (1,), "restart", "bucket", "key", self.item)
+        first, last = report.call_args.args[1]["nodes"][1]
+        self.assertEqual((first["status"], first["requestId"]), (503, "not-ready"))
+        self.assertEqual(last, {"status": 200, "sha256": self.item.sha256})
+
+    def test_restart_readiness_never_retries_non_503(self):
+        error = ClientError({"ResponseMetadata": {"HTTPStatusCode": 404}, "Error": {"Code": "NoSuchBucket"}}, "ListObjectsV2")
+        self.s3.list_objects_v2.side_effect = error
+        cluster = Mock(evidence=Path("/evidence"))
+        cluster.s3.side_effect = lambda _node: nullcontext(self.s3)
+        with patch("scripts.validation_pool.upgrade_integrity.write_json"), self.assertRaises(ClientError):
+            wait_fixture_object_reads(cluster, (1,), "restart", "bucket", "key", self.item)
+        self.s3.list_objects_v2.assert_called_once()
 
     def test_same_length_corruption_fails_full_get(self):
         self.s3.head_object.return_value["Metadata"] = {}
@@ -807,6 +1007,37 @@ class IntegrityTests(unittest.TestCase):
         self.assertEqual((receipt["readinessPending"], receipt["retryAfter"], receipt["contentType"]),
                          ("startup_finalization", "5", "text/plain; charset=utf-8"))
         self.assertIn("at", receipt)
+
+    def test_legacy_quota_preserves_fixture_failure_after_successful_accounting(self):
+        plan = Plan.load(EXAMPLE, ["upgrade-only"])
+        cluster = Mock(server_env={})
+        cluster.disk_roots.return_value = ([("disk1", Path("disk1"))],)
+        cluster.s3.return_value = nullcontext(self.s3)
+        ok = {"ResponseMetadata": {"HTTPStatusCode": 200}}
+        self.s3.head_bucket.return_value = ok
+        for failed in (False, True):
+            with (
+                self.subTest(failed=failed),
+                patch.object(legacy_quota.pool, "fixture", return_value=nullcontext(cluster)),
+                patch.object(Ledger, "checkpoint"),
+                patch.multiple(legacy_quota, verify_binaries=Mock(), wait_fixture_write_quorum=Mock(),
+                               wait_fixture_object_reads=Mock(), check_stats=Mock(return_value=({}, True)),
+                               media_files=Mock(return_value={".usage.json": 1, ".usage.v2.json": 0}),
+                               observe_ready=Mock(return_value=({}, {}, {}))),
+            ):
+                self.s3.create_bucket.side_effect = ClientError({
+                    "ResponseMetadata": {"HTTPStatusCode": 503}, "Error": {"Code": "ServiceUnavailable"},
+                }, "CreateBucket") if failed else None
+                self.s3.put_object.side_effect = [ok, ok, ClientError({
+                    "ResponseMetadata": {"HTTPStatusCode": 400},
+                    "Error": {"Code": "InvalidRequest", "Message": "quota exceeded"},
+                }, "PutObject")]
+                cluster.admin.side_effect = [(200, {}), (200, {"reservation_protocol": 2})]
+                results = {"pass": False}
+                legacy_quota.run_case(plan, "old", "new", {"source": "old", "target": "new"},
+                                      "image", None, None, results)
+                self.assertIn("afterV2", results)
+                self.assertEqual(results["pass"], not failed)
 
     def test_multipart_fence_preserves_both_uploads_and_verifies_abort_separately(self):
         phases = {}

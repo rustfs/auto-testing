@@ -2,6 +2,7 @@
 
 from argparse import ArgumentParser
 from dataclasses import asdict, dataclass
+from http.client import HTTPException
 import json
 import os
 from pathlib import Path
@@ -315,6 +316,68 @@ def verify_rebalance_idle(cluster, nodes, label):
     )
 
 
+def wait_for_rolling_readmission(cluster, survivors, drive_count, label, timeout):
+    """Require each survivor to see the restarted fleet, including legacy observers."""
+    observations = {}
+    deadline = time.monotonic() + timeout
+
+    def probe(node, sample, remaining):
+        ready, body = cluster.request(cluster.endpoint(node), "GET", "/health/ready", timeout=min(2, remaining))
+        sample["ready"] = ready
+        pool.require(ready not in (401, 403), f"node{node} /health/ready: HTTP {ready}")
+        if ready != 200:
+            return False
+        try:
+            doc = json.loads(body)
+        except (TypeError, ValueError):
+            doc = None
+        match doc:
+            case {"details": {"storage": {"unavailableDrives": list() as unavailable, "missingDrives": list() as missing}}}:
+                sample.update(unavailable=unavailable, missing=missing)
+                return not unavailable and not missing
+
+        # Legacy health reports lack drive lists. Bound the fallback by the same polling deadline.
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            return False
+        code, report = cluster.admin(node, "GET", "/storageinfo", timeout=min(2, remaining))
+        sample["storageStatus"] = code
+        pool.require(code not in (401, 403), f"node{node} /storageinfo: HTTP {code}")
+        payload = report.get("info", report) if isinstance(report, dict) else None
+        disks = payload.get("disks") if isinstance(payload, dict) else None
+        if code != 200 or not isinstance(disks, list):
+            return False
+        visible = {
+            disk["endpoint"] for disk in disks
+            if isinstance(disk, dict) and isinstance(disk.get("endpoint"), str) and disk["endpoint"]
+            and str(disk.get("runtimeState") or disk.get("state")).lower() in {"ok", "online"}
+        }
+        sample["onlineDrives"] = len(visible)
+        return len(visible) == drive_count
+
+    def confirmed():
+        complete = True
+        for node in survivors:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                return False
+            sample = observations[node] = {}
+            try:
+                if not probe(node, sample, remaining):
+                    complete = False
+            except (HTTPException, OSError, RuntimeError) as error:
+                sample["errorType"] = type(error).__name__
+                if isinstance(getattr(error, "reason", error), PermissionError) or getattr(error, "code", None) in (401, 403):
+                    raise
+                complete = False
+        return complete and time.monotonic() <= deadline
+
+    try:
+        pool.wait_for(f"{label} survivor disk re-admission", confirmed, timeout=timeout)
+    finally:
+        pool.write_json(cluster.evidence / f"{label}-readmission.json", observations)
+
+
 def rolling_delete(cluster, node, key, *, mixed):
     with cluster.s3(node) as s3:
         try:
@@ -550,7 +613,13 @@ def move(cluster, nodes, joining, mode, ledger, timeout, phases, allocations):
 
     def start():
         code, initial = cluster.admin(coordinator, "POST", "/rebalance/start")
-        pool.require(code in (200, 202) and isinstance(initial, dict), f"Rebalance start failed: HTTP {code}")
+        accepted = code in (200, 202) and isinstance(initial, dict)
+        if not accepted:
+            raw = initial if isinstance(initial, str) else json.dumps(initial)
+            pool.write_json(cluster.evidence / "rebalance-start-refusal.json", {
+                "coordinator": coordinator, "status": code, "response": raw.replace(cluster.secret, "[REDACTED]")[:8192],
+            })
+        pool.require(accepted, f"Rebalance start failed: HTTP {code}")
         pool.write_json(cluster.evidence / "rebalance-start.json", initial)
         return initial["id"]
 
@@ -820,6 +889,18 @@ def run_case(plan, name, source, target, rc, image, work, evidence, binary_diges
                 active_digests.update(dict.fromkeys(group, target_digest))
                 verify_binaries(cluster, active_digests, label)
                 null_tag_alias_nodes.difference_update(group)
+                if upgrade == "rolling":
+                    prefix = f"{label}-first-ready"
+                    try:
+                        ledger.checkpoint(cluster, existing, prefix, null_tag_alias_nodes=null_tag_alias_nodes)
+                    except Exception as error:
+                        phases[prefix] = {"pass": False, "error": str(error)}
+                    else:
+                        phases[prefix] = {"pass": True}
+                    wait_for_rolling_readmission(
+                        cluster, survivors, sum(spec.nodes * spec.drives for _, spec in source_allocations),
+                        label, plan.timeout,
+                    )
                 ledger.checkpoint(cluster, existing, label, null_tag_alias_nodes=null_tag_alias_nodes)
         if delete_keys:
             retried = [rolling_delete(cluster, existing[-1], key, mixed=False) for key in rejected_deletes]
@@ -1218,13 +1299,17 @@ def frozen_tier_add_failure(artifact, error):
         return None
     if "HTTP 500:" not in error or "<Code>TierAddFailed</Code>" not in error:
         return None
-    if ("Remote tier mutation prepare failed:" in error
-            and "Lock acquisition timeout for resource" in error
-            and ".rustfs.sys/tier/mutation-intents/records/" in error):
+    intent_lock_timeout = (
+        "Lock acquisition timeout for resource" in error
+        and ".rustfs.sys/tier/mutation-intents/records/" in error
+    )
+    if "Remote tier mutation prepare failed:" in error and intent_lock_timeout:
         return "prepare-lock-timeout"
-    if ("Remote tier mutation commit failed: Remote tier mutation committed replay failed:" in error
-            and "tier mutation peer store error: Precondition failed" in error):
-        return "commit-replay-precondition"
+    if "Remote tier mutation commit failed: Remote tier mutation committed replay failed:" in error:
+        if "tier mutation peer store error: Precondition failed" in error:
+            return "commit-replay-precondition"
+        if "tier mutation peer store error: Lock error:" in error and intent_lock_timeout:
+            return "commit-replay-lock-timeout"
     return None
 
 
