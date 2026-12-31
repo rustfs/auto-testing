@@ -19,7 +19,7 @@ import time
 import uuid
 from urllib import request
 from urllib.error import HTTPError
-from urllib.parse import unquote, urlencode, urlsplit
+from urllib.parse import quote, unquote, urlencode, urlsplit
 
 
 MAX_BODY = 64 * 1024**2
@@ -142,6 +142,36 @@ def bucket_allowed(binding: dict, bucket: str) -> None:
             and bool(re.fullmatch(r"[a-z0-9][a-z0-9.-]+[a-z0-9]", bucket)), "bucket is outside this run")
 
 
+def automatic_read(probe, token, bucket, key):
+    return probe.admin(f"/rustfs/admin/v5/healJobs/{token}",
+                       [("view", "AUTOMATIC"), ("bucket", bucket), ("object", key)], b"", method="GET")
+
+
+def automatic_status(document, token, bucket, key):
+    require(document.get("name") == f"healJobs/{token}"
+            and document.get("taskIdDigest") == hashlib.sha256(token.encode()).hexdigest()
+            and document.get("bucket") == bucket and document.get("prefix") == key,
+            "automatic status does not match the exact admitted task and target")
+    progress = document.get("progress")
+    require(isinstance(progress, dict), "automatic status omitted progress")
+    if progress.get("state") == "RUNNING":
+        return {"summary": "running"}
+    receipt = document.get("versionReceipt")
+    require(progress.get("state") == "SUCCEEDED" and progress.get("executionComplete") is True
+            and progress.get("coverageComplete") is True and isinstance(receipt, dict)
+            and receipt.get("disposition") in {"REPAIRED", "METADATA_HEALTHY", "VERIFIED_HEALTHY", "AUTHORITATIVELY_ABSENT"}
+            and "versionId" in receipt and isinstance(receipt.get("counters"), dict),
+            "automatic status lacks an exact complete version receipt")
+    # V5 only emits a receipt for one untruncated result. Pass its actual
+    # identity and counters to the same version and physical repair oracle.
+    identity = {name: receipt.get(name) for name in ("kind", "versionId", "bucketIncarnationId", "poolIndex", "setIndex")}
+    identity.update(bucket=bucket, object=key)
+    return {"summary": "finished", "truncated": False, "outcome": {
+        "execution": {"state": "completed"}, "coverage": "complete", "objectsTruncated": False,
+        "objects": [{"identity": identity, "disposition": {"state": receipt["disposition"].lower()}}],
+        "counters": receipt["counters"]}}
+
+
 def validate_s3_request(binding: dict, operation: str, params: dict, *, allow_governance_bypass: bool = False) -> None:
     require(operation in S3_OPERATIONS, "S3 operation is not allowlisted")
     bucket_allowed(binding, params.get("Bucket", ""))
@@ -259,13 +289,22 @@ class Probe:
         with observation_phase(observation, 'requestPreparation'):
             validate_binding(self.binding)
             replacement = path == "/rustfs/admin/v5/replacementRecovery"
+            automatic = path.startswith("/rustfs/admin/v5/healJobs/")
+            if automatic:
+                require(re.fullmatch(r"/rustfs/admin/v5/healJobs/[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}", path)
+                        and method == "GET" and not body and auth == "signed"
+                        and len(query) == 3 and all(len(pair) == 2 for pair in query)
+                        and query[0] == ("view", "AUTOMATIC") and query[1][0] == "bucket" and query[2][0] == "object"
+                        and isinstance(query[2][1], str) and 0 < len(query[2][1].encode()) <= 1024 and "\x00" not in query[2][1],
+                        "automatic worker evidence requires an exact signed object status read")
+                bucket_allowed(self.binding, query[1][1])
             if replacement:
                 require(method == "GET" and query == [("view", "DETAIL")] and not body and auth == "signed",
                         "replacement evidence requires a signed DETAIL read")
             quota_path = path.startswith("/rustfs/admin/v3/quota/")
             quota_config_path = path == "/rustfs/admin/v3/get-bucket-quota"
             pool_path = path in {"/rustfs/admin/v3/pools/list", "/rustfs/admin/v3/pools/status"}
-            require(path.startswith("/rustfs/admin/v3/heal/") or quota_path or quota_config_path or pool_path or replacement or path in {
+            require(path.startswith("/rustfs/admin/v3/heal/") or quota_path or quota_config_path or pool_path or replacement or automatic or path in {
                 "/rustfs/admin/v3/background-heal/status", "/rustfs/admin/v4/heal/replacement-recovery",
                 "/rustfs/admin/v3/info"}, "only bounded Heal evidence routes are allowed")
             if path == "/rustfs/admin/v3/info":
@@ -306,14 +345,15 @@ class Probe:
             if path.startswith("/rustfs/admin/v3/heal/") and suffix:
                 bucket_allowed(self.binding, unquote(suffix.split("/", 1)[0]))
             endpoint = self.endpoint
-            if replacement:
+            if replacement or automatic:
                 # Derive only the port on the bound fleet node. Never follow an arbitrary host.
                 parsed = urlsplit(endpoint)
                 port = self.binding.get("managementPorts", {}).get(self.endpoint_name, 9001 if parsed.port == 9000 else None)
                 require(type(port) is int and 1024 <= port <= 65535 and port != parsed.port,
                         "a distinct management port must be bound to this test node")
                 endpoint = parsed._replace(netloc=parsed.netloc.rsplit(":", 1)[0] + f":{port}").geturl()
-            url = endpoint + path + ("?" + urlencode(query) if query else "")
+            encoded = urlencode(query, quote_via=quote) if automatic else urlencode(query)
+            url = endpoint + path + ("?" + encoded if query else "")
             headers = {"Content-Type": "application/json", "x-amz-content-sha256": hashlib.sha256(body).hexdigest()}
         with observation_phase(observation, 'signing'):
             require(auth in {"signed", "anonymous", "bad-signature", "expired-signature"}, "unsupported Admin auth mode")

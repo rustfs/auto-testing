@@ -27,7 +27,7 @@ from scripts.validation_heal.versions import (BRANCHES as VERSION_BRANCHES, vali
 from scripts.validation_heal.versions import seed_semantics, verify_semantics
 from scripts.validation_heal.versions import multi_loss_instances, multi_loss_plan, SPECIAL_KEYS, verify_pagination, boundary_plan
 from scripts.validation_heal.versions import validate_all_members_online, wait_all_members_online, release_permission_gate_live
-from scripts.validation_heal.heal_probe import Probe, validate_s3_request
+from scripts.validation_heal.heal_probe import Probe, automatic_status, validate_s3_request
 from scripts.validation_heal.prepare_heal_meta_inspector import quorum_contract, size_contract
 from scripts.validation_heal.boundaries import verify_size_contract, boundary_sizes, verify_boundary_ranges
 from scripts.validation_heal.node_outage import (quorum_plan, put_ack, delete_ack, replica_census,
@@ -1521,6 +1521,60 @@ class HealReadRepairTest(unittest.TestCase):
         validate_read(ranged, entry, expected_range=(1, 2), body=b"abc")
         with self.assertRaises(ValueError): validate_read(ranged, entry, expected_range=(0, 1), body=b"abc")
 
+    @staticmethod
+    def worker_status(token, bucket, key):
+        return {"name": "healJobs/" + token, "taskIdDigest": hashlib.sha256(token.encode()).hexdigest(),
+                "bucket": bucket, "prefix": key, "progress": {"state": "SUCCEEDED", "coverageComplete": True,
+                "executionComplete": True}, "versionReceipt": {"kind": "object", "versionId": "historical", "bucketIncarnationId": "original",
+                "poolIndex": 0, "setIndex": 0, "disposition": "REPAIRED", "counters": {"processed": 1, "healed": 1,
+                "skipped": 0, "failed": 0, "unknown": 0, "unchanged": 0, "attemptFailures": 0, "overflowed": False}}}
+
+    def test_automatic_probe_only_sends_a_bound_signed_management_read(self):
+        from test_validation_heal_authorization import binding
+        bound = binding()
+        probe = Probe(bound, credential_pair=("fixture", "fixture"))
+        path = "/rustfs/admin/v5/healJobs/42345678-1234-4234-8234-123456789abc"
+        query = [("view", "AUTOMATIC"), ("bucket", bound["bucketPrefix"]), ("object", "dir/a b+%")]
+        with patch.object(probe, "_open_admin", side_effect=RuntimeError("sent")) as send:
+            with self.assertRaises(ValueError):
+                probe.admin(path, query, b"", method="GET")
+            bound["managementPorts"] = {"node1": 19001}
+            for request_path, args, method, body, auth in [
+                    (path + ":cancel", query, "GET", b"", "signed"),
+                    (path, query, "POST", b"", "signed"),
+                    (path, query, "GET", b"x", "signed"),
+                    (path, query, "GET", b"", "anonymous"),
+                    (path, query + [("pageSize", "1")], "GET", b"", "signed"),
+                    (path, [query[0], ("bucket", "foreign"), query[2]], "GET", b"", "signed")]:
+                with self.assertRaises(ValueError):
+                    probe.admin(request_path, args, body, method=method, auth=auth)
+            send.assert_not_called()
+            with self.assertRaisesRegex(RuntimeError, "sent"):
+                probe.admin(path, query, b"", method="GET")
+            request = send.call_args.args[0]
+            self.assertEqual(request.full_url, "http://127.0.0.1:19001" + path
+                             + "?view=AUTOMATIC&bucket=rv-heal-auth-test&object=dir%2Fa%20b%2B%25")
+            self.assertTrue(request.has_header("Authorization"))
+            self.assertIsNone(request.data)
+
+    def test_automatic_receipt_is_bound_to_the_exact_worker_and_original_version_oracle(self):
+        target = ("automatic-task", "rv-heal-read-unit", "target.bin")
+        document = self.worker_status(*target)
+        def verify(doc):
+            return validate_version_receipts(automatic_status(doc, *target), target[1],
+                [{"key": target[2], "versionId": "historical", "deleteMarker": False}], 2,
+                required_repairs={(target[2], "historical")})
+        self.assertEqual(verify(document)["repaired"], 1)
+        for group, field, value in [(None, "name", "other"), (None, "taskIdDigest", "0" * 64),
+                (None, "prefix", "alias"), (None, "bucket", "foreign"), (None, "versionReceipt", None),
+                ("progress", "executionComplete", False), ("progress", "coverageComplete", False),
+                ("versionReceipt", "versionId", "latest"), ("versionReceipt", "counters", {}),
+                ("versionReceipt", "poolIndex", 1), ("versionReceipt", "disposition", "METADATA_HEALTHY")]:
+            changed = copy.deepcopy(document)
+            (changed[group] if group else changed)[field] = value
+            with self.subTest(field=field), self.assertRaises(ValueError):
+                verify(changed)
+
     def execute(self, *, stale_only=False):
         bucket, key, calls = "rv-heal-read-unit", "target.bin", []
         entry = {"key": key, "versionId": "historical", "payload": {"size": 3, "sha256": hashlib.sha256(b"abc").hexdigest()}}
@@ -1532,11 +1586,13 @@ class HealReadRepairTest(unittest.TestCase):
             calls.append((operation, params))
             return {"acknowledged": True, "payload": entry["payload"], "response": {"VersionId": "historical",
                     "ResponseMetadata": {"HTTPStatusCode": 200, "RequestId": "server-read"}}}
-        def status(path, query, body):
+        def status(path, query, body, *, method):
             calls.append((path, query, body))
-            self.assertEqual(query, [("clientToken", "automatic-task")])
+            self.assertEqual(method, "GET")
+            self.assertEqual(path, "/rustfs/admin/v5/healJobs/automatic-task")
+            self.assertEqual(query, [("view", "AUTOMATIC"), ("bucket", bucket), ("object", key)])
             self.assertEqual(body, b"")
-            return {"httpStatus": 200, "response": {"summary": "finished", "source-receipt": "validated-by-physical-driver"}}
+            return {"httpStatus": 200, "response": self.worker_status("automatic-task", bucket, key)}
         client = types.SimpleNamespace(binding={}, s3=read)
         observer = types.SimpleNamespace(admin=status)
         ticks = [0, 1, 181] if stale_only else [0, 1]
@@ -1554,7 +1610,7 @@ class HealReadRepairTest(unittest.TestCase):
             journal.assert_called_once_with(fleet, "read-source", event_targets={ADMISSION_TARGET})
         self.assertEqual(sum(call[0] == "get_object" for call in calls), 1)
         self.assertEqual(calls[0][1], {"Bucket": bucket, "Key": key, "VersionId": "historical"})
-        self.assertTrue(all(len(call) == 2 or call[1] == [("clientToken", "automatic-task")] for call in calls))
+        self.assertTrue(all(len(call) == 2 or call[1] == [("view", "AUTOMATIC"), ("bucket", bucket), ("object", key)] for call in calls))
 
     def test_only_one_target_read_and_observation_of_the_fresh_automatic_task(self):
         self.execute()
@@ -1694,8 +1750,13 @@ class HealScannerSourceTest(unittest.TestCase):
         fleet = types.SimpleNamespace(runtime_profile="scanner", nodes=["worker", "leader"],
             record=lambda label, value: records.append((label, value)) or value)
         window = types.SimpleNamespace(capture=lambda: events)
-        status = {"summary": "finished", "outcome": {"objects": [{"disposition": {"state": "repaired"}}]}}
-        observer = types.SimpleNamespace(admin=lambda *args: {"httpStatus": 200, "response": status})
+        status = HealReadRepairTest.worker_status("task-one", self.bucket, self.key)
+        status["versionReceipt"]["versionId"] = None
+        def read(path, query, body, *, method):
+            self.assertEqual((method, path, body), ("GET", "/rustfs/admin/v5/healJobs/task-one", b""))
+            self.assertEqual(query, [("view", "AUTOMATIC"), ("bucket", self.bucket), ("object", self.key)])
+            return {"httpStatus": 200, "response": status}
+        observer = types.SimpleNamespace(admin=read)
         with patch("scripts.validation_heal.scanner_repair.Probe", return_value=observer) as probe:
             observe_scanner(types.SimpleNamespace(binding={}), fleet, window, self.bucket, self.entry(), "scanner-cycle-boundary")
         probe.assert_called_once_with({}, "node1")
@@ -1716,17 +1777,23 @@ class HealScannerSourceTest(unittest.TestCase):
         fleet = types.SimpleNamespace(runtime_profile="scanner", nodes=["host"], record=lambda label, value: value)
         window = types.SimpleNamespace(capture=lambda: {"host": self.events()})
         def status(state):
-            return {"summary": "finished", "outcome": {"objects": [{"disposition": {"state": state}}]}}
+            row = HealReadRepairTest.worker_status("task-one", self.bucket, self.key)
+            row["versionReceipt"].update(versionId=None, disposition=state.upper())
+            if state == "verified_healthy":
+                row["versionReceipt"]["counters"].update(healed=0, unchanged=1)
+            return row
         client = types.SimpleNamespace(binding={})
         calls = []
-        def query(path, args, body):
-            calls.append((path, args, body))
+        def query(path, args, body, *, method):
+            calls.append((method, path, args, body))
             return {"httpStatus": 200, "response": status("repaired")}
         with patch("scripts.validation_heal.scanner_repair.Probe", return_value=types.SimpleNamespace(admin=query)):
-            self.assertEqual(observe_scanner(client, fleet, window, self.bucket, self.entry(), "cold-missing"), status("repaired"))
-        self.assertEqual(calls, [("/rustfs/admin/v3/heal/" + self.bucket + "/" + self.key,
-                                [("clientToken", "task-one")], b"")])
-        observer = types.SimpleNamespace(admin=lambda *args: {"httpStatus": 200, "response": status("verified_healthy")})
+            proof = observe_scanner(client, fleet, window, self.bucket, self.entry(), "cold-missing")
+            self.assertEqual(proof["outcome"]["objects"][0]["disposition"]["state"], "repaired")
+            self.assertEqual(proof["outcome"]["counters"]["healed"], 1)
+        self.assertEqual(calls, [("GET", "/rustfs/admin/v5/healJobs/task-one",
+                                [("view", "AUTOMATIC"), ("bucket", self.bucket), ("object", self.key)], b"")])
+        observer = types.SimpleNamespace(admin=lambda *args, **kwargs: {"httpStatus": 200, "response": status("verified_healthy")})
         with patch("scripts.validation_heal.scanner_repair.Probe", return_value=observer):
             with self.assertRaisesRegex(ValueError, "required exact"):
                 observe_scanner(client, fleet, window, self.bucket, self.entry(), "cold-missing")
