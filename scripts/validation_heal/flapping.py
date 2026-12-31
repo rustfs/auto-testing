@@ -216,7 +216,7 @@ class Budget:
             self.previous[node] = value
             endpoint = "node" + str(self.fleet.nodes.index(node) + 1)
             observed = self.fleet.record("flap-queue-resource-sample", Probe(self.binding, endpoint).admin(
-                "/rustfs/admin/v3/background-heal/status", [], b""))
+                "/rustfs/admin/v5/healSummary", [("view", "DETAIL")], b"", method="GET"))
             require(observed.get("httpStatus") == 200 and isinstance(observed.get("response"), dict), "flap queue status unavailable")
             body = observed["response"]
             require(type(body.get("healActiveTasks")) is int and 0 <= body["healActiveTasks"] <= PROTOCOL["maxActiveTasks"]
@@ -302,7 +302,7 @@ class MemberFault:
         deadline = min(time.monotonic() + 90, self.budget.deadline)
         while True:
             observed = self.fleet.record("flap-admin-member-offline", Probe(self.binding).admin(
-                "/rustfs/admin/v3/info", [], b"", method="GET"))
+                "/rustfs/admin/v5/cluster", [("view", "DETAIL")], b"", method="GET"))
             try:
                 proof = member_state(observed, self.target, 16, self.baseline)
                 return self.fleet.record("flap-drive-double-witness", {"service": denial, "admin": proof})
@@ -329,7 +329,7 @@ class MemberFault:
             deadline = min(time.monotonic() + 90, self.budget.deadline)
             while True:
                 observed = self.fleet.record("flap-admin-member-online", Probe(self.binding).admin(
-                    "/rustfs/admin/v3/info", [], b"", method="GET"))
+                    "/rustfs/admin/v5/cluster", [("view", "DETAIL")], b"", method="GET"))
                 try:
                     online = member_state(observed, self.target, 16)
                     require(online == self.baseline, "flap original member returned with a different identity")
@@ -359,9 +359,9 @@ def interrupt_rebuild(fleet, window, binding, bucket, obligations, bindings, aut
                         and row.get("object") == item["key"] and "version_id" in row and source_version(row["version_id"], "null")
                         and event_time(row) is not None and event_time(row) >= after]
                     for row in reversed(starts):
-                        path = "/rustfs/admin/v3/heal/" + quote(bucket, safe="") + "/" + quote(item["key"], safe="/")
+                        path = "heal/" + quote(bucket, safe="") + "/" + quote(item["key"], safe="/")
                         observed = fleet.record("flap-interrupted-task-running", Probe(binding, endpoint).admin(path,
-                            [("clientToken", row["task_id"])], b""))
+                            [("jobId", row["task_id"])], b""))
                         require(observed.get("httpStatus") == 200, "third-cycle original task lost its exact status")
                         if observed.get("response", {}).get("summary") == "running":
                             active = {"node": owner["node"], "taskId": row["task_id"], "ACK": list(identity(item))}
@@ -431,7 +431,7 @@ def run_branch(args, branch, nodes):
         fault = MemberFault(fleet, binding, target, drive, budget)
         if drive:
             fault.baseline = member_state(fleet.record("flap-original-admin-member", probe.admin(
-                "/rustfs/admin/v3/info", [], b"", method="GET")), target, 16)
+                "/rustfs/admin/v5/cluster", [("view", "DETAIL")], b"", method="GET")), target, 16)
         all_obligations, all_bindings = [], {}
         window = JournalWindow(fleet, "flapping-source-and-retry-window",
             event_targets={"rustfs::heal::manager", "rustfs::heal::task"})

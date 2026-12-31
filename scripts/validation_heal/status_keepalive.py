@@ -7,9 +7,9 @@ from urllib.parse import parse_qsl, urlsplit, quote
 import uuid
 
 try:
-    from .heal_probe import CLOCK_DOMAIN, Probe, observation_phase, require
+    from .heal_probe import CLOCK_DOMAIN, HealJobId, Probe, management_origin, observation_phase, require
 except ImportError:
-    from heal_probe import CLOCK_DOMAIN, Probe, observation_phase, require
+    from heal_probe import CLOCK_DOMAIN, HealJobId, Probe, management_origin, observation_phase, require
 
 
 MAX_STATUS_OBSERVATIONS = 1025  # One warmup plus the existing 1024-sample race budget.
@@ -20,12 +20,17 @@ class KeepAliveStatusProbe(Probe):
     def status_session(self, token, path):
         require(isinstance(token, str) and str(uuid.UUID(token)) == token,
                 'canonical status token required')
-        require(path == '/rustfs/admin/v3/heal/' + quote(self.binding['bucketPrefix'], safe=''),
+        current = isinstance(token, HealJobId)
+        prefix = 'heal/' if current else '/rustfs/admin/v3/heal/'
+        require(path == prefix + quote(self.binding['bucketPrefix'], safe=''),
                 'status session requires the original owned bucket path')
         require(getattr(self, '_status', None) is None, 'nested status session prohibited')
-        endpoint = urlsplit(self.endpoint)
+        endpoint = urlsplit(management_origin(self) if current else self.endpoint)
         connection_type = http.client.HTTPSConnection if endpoint.scheme == 'https' else http.client.HTTPConnection
-        state = dict(token=token, path=path, owner=threading.get_ident(), poisoned=False, requests=0,
+        state = dict(token=token, path=path,
+                     wirePath=f'/rustfs/admin/v5/healJobs/{token}' if current else path,
+                     wireQuery=[('view', 'EXECUTION')] if current else [('clientToken', token)],
+                     method='GET' if current else 'POST', origin=endpoint.geturl(), owner=threading.get_ident(), poisoned=False, requests=0,
                      transport='direct-http-keepalive', implicitRetriesAllowed=False,
                      foregroundDelayInjected=False, observationSchemaVersion=1,
                      sessionId=str(uuid.uuid4()), clockDomain=CLOCK_DOMAIN,
@@ -91,7 +96,7 @@ class KeepAliveStatusProbe(Probe):
         _, state = session
         require(threading.get_ident() == state['owner'] and not state['poisoned'], 'status observer unavailable')
         require(sample.get('clockDomain') == state['clockDomain'], 'status observation clock changed')
-        require(sample.get('query') == [('clientToken', state['token'])], 'status observation token changed')
+        require(sample.get('query') == state['wireQuery'] and sample.get('path') == state['wirePath'], 'status observation token changed')
         reference = sample.get('statusObservation') or {}
         require(type(reference.get('sequence')) is int
                 and reference == dict(sessionId=state['sessionId'], sequence=len(state['observations']))
@@ -104,20 +109,20 @@ class KeepAliveStatusProbe(Probe):
             return super()._open_admin(outgoing)
         connection, state = session
         target = urlsplit(outgoing.full_url)
-        endpoint = urlsplit(self.endpoint)
+        endpoint = urlsplit(state['origin'])
         require(threading.get_ident() == state['owner'], 'status session thread changed')
         require(not state['poisoned'], 'status session poisoned; no implicit retry')
         require((target.scheme, target.netloc) == (endpoint.scheme, endpoint.netloc)
-                and target.path == state['path'] and not target.fragment
-                and parse_qsl(target.query, keep_blank_values=True) == [('clientToken', state['token'])]
-                and outgoing.get_method() == 'POST' and outgoing.data == b'',
+                and target.path == state['wirePath'] and not target.fragment
+                and parse_qsl(target.query, keep_blank_values=True) == state['wireQuery']
+                and outgoing.get_method() == state['method'] and outgoing.data == (None if state['method'] == 'GET' else b''),
                 'keepalive permits only the original token status; no control mutation')
         state['requests'] += 1
         observation = self._status_observation
         try:
             opened_before = state['connectionsOpened']
             with observation_phase(observation, 'requestWrite'):
-                connection.request('POST', target.path + '?' + target.query, body=b'',
+                connection.request(state['method'], target.path + '?' + target.query, body=outgoing.data,
                                    headers=dict(outgoing.header_items()))
             if observation is not None:
                 observation['requestWriteCompleted'] = True

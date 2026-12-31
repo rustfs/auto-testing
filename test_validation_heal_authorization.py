@@ -12,7 +12,7 @@ from unittest.mock import patch
 
 from botocore.awsrequest import AWSRequest
 
-from scripts.validation_heal.authorization import DENIALS, authorization_requests, iam_exchange, validate_denial
+from scripts.validation_heal.authorization import DENIALS, RejectedIdentityChange, authorization_requests, iam_exchange, validate_denial
 from scripts.validation_heal.heal_probe import Probe
 from scripts.validation_heal.heal_signing import sign_admin_request
 from scripts.validation_heal.healthy import BASE_OPTIONS, Fleet
@@ -124,9 +124,11 @@ class AuthorizationBoundaryTest(unittest.TestCase):
         with tempfile.TemporaryDirectory() as directory:
             fleet = Fleet([], Path(directory), "manual-auth-test")
             fleet.secret_values.update({"root-access", "root-secret", "user-secret"})
-            probe = Probe(binding(), credential_pair=("root-access", "root-secret"))
-            with patch.object(probe, "_open_admin", return_value=Response(b'{"message":"user-secret root-access root-secret"}')):
+            probe = Probe({**binding(), "managementPorts": {"node1": 19001}}, credential_pair=("root-access", "root-secret"))
+            with patch("scripts.validation_v5.Admin.raw", return_value=(200, {"message": "user-secret root-access root-secret"})) as call:
                 result = iam_exchange(probe, fleet, "add-user", "rvhealowneduser", secret="user-secret")
+            self.assertEqual(call.call_args.args[:3], ("POST", "users", {"secretKey": "user-secret"}))
+            self.assertEqual(call.call_args.args[3]["userId"], "rvhealowneduser")
             self.assertIn("user-secret", result["response"])
             archive = (Path(directory) / "00001-iam-add-user.json").read_text()
             for secret in fleet.secret_values:
@@ -156,18 +158,21 @@ class PrincipalLifecycleTest(unittest.TestCase):
                         "response": {"ResponseMetadata": {"HTTPStatusCode": 403}, "Error": {"Code": "AccessDenied"}}}
             def admin(self, path, query, body, auth="signed"):
                 if self.credential_pair and self.credential_pair[0] not in users:
-                    return {"httpStatus": 403, "response": {"Code": "AccessDenied" if revocation_broken else "InvalidAccessKeyId"}}
+                    return {"httpStatus": 403 if revocation_broken else 401, "path": "/rustfs/admin/v5/healJobs",
+                            "response": {"error": {"code": 401, "status": "UNAUTHENTICATED"}}}
                 denied = self.credential_pair and self.credential_pair[0].endswith("denied")
                 if auth != "signed" or denied:
                     mode = "denied-user" if denied else auth
-                    operation = "stop" if dict(query).get("forceStop") else "status" if query else "start"
+                    operation = "stop" if dict(query).get("cancel") else "status" if query else "start"
                     negative_calls.append((mode, operation))
                     if negative_transport and (mode, operation) == ("bad-signature", "status"):
                         raise OSError("isolated transport failure")
                     status, code = DENIALS[mode]
                     return {"httpStatus": status, "response": {"Code": code}}
                 if not query:
-                    return {"httpStatus": 200, "response": {"clientToken": "allowed-token" if self.credential_pair else "root-token"}}
+                    return {"httpStatus": 200, "response": {"jobId": "allowed-token" if self.credential_pair else "root-token"}}
+                if dict(query).get("cancel"):
+                    return {"httpStatus": 200, "response": {"accepted": True, "state": "CANCELLED"}}
                 return {"httpStatus": 200, "response": {"summary": "finished"}}
             def inventory(self, *args, **kwargs):
                 return {}
@@ -175,6 +180,8 @@ class PrincipalLifecycleTest(unittest.TestCase):
             iam_calls.append((operation, user))
             if operation == "add-policy":
                 self.assertEqual(kwargs["document"], {"Version": "2012-10-17", "Statement": [{"Effect": "Allow", "Action": ["admin:Heal"]}]})
+            if failed_operation == "conflict-" + operation:
+                raise RejectedIdentityChange("already exists")
             if operation == "add-user": users.add(user)
             if operation == failed_operation: raise ValueError("injected IAM failure: " + operation)
             if operation == "remove-user": users.discard(user)
@@ -203,6 +210,13 @@ class PrincipalLifecycleTest(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "injected IAM failure"):
                 self.execute(directory, failed_operation="add-user")
             self.assertEqual([operation for operation, _ in self.last_calls], ["add-user", "remove-user"])
+
+    def test_rejected_create_does_not_transfer_ownership(self):
+        for verb, forbidden in (("add-user", "remove-user"), ("add-policy", "remove-policy"), ("attach", "detach")):
+            with self.subTest(verb=verb), tempfile.TemporaryDirectory() as directory:
+                with self.assertRaises(RejectedIdentityChange):
+                    self.execute(directory, failed_operation="conflict-" + verb)
+                self.assertNotIn(forbidden, [operation for operation, _ in self.last_calls])
 
     def test_cleanup_error_cannot_pass_and_other_cleanup_operations_continue(self):
         with tempfile.TemporaryDirectory() as directory:

@@ -14,7 +14,7 @@ from urllib.parse import quote
 import xml.etree.ElementTree as ET
 
 try:
-    from .heal_probe import Probe, compare_inventories, require
+    from .heal_probe import Probe, automatic_read, automatic_status, compare_inventories, require
     from .heal_workload import Recorder, seed, verify_seed
     from .healthy import BASE_OPTIONS, Fleet, physical_content, validate_topology
     from .fleet_node import PROCESS_FIELDS, runtime_config
@@ -31,7 +31,7 @@ try:
                              source_tasks, verified_receipt)
     from .execution_policy import require_reviewed_candidate_or_sweep
 except ImportError:
-    from heal_probe import Probe, compare_inventories, require
+    from heal_probe import Probe, automatic_read, automatic_status, compare_inventories, require
     from heal_workload import Recorder, seed, verify_seed
     from healthy import BASE_OPTIONS, Fleet, physical_content, validate_topology
     from fleet_node import PROCESS_FIELDS, runtime_config
@@ -89,9 +89,24 @@ def rejection(observed, *, admission, reason, code, http):
     require(observed.get("httpStatus") == http and not observed.get("transportError"),
             "queue rejection has a wrong status or an unknown transport result")
     value = observed.get("response")
+    if observed.get("path") == "/rustfs/admin/v5/healJobs":
+        expected = {
+            ("full", "none", "SlowDown", 503): ("UNAVAILABLE", "HEAL_QUEUE_FULL"),
+            ("dropped", "overlapping_paths", "OperationAborted", 409): ("ABORTED", "HEAL_OVERLAPPING_PATHS"),
+        }[(admission, reason, code, http)]
+        require(isinstance(value, dict) and "name" not in value and "jobId" not in value and "clientToken" not in value
+                and isinstance(value.get("error"), dict), "unconfirmed V5 queue refusal")
+        error = value["error"]
+        details = error.get("details")
+        require(error.get("code") == http and isinstance(details, list) and len(details) == 1
+                and details[0].get("domain") == "admin.rustfs.com"
+                and (error.get("status"), details[0].get("reason")) == expected,
+                "V5 refusal does not identify the scheduler decision")
+        return {"httpStatus": http, "code": expected[1], "admission": admission, "reason": reason,
+                "independentRepairCount": 0}
     if isinstance(value, str):
         value = {element.tag.rsplit("}", 1)[-1]: element.text for element in ET.fromstring(value).iter()}
-    require(isinstance(value, dict) and not value.get("clientToken")
+    require(isinstance(value, dict) and not value.get("clientToken") and not value.get("jobId")
             and (value.get("Code") or value.get("code")) == code
             and (value.get("Message") or value.get("message")) ==
                 f"heal request not admitted: admission={admission}, reason={reason}",
@@ -215,12 +230,12 @@ class Pressure:
         self.baseline = {node: fleet.record("resource-baseline", {"node": node, **fleet.remote(node, "process-metrics")})
                          for node in fleet.nodes}
 
-    def call(self, path):
+    def call(self, path, *, allow_merge=False):
         self.requests += 1
         require(self.requests <= MAX_ADMIN_REQUESTS, "pressure exceeded its pre-registered request ceiling")
         begin = time.monotonic_ns()
         observed = self.fleet.record("bounded-pressure-request", self.probe.admin(path, [],
-            json.dumps({**BASE_OPTIONS, "recursive": True}).encode()))
+            json.dumps({**BASE_OPTIONS, "recursive": True}).encode(), **({"allow_merge": True} if allow_merge else {})))
         self.fleet.record("bounded-admission-latency", {"path": path, "requestNumber": self.requests,
             "beginMonotonicNs": begin, "endMonotonicNs": time.monotonic_ns(),
             "httpStatus": observed.get("httpStatus"), "errorsIncludedInRequestCount": True})
@@ -228,13 +243,13 @@ class Pressure:
 
     def admit(self, path):
         observed = self.call(path)
-        token = (observed.get("response") or {}).get("clientToken") if isinstance(observed.get("response"), dict) else None
+        token = (observed.get("response") or {}).get("jobId") if isinstance(observed.get("response"), dict) else None
         require(observed.get("httpStatus") == 200 and isinstance(token, str) and token, "pressure request lacks an accepted token")
         self.active.append((path, token))
         return token
 
     def sample(self):
-        observed = self.fleet.record("actual-queue-sample", self.probe.admin("/rustfs/admin/v3/background-heal/status", [], b""))
+        observed = self.fleet.record("actual-queue-sample", self.probe.admin("/rustfs/admin/v5/healSummary", [("view", "DETAIL")], b"", method="GET"))
         require(observed.get("httpStatus") == 200, "pressure status failed")
         operations = queue_snapshot(observed.get("response") or {}, len(self.fleet.nodes))
         samples = {node: self.fleet.record("resource-curve", {"node": node, **self.fleet.remote(node, "process-metrics")})
@@ -288,7 +303,7 @@ def run_topology(args, topology, nodes, **unused):
             baseline = fleet.record("full-baseline", probe.inventory(bucket, unversioned_current_tags=True))
             fleet.record("ACK-full-manifest", {"bucket": bucket, "expected": expected, **verify_seed(expected, baseline)})
             scopes.append({"bucket": bucket, "expected": expected, "baseline": baseline,
-                "path": "/rustfs/admin/v3/heal/" + quote(bucket, safe="") + "/objects/"})
+                "path": "heal/" + quote(bucket, safe="") + "/objects/"})
         durable_bucket = prefix + "-durable"
         durable_recorder = Recorder(probe, directory / "durable-fixture")
         durable_expected = seed(durable_recorder, durable_bucket, "DB", 4, [SIZE])
@@ -337,9 +352,11 @@ def run_topology(args, topology, nodes, **unused):
             require(running.get("summary") == "running" and time.monotonic() < deadline,
                     "NOT_OBSERVED: no partial running task for queue pressure")
             time.sleep(0.05)
-        merged = pressure.call(first["path"])
-        require(merged.get("httpStatus") == 200 and merged.get("response", {}).get("clientToken") == first["token"],
-                "duplicate admission created another task instead of merging its original token")
+        merged = pressure.call(first["path"], allow_merge=True)
+        receipt = merged.get("response") or {}
+        require(merged.get("httpStatus") == 200 and receipt.get("jobId") and receipt["jobId"] != first["token"]
+                and receipt.get("taskIdDigest") == first["token"].digest,
+                "independent V5 admissions did not merge onto the same scheduler task")
         dropped = rejection(pressure.call(first["path"] + "0001.bin"), admission="dropped",
                             reason="overlapping_paths", code="OperationAborted", http=409)
         require(active_window(status(probe, fleet, first["path"], first["token"], "after-merge-and-drop"), COUNTS[0]),
@@ -347,7 +364,7 @@ def run_topology(args, topology, nodes, **unused):
         for scope in scopes[1:3]:
             scope["admittedMonotonicNs"] = time.monotonic_ns()
             scope["token"] = pressure.admit(scope["path"])
-        require(len({scope["token"] for scope in scopes[:3]}) == 3, "independent buckets reused a task identity")
+        require(len({scope["token"].digest for scope in scopes[:3]}) == 3, "independent buckets reused a task identity")
         rejected = rejection(pressure.call(scopes[3]["path"]), admission="full", reason="none", code="SlowDown", http=503)
         require(pressure.sample()["queueLength"] == CAPACITY, "NOT_OBSERVED: Full was not witnessed with the actual two-slot queue")
         earliest_ms, ack_start = int(time.time() * 1000) - 5000, datetime.now(timezone.utc)
@@ -384,8 +401,8 @@ def run_topology(args, topology, nodes, **unused):
             if "token" not in scopes[3] and operations["queueLength"] < CAPACITY:
                 retry = pressure.call(scopes[3]["path"])
                 if retry.get("httpStatus") == 200:
-                    token = retry.get("response", {}).get("clientToken")
-                    require(isinstance(token, str) and token and token not in {scope["token"] for scope in scopes[:3]},
+                    token = retry.get("response", {}).get("jobId")
+                    require(isinstance(token, str) and token and token.digest not in {scope["token"].digest for scope in scopes[:3]},
                             "previously Full bucket lost its independent admitted token")
                     scopes[3].update(token=token, admittedMonotonicNs=time.monotonic_ns())
                     active.append((scopes[3]["path"], token))
@@ -404,8 +421,10 @@ def run_topology(args, topology, nodes, **unused):
                 if key in proofs: continue
                 for task in source_tasks(events, obligation, bindings[key], rejoin_time):
                     endpoint = "node" + str(nodes.index(task["node"]) + 1)
-                    path = "/rustfs/admin/v3/heal/" + quote(durable_bucket, safe="") + "/" + quote(obligation["key"], safe="/")
-                    current = status(Probe(binding, endpoint), fleet, path, task["taskId"], "MRF-exact-ACK-completion")
+                    sample = fleet.record("MRF-exact-ACK-completion", automatic_read(
+                        Probe(binding, endpoint), task["taskId"], durable_bucket, obligation["key"]))
+                    require(sample.get("httpStatus") == 200, "automatic MRF receipt was not available")
+                    current = automatic_status(sample["response"], task["taskId"], durable_bucket, obligation["key"])
                     proofs[key] = {"task": task, "receipt": verified_receipt(current, obligation, bindings[key])}
                     break
             if len(completed) == len(scopes) and len(proofs) == len(obligations):
@@ -462,7 +481,7 @@ def run_topology(args, topology, nodes, **unused):
     finally:
         for path, token in active:
             try:
-                fleet.record("stop-unresolved-owned-task", probe.admin(path, [("clientToken", token), ("forceStop", "true")], b""))
+                fleet.record("stop-unresolved-owned-task", probe.admin(path, [("jobId", token), ("cancel", "true")], b""))
             except Exception as exc:
                 fleet.record("stop-error", {"error": str(exc)})
         result["cleanup"] = "PASS" if fleet.cleanup() else "FAIL"

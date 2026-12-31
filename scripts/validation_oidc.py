@@ -107,7 +107,7 @@ def realm_fixture(state: dict) -> dict:
     return fixture
 
 
-CALLBACK = "/rustfs/admin/v3/oidc/callback/default"
+CALLBACK = "/rustfs/admin/auth/v5/oidc/callback/default"
 STATE_COOKIE = "rustfs_oidc_state"
 
 
@@ -160,7 +160,7 @@ def browser_login(state: dict, endpoint: str) -> None:
                 raise RuntimeError(f"expected HTTP {status}, received {response.status}")
             return response.headers, response.read(2 * 1024 * 1024)
 
-    headers, _ = visit(origin + "/rustfs/admin/v3/oidc/authorize/default", 302)
+    headers, _ = visit(origin + "/rustfs/admin/auth/v5/oidc/authorize/default", 302)
     authorize = headers.get("Location", "")
     query = parse.parse_qs(parse.urlsplit(authorize).query)
     states = query.get("state", [])
@@ -322,7 +322,10 @@ def test(directory: Path, endpoint: str) -> None:
             aws(endpoint, root, "create-bucket", "--bucket", bucket)
             created.append(bucket)
             aws(endpoint, root, "put-object", "--bucket", bucket, "--key", "object.bin", "--body", str(source))
-        browser_login(state, endpoint)
+        management = state["callback"].removesuffix(CALLBACK)
+        if not management or management == endpoint.rstrip("/") or state["callback"] != management + CALLBACK:
+            raise RuntimeError("OIDC needs the dedicated V5 management origin")
+        browser_login(state, management)
         observations["checks"]["browser_state_cookie_set_and_cleared"] = True
         encoded, claims = token(state, "rustfs-validation", "client_secret")
         observations["identity"] = claims

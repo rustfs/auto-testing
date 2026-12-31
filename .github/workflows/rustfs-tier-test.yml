@@ -198,6 +198,9 @@ jobs:
           printf 'path=%s\n' "${RC_BIN}" >> "${GITHUB_OUTPUT}"
           echo "RustFS CLI ready: ${RC_VERSION} (${ACTUAL_RC_SHA256})"
 
+      - name: Prepare V5 request signing
+        run: bash scripts/prepare_validation_signer.sh
+
       - name: Show environment
         run: |
           uname -a

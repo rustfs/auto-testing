@@ -18,8 +18,8 @@ secret=$(openssl rand -hex 24)
 bucket="degraded-capacity"
 source_node=node1
 fault_node=node2
-storage_path=/rustfs/admin/v3/storageinfo
-usage_path=/rustfs/admin/v3/datausageinfo
+storage_path=/rustfs/admin/v5/storage?view=DETAIL
+usage_path=/rustfs/admin/v5/dataUsage?view=DETAIL
 nodes=(node1 node2 node3 node4)
 drives=(/data/rustfs{0..3})
 printf 'Evidence directory: %s\n' "$lab"
@@ -35,6 +35,8 @@ for node in "${nodes[@]}"; do
       RUSTFS_VOLUMES: "http://node{1...4}:9000/data/rustfs{0...3}"
       RUSTFS_ADDRESS: ":9000"
       RUSTFS_CONSOLE_ENABLE: "false"
+      RUSTFS_CONSOLE_ADDRESS: ":9001"
+      RUSTFS_ADMIN_LEGACY_ON_S3: "false"
       RUSTFS_STARTUP_TOPOLOGY_WAIT_MODE: "orchestrated"
       RUSTFS_STORAGE_CLASS_STANDARD: "EC:4"
       RUSTFS_UNSAFE_BYPASS_DISK_CHECK: "true"
@@ -51,6 +53,7 @@ for node in "${nodes[@]}"; do
       all_proxy: ""
     ports:
       - "127.0.0.1::9000"
+      - "127.0.0.1::9001"
     volumes:
 YAML
   for drive in "${drives[@]}"; do
@@ -107,7 +110,7 @@ ready() {
 
 inventory_matches() {
   local phase=$1
-  signed "$endpoint$storage_path" -o "$lab/$phase-storage.json" &&
+  signed "$management$storage_path" -o "$lab/$phase-storage.json" &&
     jq -e --arg peer "$fault_node:9000" --arg phase "$phase" '
       def live: .capacityObservationSource == "live_probe" and .totalspace > 0;
       def faulted: .endpoint | contains($peer);
@@ -132,9 +135,10 @@ for node in "${nodes[@]}"; do
 done
 
 endpoint="http://$(dc port "$source_node" 9000)"
+management="http://$(dc port "$source_node" 9001)"
 signed -X PUT "$endpoint/$bucket" -o /dev/null
 wait_for 'all 16 live drive observations' 60 inventory_matches healthy
-signed "$endpoint$usage_path" -o "$lab/healthy-usage.json"
+signed "$management$usage_path" -o "$lab/healthy-usage.json"
 baseline=$(jq -er '.total_capacity | numbers | select(. > 0)' "$lab/healthy-usage.json") ||
   fail "Healthy data usage response did not report a positive usable total"
 
@@ -147,7 +151,7 @@ status=$(signed -T "$lab/payload" -o /dev/null -w '%{http_code}' "$endpoint/$buc
 [[ "$status" == 200 ]] || fail "Degraded PutObject returned HTTP $status"
 signed "$endpoint/$bucket/object" -o "$lab/degraded-readback"
 cmp "$lab/payload" "$lab/degraded-readback"
-signed "$endpoint$usage_path" -o "$lab/degraded-usage.json"
+signed "$management$usage_path" -o "$lab/degraded-usage.json"
 
 # Compare totals first so an unfixed server fails on the symptom itself.
 degraded=$(jq -er '.total_capacity | numbers' "$lab/degraded-usage.json")
@@ -162,7 +166,7 @@ dc start "$fault_node"
 rejoined_endpoint="http://$(dc port "$fault_node" 9000)"
 wait_for "$fault_node readiness after restart" 120 ready "$rejoined_endpoint"
 wait_for 'all 16 live drive observations after restart' 60 inventory_matches rejoined
-signed "$endpoint$usage_path" -o "$lab/rejoined-usage.json"
+signed "$management$usage_path" -o "$lab/rejoined-usage.json"
 jq -e --argjson total "$baseline" '
   .total_capacity == $total and
   .total_capacity_status == "live" and .used_free_capacity_status == "live"

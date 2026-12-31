@@ -110,6 +110,9 @@ jobs:
           persist-credentials: false
 
 
+      - name: Prepare V5 request signing
+        run: bash scripts/prepare_validation_signer.sh
+
       - name: Show environment
         run: |
           uname -a

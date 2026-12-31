@@ -449,7 +449,7 @@ def run_branch(args, topology, nodes, branch):
         result.update(verdict='FAIL', failure={'type': type(exc).__name__, 'message': str(exc)})
     finally:
         for path, token in active:
-            try: fleet.record('C10-stop-unresolved-task', probe.admin(path, [('clientToken', token), ('forceStop', 'true')], b''))
+            try: fleet.record('C10-stop-unresolved-task', probe.admin(path, [('jobId', token), ('cancel', 'true')], b''))
             except Exception as exc: fleet.record('C10-stop-error', {'error': str(exc)})
         if pending_mutation is not None:
             try: fleet.stop()

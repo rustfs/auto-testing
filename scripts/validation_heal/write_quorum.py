@@ -313,10 +313,10 @@ def run_branch(args, topology, nodes, branch):
         recovered = run_task(probe, fleet, {"bucket": bucket, "key": selected["key"]}, 2, active,
                              status_endpoints=tuple(binding["endpoints"])[1:], admissions=admissions)
         if coordination_rejected:
-            require(len(admissions) == 1 and admissions[0]["clientToken"],
+            require(len(admissions) == 1 and admissions[0]["jobId"],
                     "recovered quorum repair lacks its first admitted task identity")
         else:
-            require(len(admissions) == 2 and admissions[-1]["clientToken"] != admissions[-2]["clientToken"],
+            require(len(admissions) == 2 and admissions[-1]["jobId"] != admissions[-2]["jobId"],
                     "recovered quorum repair reused the negative-window task identity")
         result["recoveryResponsibility"] = validate_version_receipts(recovered, bucket, [selected], 2,
             required_repairs={(selected["key"], "null")})
@@ -340,7 +340,7 @@ def run_branch(args, topology, nodes, branch):
         result.update(verdict="FAIL", failure={"type": type(exc).__name__, "message": str(exc)})
     finally:
         for path, token in active:
-            try: fleet.record("stop-unresolved", probe.admin(path, [("clientToken", token), ("forceStop", "true")], b""))
+            try: fleet.record("stop-unresolved", probe.admin(path, [("jobId", token), ("cancel", "true")], b""))
             except Exception as exc: fleet.record("stop-unresolved-error", {"error": str(exc)})
         # An unknown unique PUT is resolved even if a later assertion failed.
         # Recovery cannot convert that original failed branch to PASS.

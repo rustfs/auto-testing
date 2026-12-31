@@ -105,7 +105,7 @@ def foreground(recorder,ledger,plan,probe,fleet,path,token,reference,branch,targ
 def terminal(probe,fleet,path,token,reference):
     deadline=time.monotonic()+180
     while True:
-        value=fleet.record('G04-terminal-status',probe.admin(path,[('clientToken',token)],b''))
+        value=fleet.record('G04-terminal-status',probe.admin(path,[('jobId',token)],b''))
         require(value.get('httpStatus')==200 and isinstance(value.get('response'),dict)
                 and canonical(value['response'].get('settings'))==canonical(reference['effective']),
                 'G04 original terminal status or settings disappeared')
@@ -216,9 +216,9 @@ def run_branch(args,topology,nodes,branch):
         fleet.start();io_cap(fleet,CASE,branch,True,nodes=[nodes[0]])
         require(physical_content(damaged)==physical_content(fleet.snapshot('attribution-before-START')),
                 'G04 metadata changed before original manual admission')
-        path='/rustfs/admin/v3/heal/'+quote(bucket,safe='')
+        path='heal/'+quote(bucket,safe='')
         start=fleet.record('original-Admin-start',probe.admin(path,[],json.dumps(reference['requested']).encode()))
-        token=start.get('response',{}).get('clientToken') if isinstance(start.get('response'),dict) else None
+        token=start.get('response',{}).get('jobId') if isinstance(start.get('response'),dict) else None
         require(start.get('httpStatus')==200 and isinstance(token,str) and str(uuid.UUID(token))==token,
                 'G04 admission lacks one original canonical token')
         partial(probe,fleet,path,token,reference,before,targets,bucket)

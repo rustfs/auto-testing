@@ -36,9 +36,10 @@ import secrets
 import sys
 import time
 import urllib.parse
+from uuid import uuid4
 import xml.etree.ElementTree as ET
 
-ADMIN_PREFIX = "/rustfs/admin/v3"
+ADMIN_PREFIX = "/rustfs/admin/v5"
 REGION = "us-east-1"
 SERVICE = "s3"
 UNSIGNED_PAYLOAD = "UNSIGNED-PAYLOAD"
@@ -115,14 +116,14 @@ def _canonical_query(query):
 
 
 def sign(method, host, path, query, headers, access_key, secret_key, now):
-    """Header-signed SigV4 with an unsigned payload: the complete request headers, lower-cased."""
+    """Header-signed SigV4 with the supplied payload hash or the S3 unsigned payload marker."""
     amz_date = now.strftime("%Y%m%dT%H%M%SZ")
     date_stamp = now.strftime("%Y%m%d")
     signed = {"host": host, "x-amz-content-sha256": UNSIGNED_PAYLOAD, "x-amz-date": amz_date}
     signed.update({name.lower(): value for name, value in (headers or {}).items()})
     names = ";".join(sorted(signed))
     canonical = "\n".join([method, _uri_encode(path, False), _canonical_query(query),
-                           "".join(f"{name}:{' '.join(signed[name].split())}\n" for name in sorted(signed)), names, UNSIGNED_PAYLOAD])
+                           "".join(f"{name}:{' '.join(signed[name].split())}\n" for name in sorted(signed)), names, signed["x-amz-content-sha256"]])
     scope = f"{date_stamp}/{REGION}/{SERVICE}/aws4_request"
     to_sign = "\n".join(["AWS4-HMAC-SHA256", amz_date, scope, sha256_hex(canonical.encode())])
     key = _hmac(_hmac(_hmac(_hmac(f"AWS4{secret_key}".encode(), date_stamp), REGION), SERVICE), "aws4_request")
@@ -164,8 +165,10 @@ class Client:
 
     def admin(self, method, subpath, query="", payload=None):
         body = json.dumps(payload).encode() if payload is not None else None
-        headers = {"content-type": "application/json"} if body is not None else None
-        status, _, raw = self.request(method, f"{ADMIN_PREFIX}/{subpath}", query, body, headers)
+        headers = {"x-amz-content-sha256": hashlib.sha256(body or b"").hexdigest()}
+        if body is not None:
+            headers["content-type"] = "application/json"
+        status, _, raw = self.management.request(method, f"{ADMIN_PREFIX}/{subpath}", query, body, headers)
         try:
             return status, json.loads(raw) if raw else None
         except ValueError:
@@ -289,7 +292,7 @@ def put_bucket_encryption(c, bucket, algorithm, kms_key_id=None):
     payload = ('<ServerSideEncryptionConfiguration xmlns="http://s3.amazonaws.com/doc/2006-03-01/"><Rule>'
                f"<ApplyServerSideEncryptionByDefault><SSEAlgorithm>{algorithm}</SSEAlgorithm>{key_xml}"
                "</ApplyServerSideEncryptionByDefault></Rule></ServerSideEncryptionConfiguration>").encode()
-    return c.request("PUT", f"/{bucket}", query="encryption=", body=payload, headers={"content-type": "application/xml"})
+    return c.request("PUT", f"/{bucket}", query="encryption=", body=payload, headers={"content-type": "application/xml", "content-md5": base64.b64encode(hashlib.md5(payload).digest()).decode("ascii")})
 
 
 def get_bucket_encryption(c, bucket):
@@ -308,12 +311,16 @@ def delete_bucket_encryption(c, bucket):
 
 def ensure_kms_key(c, name):
     """The named KMS key exists afterwards, or the case cannot start."""
-    quoted = urllib.parse.quote(name, safe="")
-    if c.admin("GET", f"kms/keys/{quoted}")[0] == 200:
-        return
-    created, response = c.admin("POST", "kms/keys", payload={"tags": {"name": name}})
-    if c.admin("GET", f"kms/keys/{quoted}")[0] != 200:
-        raise CaseFailed(f"KMS key {name} could not be created: HTTP {created} {str(response)[:200]}")
+    resource = f"kmsKeys/{name}"
+    status, row = c.admin("GET", resource)
+    if status == 404:
+        created, _ = c.admin("POST", "kmsKeys", query=f"requestId={uuid4()}",
+                             payload={"tags": [{"key": "name", "value": name}]})
+        if created not in (200, 201, 409):
+            raise CaseFailed(f"Could not create {resource}: HTTP {created}")
+        status, row = c.admin("GET", resource)
+    if status != 200 or not isinstance(row, dict) or row.get("name") != resource or not row.get("etag"):
+        raise CaseFailed(f"Could not confirm {resource}: HTTP {status}")
 
 
 # ---------------------------------------------------------------------------
@@ -653,9 +660,9 @@ def kms_601(c):
 
 def kms_602(c):
     bucket = c.bucket()
-    status, body = c.client.admin("GET", "kms/status")
-    c.check(status == 200 and c.default_key in json.dumps(body),
-            f"KMS status does not report the default key {c.default_key}: HTTP {status} {str(body)[:200]}")
+    status, body = c.client.admin("GET", "kms")
+    c.check(status == 200 and body.get("defaultKey") == c.default_key,
+            f"KMS does not report the expected default key: HTTP {status}")
     with c.row("no-key-id"):
         c.roundtrip(bucket, "default", plain("kms-602 default", SIZE), sse_kms(), None, projection_kms(c.default_key), "SSE-KMS")
     # KEY_1 differs from the default key, so a response naming the wrong key cannot pass.
@@ -844,6 +851,7 @@ def main(argv=None):
     parser.add_argument("--case", choices=sorted(CASES), help="the case to run")
     parser.add_argument("--kms-default-key", default="", help="the KMS default key id of the server; required by KMS-6xx")
     parser.add_argument("--list", action="store_true", help="print the case ids and names, then exit")
+    parser.add_argument("--management-endpoint", default=os.getenv("RUSTFS_V5_ENDPOINT"))
     args = parser.parse_args(argv)
     if args.list:
         for case_id, (name, _, _) in CASES.items():
@@ -859,6 +867,12 @@ def main(argv=None):
         parser.error("RUSTFS_ACCESS_KEY and RUSTFS_SECRET_KEY must be set")
     try:
         client = Client(args.endpoint, access_key, secret_key)
+        if needs_kms:
+            if not args.management_endpoint:
+                parser.error(f"{args.case} requires --management-endpoint")
+            client.management = Client(args.management_endpoint, access_key, secret_key)
+            if client.netloc == client.management.netloc or (client.scheme == "https" and client.management.scheme != "https"):
+                parser.error("KMS requires a separate management listener without a TLS downgrade")
     except ValueError as err:
         parser.error(str(err))
     failures, evaluated = run_case(client, args.case, args.kms_default_key)

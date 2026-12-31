@@ -22,18 +22,16 @@ test.describe("Bucket management", { tag: ["@console", "@environment:local"] }, 
       await expect(uploadButton).toBeVisible();
       await uploadButton.click();
 
-      await consolePage.locator('input[type="file"]').first().setInputFiles(tmpFile);
-      const uploadDialog = consolePage.getByRole("dialog");
-      if (await uploadDialog.isVisible()) {
-        const startButton = uploadDialog.getByRole("button", { name: /upload|start|confirm|submit/i }).last();
-        if (await startButton.isVisible()) {
-          await startButton.click();
-        }
-      }
+      const uploadDialog = consolePage.getByRole("dialog", { name: "Upload File" });
+      await uploadDialog.locator('input[name="upload-files"]').setInputFiles(tmpFile);
+      await uploadDialog.getByRole("button", { name: "Start Upload" }).click();
 
-      await expect(consolePage.getByText(objectFileName, { exact: false }).first()).toBeVisible({
-        timeout: 30_000,
-      });
+      // A queued file can appear before the server accepts it.
+      const tasks = consolePage.getByRole("dialog", { name: "Task Management" });
+      await expect(tasks).toContainText(objectFileName);
+      await expect(tasks).toContainText(/Upload\s*·\s*Success/, { timeout: 30_000 });
+      await bucketsPage.openBucket(bucketName);
+      await expect(consolePage.getByRole("row").filter({ hasText: objectFileName })).toBeVisible();
     } finally {
       fs.rmSync(tmpFile, { force: true });
     }
@@ -92,28 +90,32 @@ test.describe("Bucket management", { tag: ["@console", "@environment:local"] }, 
     await policyInput.fill(policyText);
 
     // Intercept only this bucket's policy after the editor has loaded.
-    const saves = new Set<string>();
+    let saves = 0;
     await consolePage.route(
-      (url) => url.pathname.replace(/\/$/, "") === `/${bucketName}` && url.searchParams.has("policy"),
+      (url) =>
+        url.pathname === `/rustfs/admin/v5/buckets/${bucketName}/settings` && url.searchParams.get("updateMask") === "policy",
       async (route) => {
         const request = route.request();
-        if (request.method() !== "PUT") return route.fallback();
-        // A 500 can trigger several SDK attempts for one Save click.
-        const invocation = request.headers()["amz-sdk-invocation-id"];
-        expect(invocation).toBeTruthy();
-        expect(request.postData()).toBe(policyText);
-        saves.add(invocation);
+        if (request.method() !== "PATCH") return route.fallback();
+        expect(request.postDataJSON()).toMatchObject({
+          name: `buckets/${bucketName}/settings`,
+          etag: expect.stringMatching(/\S/),
+          policy: JSON.parse(policyText),
+        });
+        expect(request.postData()).toContain(policyText);
+        saves++;
         await route.fulfill({
           status: 500,
-          contentType: "application/xml",
-          body: "<Error><Message>forced policy save failure</Message></Error>",
+          json: { error: { code: 500, status: "INTERNAL", message: "forced policy save failure" } },
         });
       },
     );
-    await dialog.getByRole("button", { name: /save policy/i }).click();
+    const save = dialog.getByRole("button", { name: /save policy/i });
+    await save.click();
 
-    await expect(consolePage.locator("body")).toContainText(/forced policy save failure|edit failed/i);
-    expect(saves.size).toBe(1);
+    await expect(dialog.getByRole("alert")).toHaveText("Unable to load this setting. Refresh before making changes.");
+    expect(saves).toBe(1);
+    await expect(save).toBeDisabled();
     await expect(dialog).toBeVisible();
     await expect(policyInput).toHaveValue(policyText);
   });

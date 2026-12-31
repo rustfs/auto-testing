@@ -26,6 +26,8 @@ from __future__ import annotations
 import argparse
 import base64
 from dataclasses import dataclass
+from types import SimpleNamespace
+from uuid import uuid4
 import hashlib
 import json
 import os
@@ -39,6 +41,8 @@ _ROOT = Path(__file__).resolve().parent.parent
 if str(_ROOT) not in sys.path:
     sys.path.insert(0, str(_ROOT))
 
+from scripts.validation_v5 import Admin, management_origin, origin
+from scripts.validation_replication.site_v5 import SiteReplication
 from scripts.lib.s3_sigv4 import (
     CaseFailed,
     Response,
@@ -94,14 +98,14 @@ class HttpEnterpriseTelemetryHook:
         return int(data["bytes"])
 
     def trigger_action(self, action: str, params: Mapping[str, Any] | None = None) -> dict[str, Any]:
-        target = self.client
-        if target is None:
-            raise CaseFailed("no client configured for trigger_action")
-        resp = target.request(
-            "POST",
-            f"/rustfs/admin/v3/test-action/{action}",
-            headers={"Content-Type": "application/json"},
-            body=json.dumps(dict(params or {})).encode(),
+        # These actions belong to the isolated fixture controller. They are
+        # not storage administration methods and must not receive root keys.
+        if not self.collector_url:
+            raise CaseFailed("enterprise actions require --collector-url")
+        controller = SigV4Client(self.collector_url, "fixture", "fixture", timeout=30)
+        resp = controller.request(
+            "POST", f"/collector/actions/{urllib.parse.quote(action, safe='')}", sign=False,
+            headers={"Content-Type": "application/json"}, body=json.dumps(dict(params or {})).encode(),
         )
         require_status(resp, (200, 202, 204), f"trigger_action {action}")
         return resp.json() if resp.body else {}
@@ -114,6 +118,8 @@ class EnterpriseContext:
     site2_client: SigV4Client
     generic_s3_client: SigV4Client
     telemetry: EnterpriseTelemetryHook
+    admin_endpoint: str | None = None
+    site2_admin_endpoint: str | None = None
     flat_object_count: int = 120
     flat_list_budget_s: float = 10.0
     bulk_delete_count: int = 1000
@@ -126,16 +132,27 @@ class EnterpriseContext:
 # ---------------------------------------------------------------------------
 
 
-def _set_quota_v2(client: SigV4Client, bucket: str, limit: int) -> None:
-    body = json.dumps({"quota": limit, "quotatype": "hard", "reservation_protocol": 2}).encode()
-    require_status(
-        client.request(
-            "PUT", "/rustfs/admin/v3/set-bucket-quota", query={"bucket": bucket},
-            headers={"Content-Type": "application/json"}, body=body,
-        ),
-        (200, 204),
-        f"set Quota v2 to {limit} bytes",
-    )
+def _admin(ctx: EnterpriseContext) -> Admin:
+    client = ctx.client
+    endpoint = ctx.admin_endpoint or management_origin(client.endpoint, 9001)
+    if origin(endpoint).netloc == origin(client.endpoint).netloc:
+        raise CaseFailed("expected a separate management endpoint")
+    return Admin(endpoint, client.access_key, client.secret_key, client.region, client.timeout, client.session_token)
+
+
+def _set_quota_v2(ctx: EnterpriseContext, bucket: str, limit: int) -> None:
+    admin = _admin(ctx)
+    name = f"buckets/{bucket}/quota"
+    status, current = admin.raw("GET", name)
+    if status != 200 or current.get("name") != name or not current.get("etag"):
+        raise CaseFailed("missing bucket quota revision")
+    status, saved = admin.raw("PATCH", name, {
+        "name": name, "etag": current["etag"], "limitBytes": str(limit), "reservationProtocol": 2,
+    }, {"updateMask": "limitBytes,reservationProtocol", "requestId": str(uuid4())})
+    if (status != 200 or saved.get("name") != name or saved.get("mode") != "HARD"
+            or saved.get("reservationProtocol") != 2 or saved.get("limitBytes") != str(limit)
+            or saved.get("reloadState") != "COMPLETE"):
+        raise CaseFailed(f"quota v2 change was not confirmed for {bucket}")
 
 
 def _require_quota_error(response: Response, label: str) -> None:
@@ -149,7 +166,7 @@ def _check_quota_interruption(ctx: EnterpriseContext, phase: str) -> None:
     client, peer = ctx.client, ctx.peer_client
     bucket = unique_bucket("stor138-int")
     require_status(client.request("PUT", f"/{bucket}"), (200, 204), "CreateBucket for interrupted PUT")
-    _set_quota_v2(client, bucket, 32768)
+    _set_quota_v2(ctx, bucket, 32768)
     seed = b"R" * 8192
     require_status(client.request("PUT", f"/{bucket}/retained.bin", body=seed), 200, "seed 8 KiB")
 
@@ -194,7 +211,7 @@ def _check_quota_rejoin(ctx: EnterpriseContext) -> None:
     bucket = unique_bucket("stor138-return")
     require_status(client.request("PUT", f"/{bucket}"), (200, 204), "CreateBucket for node rejoin")
     limit = 128 * 1024
-    _set_quota_v2(client, bucket, limit)
+    _set_quota_v2(ctx, bucket, limit)
 
     # Use three distinct quota shards. The last PUT changes the allocator while the peer is away.
     first = "exp/4096/00000000.bin"
@@ -247,7 +264,7 @@ def case_stor_138(ctx: EnterpriseContext) -> dict[str, Any]:
     bucket = unique_bucket("stor138")
     require_status(client.request("PUT", f"/{bucket}"), (200, 204), "CreateBucket stor138")
 
-    _set_quota_v2(client, bucket, 8192)
+    _set_quota_v2(ctx, bucket, 8192)
 
     # 1. Cross-node quota reload (#8728, #9271): peer node enforces 8 KiB immediately.
     over_peer = peer.request("PUT", f"/{bucket}/too-big-peer.bin", body=b"X" * 9000)
@@ -565,29 +582,26 @@ def case_evt_109(ctx: EnterpriseContext) -> dict[str, Any]:
 
 
 def case_evt_110(ctx: EnterpriseContext) -> dict[str, Any]:
-    """EVT-110: Unreachable notification target is quarantined without poisoning Admin API and supports bare DELETE (#9545)."""
-    client = ctx.client
-    require_status(
-        client.request(
-            "PUT",
-            "/rustfs/admin/v3/notification/targets/bad-target",
-            headers={"Content-Type": "application/json"},
-            body=json.dumps({"endpoint": "http://127.0.0.1:1/unreachable"}).encode(),
-        ),
-        (200, 201, 204),
-        "register unreachable target",
-    )
-    t0 = time.monotonic()
-    info = client.request("GET", "/rustfs/admin/v3/info")
-    elapsed = time.monotonic() - t0
-    require_status(info, 200, "Admin API healthy despite unreachable notification target")
-    if elapsed > 2.0:
-        raise CaseFailed(f"Admin API poisoned/delayed by unreachable target ({elapsed:.2f}s)")
-
-    # Bare DELETE of the bad target must succeed cleanly.
-    del_t = client.request("DELETE", "/rustfs/admin/v3/notification/targets/bad-target")
-    require_status(del_t, (200, 204), "bare DELETE unreachable notification target")
-    return {"admin_elapsed_ms": round(elapsed * 1000.0, 2), "delete_status": del_t.status}
+    """EVT-110: an unreachable target must not delay the cluster read or prevent removal (#9545)."""
+    admin = _admin(ctx)
+    target = "webhook:bad-target"
+    name = f"notificationTargets/{target}"
+    status, row = admin.raw("POST", "notificationTargets", {
+        "kind": "webhook", "settings": {"endpoint": "http://127.0.0.1:1/unreachable"},
+    }, {"targetId": target, "requestId": str(uuid4())})
+    if status != 200 or row.get("name") != name or not row.get("etag") or row.get("enabled") is not True:
+        raise CaseFailed("unreachable target was not registered")
+    try:
+        t0 = time.monotonic()
+        status, info = admin.raw("GET", "cluster")
+        elapsed = time.monotonic() - t0
+        if status != 200 or not info.get("deploymentId") or elapsed > 2.0:
+            raise CaseFailed(f"Admin API poisoned/delayed by unreachable target ({elapsed:.2f}s)")
+    finally:
+        status, _ = admin.raw("DELETE", name, query={"etag": row["etag"], "requestId": str(uuid4())})
+        if status != 200:
+            raise CaseFailed(f"failed to remove unreachable notification target: HTTP {status}")
+    return {"admin_elapsed_ms": round(elapsed * 1000.0, 2), "delete_status": status}
 
 
 def case_evt_111(ctx: EnterpriseContext) -> dict[str, Any]:
@@ -740,7 +754,7 @@ def case_site_108(ctx: EnterpriseContext) -> dict[str, Any]:
 
 
 def case_site_109(ctx: EnterpriseContext) -> dict[str, Any]:
-    """SITE-109: Unreachable peer does not block site remove-all; healthy pair propagates secret & tag updates (#6851)."""
+    """SITE-109: A healthy pair propagates tags and confirms the durable two-site removal (#6851)."""
     # 1. Secret rotation + object tag propagation between healthy sites.
     bucket = unique_bucket("site109")
     require_status(ctx.client.request("PUT", f"/{bucket}"), (200, 204), "CreateBucket site109")
@@ -752,13 +766,29 @@ def case_site_109(ctx: EnterpriseContext) -> dict[str, Any]:
     if "core" not in s2_tags.text():
         raise CaseFailed(f"object tag did not propagate to Site 2: {s2_tags.text()[:160]}")
 
-    # 2. Unreachable peer does not hang remove-all in pending_remove.
-    rem = ctx.client.request("POST", "/rustfs/admin/v3/site-replication/remove", query={"all": "true", "ignoreOffline": "true"})
-    require_status(rem, 200, "site-replication remove-all with unreachable peer")
-    body = rem.json()
-    if body.get("status") == "pending_remove":
-        raise CaseFailed(f"site-replication remove-all wedged in pending_remove: {body}")
-    return {"bucket": bucket, "remove_status": body.get("status")}
+    # V5 requires both original participants and the confirmation from the
+    # exact preview. Never retire an unreachable peer implicitly.
+    admin = _admin(ctx)
+    owner = SimpleNamespace(id="primary", endpoint=ctx.client.endpoint,
+                            admin_endpoint=ctx.admin_endpoint or management_origin(ctx.client.endpoint, 9001))
+    peer = SimpleNamespace(id="site2", endpoint=ctx.site2_client.endpoint,
+                           admin_endpoint=ctx.site2_admin_endpoint or management_origin(ctx.site2_client.endpoint, 19001))
+
+    def request(site, method, resource, query="", payload=None):
+        if site is not owner:
+            raise CaseFailed("unexpected site removal coordinator")
+        status, body = admin.raw(method, resource, payload, query)
+        return status, {}, json.dumps(body).encode()
+
+    api = SiteReplication(request, owner, peer)
+    try:
+        api.remove()
+        final = api.info(owner)
+    except AssertionError as error:
+        raise CaseFailed("site removal did not complete") from error
+    if final["enabled"] or final["sites"] or final["pendingOperation"]:
+        raise CaseFailed("site replication removal is still pending")
+    return {"bucket": bucket, "remove_status": "removed"}
 
 
 def case_rep_112(ctx: EnterpriseContext) -> dict[str, Any]:
@@ -820,6 +850,8 @@ CASES = {
 
 
 def _extra_args(parser: argparse.ArgumentParser) -> None:
+    parser.add_argument("--admin-endpoint", default=os.environ.get("RUSTFS_V5_ENDPOINT"))
+    parser.add_argument("--site2-admin-endpoint", default=os.environ.get("RUSTFS_SITE2_ADMIN_ENDPOINT"))
     parser.add_argument("--peer-endpoint", default=os.environ.get("RUSTFS_PEER_ENDPOINT"))
     parser.add_argument("--site2-endpoint", default=os.environ.get("RUSTFS_SITE2_ENDPOINT"))
     parser.add_argument("--generic-s3-endpoint", default=os.environ.get("RUSTFS_GENERIC_S3_ENDPOINT"))
@@ -843,6 +875,8 @@ def _build_ctx(args: argparse.Namespace, client: SigV4Client) -> EnterpriseConte
     return EnterpriseContext(
         client=client,
         peer_client=peer,
+        admin_endpoint=args.admin_endpoint,
+        site2_admin_endpoint=args.site2_admin_endpoint,
         site2_client=site2,
         generic_s3_client=generic,
         telemetry=HttpEnterpriseTelemetryHook(collector_url=args.collector_url, client=client),

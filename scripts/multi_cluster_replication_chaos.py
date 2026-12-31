@@ -34,6 +34,8 @@ import sys
 import tempfile
 import threading
 import time
+from types import SimpleNamespace
+from uuid import uuid4
 from typing import Any, Callable, Protocol, Sequence
 import urllib.parse
 import xml.etree.ElementTree as ET
@@ -41,7 +43,13 @@ from xml.sax.saxutils import escape as xml_escape
 
 UTC = timezone.utc
 
-ADMIN_PREFIX = "/rustfs/admin/v3"
+if __package__:
+    from .validation_replication.site_v5 import SiteReplication
+    from .validation_v5 import Admin, issue_identity, management_origin
+else:
+    from validation_replication.site_v5 import SiteReplication
+    from validation_v5 import Admin, issue_identity, management_origin
+
 DEFAULT_REGION = "us-east-1"
 DEFAULT_SERVICE = "s3"
 DEFAULT_SSE_S3_MASTER_KEY = "MTIzNDU2Nzg5MDEyMzQ1Njc4OTAxMjM0NTY3ODkwMTI="
@@ -159,7 +167,7 @@ class ReplicationChaosFailure(AssertionError):
 
 
 # ---------------------------------------------------------------------------
-# Pure-Stdlib AWS Signature Version 4 S3 + RustFS Admin v3 HTTP Client
+# AWS Signature Version 4 S3 + RustFS Admin V5 HTTP Client
 # ---------------------------------------------------------------------------
 
 
@@ -224,7 +232,7 @@ def parse_xml_root(body: bytes) -> ET.Element:
 
 
 class SigV4Client:
-    """Thread-safe pure-stdlib AWS SigV4 HTTP client for S3 and RustFS Admin v3 APIs."""
+    """Thread-safe AWS SigV4 HTTP client for S3 and RustFS Admin V5 APIs."""
 
     def __init__(
         self,
@@ -232,11 +240,13 @@ class SigV4Client:
         access_key: str,
         secret_key: str,
         *,
+        admin_endpoint: str = "",
         region: str = DEFAULT_REGION,
         service: str = DEFAULT_SERVICE,
         timeout_sec: float = 15.0,
     ) -> None:
         self.endpoint, self.host_header, self.port, self.is_tls = parse_endpoint(endpoint)
+        self.admin_endpoint = admin_endpoint
         self.hostname = urllib.parse.urlsplit(self.endpoint).hostname or "127.0.0.1"
         self.access_key = access_key
         self.secret_key = secret_key
@@ -249,6 +259,7 @@ class SigV4Client:
             self.endpoint,
             access_key,
             secret_key,
+            admin_endpoint=self.admin_endpoint,
             region=self.region,
             service=self.service,
             timeout_sec=self.timeout_sec,
@@ -279,6 +290,10 @@ class SigV4Client:
             "x-amz-content-sha256": payload_hash,
             "x-amz-date": amz_date,
         }
+        if body_bytes and method == "PUT" and query.split("=")[0] in {
+            "versioning", "replication", "lifecycle", "policy", "object-lock", "retention", "legal-hold", "tagging",
+        }:
+            merged_headers["content-md5"] = base64.b64encode(hashlib.md5(body_bytes, usedforsecurity=False).digest()).decode()
         if body_bytes and "content-length" not in {k.lower() for k in (headers or {})}:
             merged_headers["content-length"] = str(len(body_bytes))
         for k, v in (headers or {}).items():
@@ -723,24 +738,12 @@ class SigV4Client:
             )
         return rules
 
-    # ---- RustFS Replication & Admin v3 Operations ----
+    # ---- RustFS Replication & Admin V5 Operations ----
 
-    def admin_json(
-        self,
-        method: str,
-        subpath: str,
-        *,
-        query: str = "",
-        payload: Any = None,
-    ) -> HttpResponse:
-        body_str = "" if payload is None else (payload if isinstance(payload, str) else json.dumps(payload))
-        return self.request(
-            method,
-            f"{ADMIN_PREFIX}/{subpath.lstrip('/')}",
-            query=query,
-            body=body_str,
-            headers={"content-type": "application/json"},
-        )
+    def management(self) -> Admin:
+        if not self.admin_endpoint or self.admin_endpoint == self.endpoint:
+            raise ValueError("a separate V5 management endpoint is required")
+        return Admin(self.admin_endpoint, self.access_key, self.secret_key, self.region, self.timeout_sec)
 
     def register_bucket_replication_target(
         self,
@@ -750,26 +753,16 @@ class SigV4Client:
         target_access_key: str,
         target_secret_key: str,
     ) -> str:
-        _, host_hdr, _, is_tls = parse_endpoint(target_endpoint)
-        payload = {
-            "endpoint": host_hdr,
+        resource = f"buckets/{source_bucket}/replicationTargets"
+        target = self.management().call("POST", resource, {
+            "source": {"provider": "S3", "endpoint": target_endpoint, "bucket": target_bucket},
             "credentials": {"accessKey": target_access_key, "secretKey": target_secret_key},
-            "targetbucket": target_bucket,
-            "secure": is_tls,
-            "skipTlsVerify": False,
-            "type": "replication",
-        }
-        resp = self.admin_json("PUT", "set-remote-target", query=f"bucket={urllib.parse.quote(source_bucket, safe='')}", payload=payload)
-        if resp.status != 200:
-            raise RuntimeError(f"set-remote-target({source_bucket}) HTTP {resp.status}: {resp.text()}")
-        parsed = resp.json()
-        if isinstance(parsed, str):
-            return parsed
-        if isinstance(parsed, dict) and parsed.get("arn"):
-            return str(parsed["arn"])
-        if isinstance(parsed, list) and parsed and isinstance(parsed[0], dict):
-            return str(parsed[0].get("arn", ""))
-        raise RuntimeError(f"Unexpected set-remote-target response: {resp.text()}")
+            "options": {"skipTlsVerify": False},
+        })
+        arn = target["arn"]
+        if not arn.startswith("arn:") or target["name"] != f"{resource}/{arn}":
+            raise AssertionError("unexpected replication target")
+        return arn
 
     def put_bucket_replication_rule(
         self, bucket: str, target_arn: str, *, rule_id: str = "active-active-rule", role: str = ""
@@ -794,98 +787,74 @@ class SigV4Client:
         if resp.status not in (200, 204):
             raise RuntimeError(f"PutBucketReplication({bucket}) HTTP {resp.status}: {resp.text()}")
 
-    def enable_site_replication(
-        self,
-        site_a_name: str,
-        site_a_peer_endpoint: str,
-        site_b_name: str,
-        site_b_peer_endpoint: str,
-        access_key: str,
-        secret_key: str,
-    ) -> None:
-        info = self.admin_json("GET", "site-replication/info")
-        if info.status == 200:
-            data = info.json()
-            if isinstance(data, dict) and data.get("enabled") is True:
-                return
-        payload = [
-            {
-                "name": site_a_name,
-                "endpoints": site_a_peer_endpoint,
-                "accessKey": access_key,
-                "secretKey": secret_key,
-                "skipTlsVerify": False,
-                "caCertPem": "",
-            },
-            {
-                "name": site_b_name,
-                "endpoints": site_b_peer_endpoint,
-                "accessKey": access_key,
-                "secretKey": secret_key,
-                "skipTlsVerify": False,
-                "caCertPem": "",
-            },
-        ]
-        resp = self.admin_json("PUT", "site-replication/add", query="replicateILMExpiry=false", payload=payload)
-        if resp.status != 200:
-            raise RuntimeError(f"site-replication/add HTTP {resp.status}: {resp.text()}")
+    @staticmethod
+    def enable_site_replication(primary: SiteCluster, secondary: SiteCluster) -> None:
+        def peer(site):
+            return SimpleNamespace(
+                id=site.site_id, endpoint=site.peer_dial_endpoint, admin_endpoint=site.peer_admin_endpoint,
+                access_key=site.access_key, secret_key=site.secret_key, admin=site.primary_client().management(),
+            )
+
+        def request(site, method, path, *, payload=None, query=""):
+            status, doc = site.admin.raw(method, path, payload, query)
+            return status, {}, json.dumps(doc).encode()
+
+        owner = peer(primary)
+        sites = SiteReplication(request, owner, peer(secondary))
+        if not sites.info(owner)["enabled"]:
+            sites.add()
+        sites.selection()
 
     def add_iam_user(self, access_key: str, secret_key: str, *, status: str = "enabled") -> None:
-        resp = self.admin_json(
-            "PUT",
-            "add-user",
-            query=f"accessKey={urllib.parse.quote(access_key, safe='')}",
-            payload={"secretKey": secret_key, "status": status},
-        )
-        if resp.status not in (200, 204):
-            raise RuntimeError(f"add-user({access_key}) HTTP {resp.status}: {resp.text()}")
+        if status != "enabled":
+            raise ValueError("expected an enabled user")
+        self.management().call("POST", "users", {"secretKey": secret_key},
+                               {"userId": access_key, "requestId": str(uuid4())}, (200, 201))
 
     def set_iam_user_status(self, access_key: str, status: str) -> None:
-        resp = self.admin_json(
-            "PUT",
-            "set-user-status",
-            query=f"accessKey={urllib.parse.quote(access_key, safe='')}&status={urllib.parse.quote(status, safe='')}",
-        )
-        if resp.status not in (200, 204):
-            raise RuntimeError(f"set-user-status({access_key}, {status}) HTTP {resp.status}: {resp.text()}")
+        path = "users/" + urllib.parse.quote(access_key, safe="")
+        admin = self.management()
+        user = admin.call("GET", path)
+        action = {"enabled": "enable", "disabled": "disable"}[status]
+        if user["name"] != path:
+            raise AssertionError("unexpected user")
+        admin.call("POST", f"{path}:{action}", {"etag": user["etag"], "requestId": str(uuid4())})
 
     def remove_iam_user(self, access_key: str) -> None:
-        resp = self.admin_json("DELETE", "remove-user", query=f"accessKey={urllib.parse.quote(access_key, safe='')}")
-        if resp.status not in (200, 204):
-            raise RuntimeError(f"remove-user({access_key}) HTTP {resp.status}: {resp.text()}")
+        path = "users/" + urllib.parse.quote(access_key, safe="")
+        code, _ = issue_identity(self.management(), "DELETE", path, None, {})
+        if code not in (200, 204):
+            raise RuntimeError(f"delete user returned HTTP {code}")
 
     def list_iam_users(self) -> dict[str, Any]:
-        resp = self.admin_json("GET", "list-users")
-        if resp.status != 200:
-            raise RuntimeError(f"list-users HTTP {resp.status}: {resp.text()}")
-        data = resp.json()
-        return data if isinstance(data, dict) else {}
+        return {row["accessKey"]: {"status": row["status"].lower()}
+                for row in self.management().pages("users", "users")}
 
     def add_canned_policy(self, name: str, policy_doc: dict[str, Any]) -> None:
-        resp = self.admin_json(
-            "PUT",
-            "add-canned-policy",
-            query=f"name={urllib.parse.quote(name, safe='')}",
-            payload=policy_doc,
-        )
-        if resp.status not in (200, 204):
-            raise RuntimeError(f"add-canned-policy({name}) HTTP {resp.status}: {resp.text()}")
+        code, _ = issue_identity(self.management(), "POST", "policies", policy_doc, {"policyId": name})
+        if code not in (200, 201):
+            raise RuntimeError(f"create policy returned HTTP {code}")
 
     def list_canned_policies(self) -> dict[str, Any]:
-        resp = self.admin_json("GET", "list-canned-policies")
-        if resp.status != 200:
-            raise RuntimeError(f"list-canned-policies HTTP {resp.status}: {resp.text()}")
-        data = resp.json()
-        return data if isinstance(data, dict) else {}
+        return {row["name"].removeprefix("policies/"): row for row in self.management().pages("policies", "policies")}
 
-    def attach_user_policies(self, user: str, policies: Sequence[str]) -> None:
-        resp = self.admin_json(
-            "POST",
-            "idp/builtin/policy/attach",
-            payload={"user": user, "policies": list(policies)},
-        )
-        if resp.status not in (200, 204):
-            raise RuntimeError(f"policy/attach({user}) HTTP {resp.status}: {resp.text()}")
+    def change_user_policies(self, user: str, policies: Sequence[str], *, detach: bool = False) -> None:
+        admin = self.management()
+        path = "users/" + urllib.parse.quote(user, safe="")
+        view = admin.call("GET", path, query={"view": "DETAIL"})
+        if (view["name"] != path or view["accessKey"] != user or view["policyStatus"]["state"] != "AVAILABLE"
+                or not view["accessEtag"] or not isinstance(view["policies"], list)):
+            raise AssertionError("direct user policy information unavailable")
+        names = {f"policies/{name}" for name in policies}
+        current = set(view["policies"])
+        expected = sorted(current - names if detach else current | names)
+        receipt = admin.call("POST", path + ":setAccess", {
+            "etag": view["accessEtag"], "policies": expected, "requestId": str(uuid4()),
+        })
+        after = admin.call("GET", path, query={"view": "DETAIL"})
+        if (receipt["name"] != path or after["name"] != path or after["policyStatus"]["state"] != "AVAILABLE"
+                or receipt["accessEtag"] != after["accessEtag"] or sorted(after["policies"]) != expected):
+            raise AssertionError("direct policy change not confirmed")
 
 
 # ---------------------------------------------------------------------------
@@ -900,6 +869,8 @@ class SiteCluster:
     access_key: str
     secret_key: str
     peer_dial_endpoint: str = ""
+    admin_endpoint: str = ""
+    peer_admin_endpoint: str = ""
 
     def __post_init__(self) -> None:
         if not self.endpoints:
@@ -907,15 +878,19 @@ class SiteCluster:
         self.endpoints = [parse_endpoint(ep)[0] for ep in self.endpoints]
         if not self.peer_dial_endpoint:
             self.peer_dial_endpoint = self.endpoints[0]
+        if not self.admin_endpoint and urllib.parse.urlsplit(self.endpoints[0]).port == 9000:
+            self.admin_endpoint = management_origin(self.endpoints[0], 9001)
+        if not self.peer_admin_endpoint:
+            self.peer_admin_endpoint = self.admin_endpoint
 
     def node_clients(self, timeout_sec: float = 10.0) -> list[SigV4Client]:
         return [
-            SigV4Client(ep, self.access_key, self.secret_key, timeout_sec=timeout_sec)
+            SigV4Client(ep, self.access_key, self.secret_key, admin_endpoint=self.admin_endpoint, timeout_sec=timeout_sec)
             for ep in self.endpoints
         ]
 
     def primary_client(self, timeout_sec: float = 10.0) -> SigV4Client:
-        return SigV4Client(self.endpoints[0], self.access_key, self.secret_key, timeout_sec=timeout_sec)
+        return SigV4Client(self.endpoints[0], self.access_key, self.secret_key, admin_endpoint=self.admin_endpoint, timeout_sec=timeout_sec)
 
 
 class ChaosController(Protocol):
@@ -940,6 +915,7 @@ class WanTcpRelayGate:
 
     def __init__(self, target_host: str, target_port: int, bind_host: str = "127.0.0.1") -> None:
         self.target_host = target_host
+        self.admin_gate: WanTcpRelayGate | None = None
         self.target_port = target_port
         self.bind_host = bind_host
         self._listener = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
@@ -969,6 +945,8 @@ class WanTcpRelayGate:
         jitter_ms: int = 0,
         drop_rate: float = 0.0,
     ) -> None:
+        if self.admin_gate:
+            self.admin_gate.configure(partitioned=partitioned, latency_ms=latency_ms, jitter_ms=jitter_ms, drop_rate=drop_rate)
         with self._lock:
             self._partitioned = partitioned
             self._latency_ms = max(0, latency_ms)
@@ -985,6 +963,8 @@ class WanTcpRelayGate:
     def close(self) -> None:
         self._closed = True
         self.configure(partitioned=True)
+        if self.admin_gate:
+            self.admin_gate.close()
         with contextlib.suppress(OSError):
             self._listener.close()
 
@@ -1222,13 +1202,16 @@ class LocalDualClusterProvisioner(ChaosController):
         self.site_b: SiteCluster | None = None
 
     def start_all(self) -> tuple[SiteCluster, SiteCluster]:
-        ports_a = _allocate_free_ports(self.site_a_count)
-        ports_b = _allocate_free_ports(self.site_b_count)
-        self._prepare_site("site-a", ports_a)
-        self._prepare_site("site-b", ports_b)
+        ports = _allocate_free_ports(2 * (self.site_a_count + self.site_b_count))
+        ports_a, ports_b = ports[:self.site_a_count], ports[self.site_a_count:self.site_a_count + self.site_b_count]
+        admin_a, admin_b = ports[len(ports_a) + len(ports_b):-len(ports_b)], ports[-len(ports_b):]
+        self._prepare_site("site-a", ports_a, admin_a)
+        self._prepare_site("site-b", ports_b, admin_b)
 
         self.gate_a_to_b = WanTcpRelayGate("127.0.0.1", ports_b[0])
+        self.gate_a_to_b.admin_gate = WanTcpRelayGate("127.0.0.1", admin_b[0])
         self.gate_b_to_a = WanTcpRelayGate("127.0.0.1", ports_a[0])
+        self.gate_b_to_a.admin_gate = WanTcpRelayGate("127.0.0.1", admin_a[0])
 
         for idx in range(self.site_a_count):
             self._spawn_node("site-a", idx)
@@ -1244,6 +1227,8 @@ class LocalDualClusterProvisioner(ChaosController):
             access_key=self.access_key,
             secret_key=self.secret_key,
             peer_dial_endpoint=self.gate_b_to_a.endpoint,
+            admin_endpoint=f"http://127.0.0.1:{admin_a[0]}",
+            peer_admin_endpoint=self.gate_b_to_a.admin_gate.endpoint,
         )
         self.site_b = SiteCluster(
             site_id="site-b",
@@ -1251,10 +1236,12 @@ class LocalDualClusterProvisioner(ChaosController):
             access_key=self.access_key,
             secret_key=self.secret_key,
             peer_dial_endpoint=self.gate_a_to_b.endpoint,
+            admin_endpoint=f"http://127.0.0.1:{admin_b[0]}",
+            peer_admin_endpoint=self.gate_a_to_b.admin_gate.endpoint,
         )
         return self.site_a, self.site_b
 
-    def _prepare_site(self, site_id: str, ports: list[int]) -> None:
+    def _prepare_site(self, site_id: str, ports: list[int], admin_ports: list[int]) -> None:
         vol_tokens: list[str] = []
         site_root = self.work_dir / site_id
         for idx, port in enumerate(ports):
@@ -1272,7 +1259,7 @@ class LocalDualClusterProvisioner(ChaosController):
                 "PATH": os.environ.get("PATH", os.defpath),
                 "RUSTFS_ADDRESS": f"127.0.0.1:{port}",
                 "RUSTFS_CONSOLE_ENABLE": "false",
-                "RUSTFS_CONSOLE_ADDRESS": "127.0.0.1:0",
+                "RUSTFS_CONSOLE_ADDRESS": f"127.0.0.1:{admin_ports[idx]}",
                 "RUSTFS_VOLUMES": volumes_str,
                 "RUSTFS_ACCESS_KEY": self.access_key,
                 "RUSTFS_SECRET_KEY": self.secret_key,
@@ -1416,16 +1403,19 @@ class DockerDualClusterProvisioner(ChaosController):
 
     def start_all(self) -> tuple[SiteCluster, SiteCluster]:
         subprocess.run(["docker", "network", "create", self.network], check=True, stdout=subprocess.DEVNULL)
-        ports_a = _allocate_free_ports(self.site_a_count)
-        ports_b = _allocate_free_ports(self.site_b_count)
-        self._launch_site("site-a", self.site_a_count, ports_a)
-        self._launch_site("site-b", self.site_b_count, ports_b)
+        ports = _allocate_free_ports(2 * (self.site_a_count + self.site_b_count))
+        ports_a, ports_b = ports[:self.site_a_count], ports[self.site_a_count:self.site_a_count + self.site_b_count]
+        admin_a, admin_b = ports[len(ports_a) + len(ports_b):-len(ports_b)], ports[-len(ports_b):]
+        self._launch_site("site-a", self.site_a_count, ports_a, admin_a)
+        self._launch_site("site-b", self.site_b_count, ports_b, admin_b)
         site_a = SiteCluster(
             site_id="site-a",
             endpoints=[f"http://127.0.0.1:{p}" for p in ports_a],
             access_key=self.access_key,
             secret_key=self.secret_key,
             peer_dial_endpoint=f"http://{self._cname('site-a', 0)}:9000",
+            admin_endpoint=f"http://127.0.0.1:{admin_a[0]}",
+            peer_admin_endpoint=f"http://{self._cname('site-a', 0)}:9001",
         )
         site_b = SiteCluster(
             site_id="site-b",
@@ -1433,10 +1423,12 @@ class DockerDualClusterProvisioner(ChaosController):
             access_key=self.access_key,
             secret_key=self.secret_key,
             peer_dial_endpoint=f"http://{self._cname('site-b', 0)}:9000",
+            admin_endpoint=f"http://127.0.0.1:{admin_b[0]}",
+            peer_admin_endpoint=f"http://{self._cname('site-b', 0)}:9001",
         )
         return site_a, site_b
 
-    def _launch_site(self, site_id: str, count: int, host_ports: list[int]) -> None:
+    def _launch_site(self, site_id: str, count: int, host_ports: list[int], admin_ports: list[int]) -> None:
         volumes_expr = (
             f"http://{self.prefix}-{site_id}-n{{1...{count}}}:9000/data/d{{1...{self.drives_per_node}}}"
             if count > 1
@@ -1462,6 +1454,8 @@ class DockerDualClusterProvisioner(ChaosController):
                     "NET_ADMIN",
                     "-p",
                     f"127.0.0.1:{hport}:9000",
+                    "-p",
+                    f"127.0.0.1:{admin_ports[idx]}:9001",
                     "-v",
                     f"{self.binary}:/usr/local/bin/rustfs:ro",
                     "-e",
@@ -1476,6 +1470,10 @@ class DockerDualClusterProvisioner(ChaosController):
                     "RUSTFS_UNSAFE_BYPASS_DISK_CHECK=true",
                     "-e",
                     "RUSTFS_CONSOLE_ENABLE=false",
+                    "-e",
+                    "RUSTFS_ADMIN_LEGACY_ON_S3=false",
+                    "-e",
+                    "RUSTFS_CONSOLE_ADDRESS=0.0.0.0:9001",
                     "-e",
                     "RUSTFS_ADDRESS=0.0.0.0:9000",
                     "-e",
@@ -2402,14 +2400,7 @@ def run_repl_chaos_05(
     ca = site_a.primary_client(timeout_sec=cfg.request_timeout_sec)
     cb = site_b.primary_client(timeout_sec=cfg.request_timeout_sec)
 
-    ca.enable_site_replication(
-        "site-a",
-        site_a.peer_dial_endpoint,
-        "site-b",
-        site_b.peer_dial_endpoint,
-        site_a.access_key,
-        site_a.secret_key,
-    )
+    ca.enable_site_replication(site_a, site_b)
     ca.ensure_versioned_bucket(bucket)
 
     active_user = f"chaos-active-{suffix}"
@@ -2434,8 +2425,8 @@ def run_repl_chaos_05(
     ca.add_canned_policy(policy_name, rw_policy_v1)
     ca.add_iam_user(active_user, active_secret, status="enabled")
     ca.add_iam_user(revoked_user, revoked_secret, status="enabled")
-    ca.attach_user_policies(active_user, [policy_name])
-    ca.attach_user_policies(revoked_user, [policy_name])
+    ca.change_user_policies(active_user, [policy_name])
+    ca.change_user_policies(revoked_user, [policy_name])
 
     # Wait for initial IAM + bucket sync to Site B before partition
     deadline = time.monotonic() + cfg.converge_timeout_sec
@@ -2487,6 +2478,7 @@ def run_repl_chaos_05(
         ca.put_bucket_policy(bucket, policy_a)
         ca.put_bucket_lifecycle(bucket, "lc-rule-site-a", "logs-a/", 7)
         # Revoke/remove `revoked_user` on Site A during partition!
+        ca.change_user_policies(revoked_user, [policy_name], detach=True)
         ca.set_iam_user_status(revoked_user, "disabled")
         ca.remove_iam_user(revoked_user)
 
@@ -2495,7 +2487,7 @@ def run_repl_chaos_05(
         cb.put_bucket_policy(bucket, policy_b)
         cb.put_bucket_lifecycle(bucket, "lc-rule-site-b", "logs-b/", 14)
         cb.add_iam_user(peer_user, peer_secret, status="enabled")
-        cb.attach_user_policies(peer_user, [policy_name])
+        cb.change_user_policies(peer_user, [policy_name])
     finally:
         chaos.heal_wan()
 
@@ -2705,6 +2697,8 @@ def build_arg_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(
         description="RustFS Dual Multi-Node Cluster Active-Active Replication & WAN Chaos Verifier"
     )
+    p.add_argument("--site-a-admin-endpoint", default="")
+    p.add_argument("--site-b-admin-endpoint", default="")
     p.add_argument(
         "--site-a-endpoints",
         default="",
@@ -2790,6 +2784,15 @@ def main(argv: Sequence[str] | None = None) -> int:
 
     try:
         if site_a_eps and site_b_eps:
+            def management(data, configured):
+                if configured:
+                    return parse_endpoint(configured)[0]
+                if parse_endpoint(data)[2] != 9000:
+                    raise ValueError("provide the corresponding --site-*-admin-endpoint")
+                return management_origin(data, 9001)
+
+            admin_a = management(site_a_eps[0], args.site_a_admin_endpoint)
+            admin_b = management(site_b_eps[0], args.site_b_admin_endpoint)
             if args.use_proxy_gate:
                 _, _, port_a, _ = parse_endpoint(site_a_eps[0])
                 host_a = urllib.parse.urlsplit(parse_endpoint(site_a_eps[0])[0]).hostname or "127.0.0.1"
@@ -2797,12 +2800,19 @@ def main(argv: Sequence[str] | None = None) -> int:
                 host_b = urllib.parse.urlsplit(parse_endpoint(site_b_eps[0])[0]).hostname or "127.0.0.1"
                 gate_ab = WanTcpRelayGate(host_b, port_b)
                 gate_ba = WanTcpRelayGate(host_a, port_a)
+                for gate, endpoint in ((gate_ab, admin_b), (gate_ba, admin_a)):
+                    origin = urllib.parse.urlsplit(endpoint)
+                    if origin.scheme != "http":
+                        raise ValueError("the loopback WAN relay requires HTTP management origins")
+                    gate.admin_gate = WanTcpRelayGate(origin.hostname, origin.port or 80)
             site_a = SiteCluster(
                 site_id="site-a",
                 endpoints=site_a_eps,
                 access_key=args.access_key,
                 secret_key=args.secret_key,
                 peer_dial_endpoint=gate_ba.endpoint if gate_ba else site_a_eps[0],
+                admin_endpoint=admin_a,
+                peer_admin_endpoint=gate_ba.admin_gate.endpoint if gate_ba else admin_a,
             )
             site_b = SiteCluster(
                 site_id="site-b",
@@ -2810,6 +2820,8 @@ def main(argv: Sequence[str] | None = None) -> int:
                 access_key=args.access_key,
                 secret_key=args.secret_key,
                 peer_dial_endpoint=gate_ab.endpoint if gate_ab else site_b_eps[0],
+                admin_endpoint=admin_b,
+                peer_admin_endpoint=gate_ab.admin_gate.endpoint if gate_ab else admin_b,
             )
             chaos: ChaosController = ExternalHookChaosController(
                 site_a,

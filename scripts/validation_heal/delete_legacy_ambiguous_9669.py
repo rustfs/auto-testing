@@ -36,9 +36,6 @@ REGION = "us-east-1"
 BUCKET = "rv-heal-9669"
 OBJECT = "nested/deleted-with-legacy-bkp.bin"
 LEGACY_AMBIGUITY_SUPPRESSION_WINDOW_SECONDS = 15 * 60
-MRF_LIST_PATH = "/rustfs/admin/v4/heal/mrf/responsibilities"
-MRF_ACTIONS_PATH = "/rustfs/admin/v4/heal/mrf/responsibilities/actions"
-MRF_CLUSTER_PATH = "/rustfs/admin/v4/heal/mrf/cluster"
 
 
 def _is_canonical_nonzero_uuid(value: object) -> bool:
@@ -582,9 +579,11 @@ def _four_disk_rustfs(
     *,
     log_name: str = "server.log",
 ):
-    with socket.socket() as listener:
+    with socket.socket() as listener, socket.socket() as management:
         listener.bind((HOST, 0))
         port = listener.getsockname()[1]
+        management.bind((HOST, 0))
+        admin_port = management.getsockname()[1]
     volumes = []
     for idx in range(4):
         disk = root / f"disk-{idx}"
@@ -601,7 +600,8 @@ def _four_disk_rustfs(
         "no_proxy": "*",
         "RUSTFS_UNSAFE_BYPASS_DISK_CHECK": "true",
         "RUSTFS_CONSOLE_ENABLE": "false",
-        "RUSTFS_CONSOLE_ADDRESS": f"{HOST}:0",
+        "RUSTFS_CONSOLE_ADDRESS": f"{HOST}:{admin_port}",
+        "RUSTFS_ADMIN_LEGACY_ON_S3": "false",
         "RUSTFS_OBS_LOG_DIRECTORY": str(root / "logs"),
         "RUSTFS_OBS_LOG_STDOUT_ENABLED": "true",
         "RUSTFS_OBS_USE_STDOUT": "true",
@@ -644,7 +644,11 @@ def _four_disk_rustfs(
             time.sleep(0.2)
         else:
             raise RuntimeError("RustFS readiness deadline expired")
-        yield port, [Path(v) for v in volumes]
+        try:
+            from ..validation_v5 import Admin
+        except ImportError:
+            from validation_v5 import Admin
+        yield port, Admin(f"http://{HOST}:{admin_port}", access_key, secret_key), [Path(v) for v in volumes]
     finally:
         stop_process(process)
 
@@ -676,13 +680,54 @@ def _collect_all_log_events(root: Path, *, log_name: str = "server.log") -> list
     return events
 
 
+def _responsibilities(admin):
+    page = admin.call("GET", "healResponsibilities", query={"view": "DETAIL"})
+    if not page.get("pageComplete") or page.get("nextCursor") or page.get("expectedNodes") != 1:
+        raise AssertionError("MRF detail did not cover the single-node fixture")
+    node, = page["nodes"]
+    if node["state"] != "ok" or node["reply"]["result"] != "list":
+        raise AssertionError("MRF detail is incomplete")
+    return node["reply"]["snapshot"]
+
+
+def _revision(admin, row):
+    entry, = (item for item in admin.pages("healResponsibilities", "healResponsibilities")
+              if item["name"].endswith("/healResponsibilities/" + row["responsibilityId"]))
+    if entry["bucketIncarnationId"] != row["bucketIncarnationId"] or not entry["revision"]:
+        raise AssertionError("MRF incarnation changed")
+    return entry
+
+
+def _exercise_heal(admin):
+    try:
+        from .heal_probe import heal_job_request, heal_job_response
+    except ImportError:
+        from heal_probe import heal_job_request, heal_job_response
+
+    target = f"heal/{BUCKET}/{quote(OBJECT, safe='')}"
+    body = json.dumps({"recursive": False, "dryRun": False, "remove": False, "recreate": False, "scanMode": 1}).encode()
+    query = []
+    deadline = time.monotonic() + 20
+    while time.monotonic() < deadline:
+        fields, identity = heal_job_request({"bucketPrefix": BUCKET}, target, query, body)
+        method, path, params, data = fields
+        raw = admin.call(method, path.removeprefix("/rustfs/admin/v5/"), json.loads(data) if data else None, params)
+        value = heal_job_response({"response": raw, "path": path, "httpStatus": 200}, identity)["response"]
+        if not query:
+            query, body = [("jobId", value["jobId"])], b""
+        elif value["summary"] in ("finished", "stopped"):
+            return
+        time.sleep(0.2)
+    raise AssertionError("Admin object Heal did not reach a terminal state")
+
+
 def exercise_local_rustfs(binary: Path) -> dict:
     """Execute full #9669 black-box + on-disk + log contract against a real 4-disk RustFS binary."""
     access_key = f"rustfs9669-{secrets.token_hex(4)}"
     secret_key = f"secret9669-{secrets.token_hex(12)}"
     with tempfile.TemporaryDirectory(prefix="rustfs-9669-") as directory:
         root = Path(directory)
-        with _four_disk_rustfs(binary, access_key, secret_key, root, log_name="server-setup.log") as (port, disks):
+        with _four_disk_rustfs(binary, access_key, secret_key, root, log_name="server-setup.log") as (port, admin, disks):
             status, body = _signed_request(port, access_key, secret_key, "PUT", f"/{BUCKET}")
             if status != 200:
                 raise AssertionError(f"CreateBucket failed with HTTP {status}: {body.decode('utf-8', 'replace')}")
@@ -708,8 +753,8 @@ def exercise_local_rustfs(binary: Path) -> dict:
             # Wait for durable MRF active responsibility before deleting the object.
             deadline = time.monotonic() + 30
             while time.monotonic() < deadline:
-                st, raw = _signed_request(port, access_key, secret_key, "GET", MRF_CLUSTER_PATH)
-                if st == 200 and _cluster_active_responsibility_count(json.loads(raw.decode("utf-8"))) >= 1:
+                summary = admin.call("GET", "healResponsibilities", query={"view": "SUMMARY"})
+                if _cluster_active_responsibility_count(summary) >= 1:
                     break
                 time.sleep(0.2)
             else:
@@ -764,7 +809,7 @@ def exercise_local_rustfs(binary: Path) -> dict:
             )
 
         # Restart RustFS to force durable MRF replay against the 0/4 live xl.meta + 1/4 TxB state.
-        with _four_disk_rustfs(binary, access_key, secret_key, root, log_name="server-replay.log") as (port, disks):
+        with _four_disk_rustfs(binary, access_key, secret_key, root, log_name="server-replay.log") as (port, admin, disks):
             status, _ = _signed_request(port, access_key, secret_key, "HEAD", f"/{BUCKET}/{OBJECT}")
             if status != 404:
                 raise AssertionError(f"Expected 404 HEAD for deleted object, got HTTP {status}")
@@ -773,18 +818,16 @@ def exercise_local_rustfs(binary: Path) -> dict:
             parked_row = None
             deadline = time.monotonic() + 45
             while time.monotonic() < deadline:
-                st, raw = _signed_request(port, access_key, secret_key, "GET", MRF_LIST_PATH)
-                if st == 200:
-                    snap = json.loads(raw.decode("utf-8"))
-                    rows = [
-                        r
-                        for r in snap.get("responsibilities", [])
-                        if r.get("bucket") == BUCKET and r.get("object") == OBJECT and r.get("status") == "blocked_delete_legacy_ambiguous"
-                    ]
-                    if rows:
-                        parked_snapshot = snap
-                        parked_row = rows[0]
-                        break
+                snap = _responsibilities(admin)
+                rows = [
+                    r
+                    for r in snap.get("responsibilities", [])
+                    if r.get("bucket") == BUCKET and r.get("object") == OBJECT and r.get("status") == "blocked_delete_legacy_ambiguous"
+                ]
+                if rows:
+                    parked_snapshot = snap
+                    parked_row = rows[0]
+                    break
                 time.sleep(0.25)
             if parked_snapshot is None or parked_row is None:
                 raise AssertionError("MRF responsibility did not park as blocked_delete_legacy_ambiguous")
@@ -825,8 +868,8 @@ def exercise_local_rustfs(binary: Path) -> dict:
             # Verify quiescence across backoff ticks.
             timeline = []
             for _ in range(3):
-                _, raw_cluster = _signed_request(port, access_key, secret_key, "GET", MRF_CLUSTER_PATH)
-                active_count = _cluster_active_responsibility_count(json.loads(raw_cluster.decode("utf-8")))
+                summary = admin.call("GET", "healResponsibilities", query={"view": "SUMMARY"})
+                active_count = _cluster_active_responsibility_count(summary)
                 timeline.append(
                     {
                         "queue_length": active_count,
@@ -846,56 +889,28 @@ def exercise_local_rustfs(binary: Path) -> dict:
             )
 
             # Reject acceptUnverifiedRisk.
-            risk_payload = json.dumps(
-                {
-                    "action": "acceptUnverifiedRisk",
-                    "responsibilityId": parked_row["responsibilityId"],
-                    "expectedBucketIncarnationId": parked_row["bucketIncarnationId"],
-                    "acknowledgeUnverifiedDataRisk": True,
-                    "acknowledgeUnknownSourceIncarnation": False,
-                    "acknowledgeBucketIncarnationMismatch": False,
-                    "reason": "9669 regression verifies risk acceptance refusal",
-                    "reference": "ISSUE-9669",
-                    "requestId": str(uuid.uuid4()),
-                }
-            ).encode("utf-8")
-            risk_status, risk_body = _signed_request(
-                port, access_key, secret_key, "POST", MRF_ACTIONS_PATH, body=risk_payload
-            )
-            _, raw_after_risk = _signed_request(port, access_key, secret_key, "GET", MRF_LIST_PATH)
-            after_risk_row = next(
-                r for r in json.loads(raw_after_risk.decode("utf-8"))["responsibilities"]
-                if r["responsibilityId"] == parked_row["responsibilityId"]
-            )
-            validate_risk_acceptance_rejection(
-                {"httpStatus": risk_status, "body": risk_body.decode("utf-8", "replace")},
-                after_risk_row,
-            )
+            entry = _revision(admin, parked_row)
+            risk_status, rejection = admin.raw("POST", entry["name"] + ":acceptUnverifiedRisk", {
+                "expectedRevision": entry["revision"],
+                "expectedBucketIncarnationId": parked_row["bucketIncarnationId"],
+                "acknowledgeUnverifiedDataRisk": True,
+                "acknowledgeUnknownSourceIncarnation": False,
+                "acknowledgeBucketIncarnationMismatch": False,
+                "reason": "9669 regression verifies risk acceptance refusal",
+                "reference": "ISSUE-9669",
+                "requestId": str(uuid.uuid4()),
+            })
+            if risk_status != 400 or rejection.get("error", {}).get("status") != "INVALID_ARGUMENT":
+                raise AssertionError("Expected invalid risk acceptance for ambiguous delete residue")
+            after_risk, = (row for row in _responsibilities(admin)["responsibilities"]
+                           if row["responsibilityId"] == parked_row["responsibilityId"])
+            if (after_risk["status"] != "blocked_delete_legacy_ambiguous" or after_risk.get("accepted") is not None
+                    or _revision(admin, after_risk) != entry):
+                raise AssertionError("Rejected risk acceptance changed the parked responsibility")
 
-            # Trigger explicit Admin v3 object heal twice within 15-min suppression window.
-            heal_body = json.dumps({"recursive": False, "dryRun": False, "remove": False, "recreate": False, "scanMode": 0}).encode("utf-8")
-            for attempt in range(1, 3):
-                h_status, h_raw = _signed_request(
-                    port, access_key, secret_key, "POST", f"/rustfs/admin/v3/heal/{BUCKET}/{OBJECT}", body=heal_body
-                )
-                if h_status != 200:
-                    raise AssertionError(f"Admin heal trigger {attempt} failed: HTTP {h_status}")
-                token = json.loads(h_raw.decode("utf-8"))["clientToken"]
-                poll_deadline = time.monotonic() + 20
-                while time.monotonic() < poll_deadline:
-                    p_status, p_raw = _signed_request(
-                        port,
-                        access_key,
-                        secret_key,
-                        "POST",
-                        f"/rustfs/admin/v3/heal/{BUCKET}/{OBJECT}",
-                        query=[("clientToken", token)],
-                    )
-                    if p_status == 200 and json.loads(p_raw.decode("utf-8")).get("summary") in ("finished", "stopped"):
-                        break
-                    time.sleep(0.2)
-                else:
-                    raise AssertionError(f"Admin v3 object heal attempt {attempt} timed out before finishing")
+            # Trigger the same object twice inside the scheduler suppression window.
+            for _ in range(2):
+                _exercise_heal(admin)
 
             after_disk = inspect_9669_disk_trees(disks, BUCKET, OBJECT)
             validate_9669_on_disk_preservation(parked_disk, after_disk, require_tx_a=True)
@@ -925,21 +940,18 @@ def exercise_local_rustfs(binary: Path) -> dict:
                     for item in child.iterdir():
                         item.unlink()
                     child.rmdir()
-            recheck_payload = json.dumps(
-                {
-                    "action": "recheck",
-                    "responsibilityId": parked_row["responsibilityId"],
-                    "expectedBucketIncarnationId": parked_row["bucketIncarnationId"],
-                }
-            ).encode("utf-8")
-            rec_status, rec_body = _signed_request(
-                port, access_key, secret_key, "POST", MRF_ACTIONS_PATH, body=recheck_payload
-            )
+            entry = _revision(admin, parked_row)
+            rec_status, receipt = admin.raw("POST", entry["name"] + ":recheck", {
+                "expectedRevision": entry["revision"],
+                "expectedBucketIncarnationId": parked_row["bucketIncarnationId"],
+                "requestId": str(uuid.uuid4()),
+            })
+            if rec_status != 200 or receipt.get("name") != entry["name"] or receipt.get("state") != "ACTIVE":
+                raise AssertionError("MRF recheck did not reactivate the selected responsibility")
             listing_after = None
             deadline = time.monotonic() + 30
             while time.monotonic() < deadline:
-                _, raw_list = _signed_request(port, access_key, secret_key, "GET", MRF_LIST_PATH)
-                snap_after = json.loads(raw_list.decode("utf-8"))
+                snap_after = _responsibilities(admin)
                 if snap_after.get("heldCount") == 0 and not any(
                     r.get("responsibilityId") == parked_row["responsibilityId"]
                     for r in snap_after.get("responsibilities", [])
@@ -952,7 +964,7 @@ def exercise_local_rustfs(binary: Path) -> dict:
 
             final_disk = inspect_9669_disk_trees(disks, BUCKET, OBJECT)
             validate_recheck_convergence(
-                {"httpStatus": rec_status, "error": None if rec_status in (200, 204) else rec_body.decode("utf-8", "replace")},
+                {"httpStatus": rec_status, "error": receipt.get("error")},
                 listing_after,
                 final_disk,
                 parked_row["responsibilityId"],

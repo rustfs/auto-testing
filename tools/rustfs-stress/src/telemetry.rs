@@ -280,8 +280,7 @@ pub struct AdminSpikeEvidence {
     pub cluster_snapshot: Option<serde_json::Value>,
 }
 
-/// Continuously tracks `/minio/health/cluster` readiness and captures `/rustfs/admin/v3/top/locks`
-/// + `/rustfs/admin/v4/cluster/snapshot` immediately when notified of a 503 spike.
+/// Track S3 readiness and capture V5 diagnostics on the corresponding management listener.
 #[derive(Clone)]
 pub struct AdminDiagnosticsCorrelator {
     pub health_cluster_is_200: Arc<AtomicBool>,
@@ -291,7 +290,7 @@ pub struct AdminDiagnosticsCorrelator {
 }
 
 impl AdminDiagnosticsCorrelator {
-    pub fn start(client: ZeroRetryS3Client) -> Self {
+    pub fn start(client: ZeroRetryS3Client, admin: ZeroRetryS3Client) -> Self {
         let health_cluster_is_200 = Arc::new(AtomicBool::new(true));
         let spike_notify = Arc::new(Notify::new());
         let evidence = Arc::new(RwLock::new(Vec::new()));
@@ -323,14 +322,14 @@ impl AdminDiagnosticsCorrelator {
                             continue;
                         }
                         last_spike_capture = std::time::Instant::now();
-                        for idx in 0..client.endpoints().len().min(4) {
-                            let ep = client.endpoints()[idx].base_url.clone();
-                            let top_locks = client
-                                .admin_get_json(idx, "/rustfs/admin/v3/top/locks?count=50&stale=false")
+                        for idx in 0..admin.endpoints().len().min(4) {
+                            let ep = admin.endpoints()[idx].base_url.clone();
+                            let top_locks = admin
+                                .admin_get_json(idx, "/rustfs/admin/v5/topLocks?count=50")
                                 .await
                                 .ok();
-                            let cluster_snapshot = client
-                                .admin_get_json(idx, "/rustfs/admin/v4/cluster/snapshot")
+                            let cluster_snapshot = admin
+                                .admin_get_json(idx, "/rustfs/admin/v5/clusterSnapshot")
                                 .await
                                 .ok();
                             if top_locks.is_some() || cluster_snapshot.is_some() {

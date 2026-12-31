@@ -4,6 +4,22 @@
 set -euo pipefail
 
 verified_generation() {
+  if jq -e 'has("name")' "$2" >/dev/null; then
+    local slot
+    slot=$(printf %s http://node1:9000/disk | openssl dgst -sha256 -r | awk '{print $1}')
+    jq -e --argjson since "$1" --arg slot "$slot" '
+      .name == "replacementRecovery" and .progress.state == "COMPLETED" and
+      .progress.total == "1" and (.progress.lastError | not) and (.records | length == 1) and
+      (.records[0] |
+        .setDiskId == "pool_0_set_0" and .targetSlotDigests == [$slot] and
+        (.generation | test("^[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}$")) and
+        .generation != "00000000-0000-0000-0000-000000000000" and
+        .state == "COMPLETED" and .hasReason == false and .healing != true and
+        (.verifiedAt | sub("[.][0-9]+Z$"; "Z") | fromdateiso8601 | . >= $since and . <= now + 5))
+    ' "$2" >/dev/null
+    return
+  fi
+  # Previously captured V4 evidence.
   jq -e --argjson since "$1" '
     .contractVersion == 2 and .scope == "cluster_survivor_disks" and
     .cluster.definitive == true and (.cluster.records | length == 1) and
@@ -40,6 +56,8 @@ access=heal10671
 network_id=
 nodes=()
 urls=()
+management=()
+driver=$(cd "$(dirname "$0")/.." && pwd)/validation_v5.py
 
 cleanup() {
   local id failed=0
@@ -88,8 +106,19 @@ ready() {
   done
 }
 
+admin_request() {
+  local expected=$1 method=$2 target=$3
+  RUSTFS_ACCESS_KEY="$access" RUSTFS_SECRET_KEY="$secret" RUSTFS_V5_ENDPOINT="$admin" RUSTFS_V5_TIMEOUT=15 \
+    python3 "$driver" "$method" "$target" "" "$evidence/status" >"$evidence/response" < <(printf %s "${4:-}") || return 1
+  [[ $(<"$evidence/status") == "$expected" ]]
+}
+
+create_user() {
+  admin_request 200 POST "users?userId=$1" "{\"secretKey\":\"$(openssl rand -hex 20)\"}"
+}
+
 completed() {
-  request 200 GET "$observer/rustfs/admin/v4/heal/replacement-recovery" &&
+  admin_request 200 GET "replacementRecovery?view=DETAIL" &&
     cp "$evidence/response" "$evidence/recovery.json" &&
     verified_generation "$earliest" "$evidence/recovery.json"
 }
@@ -124,36 +153,37 @@ echo "$network_id" > "$evidence/resources"
 for slot in 1 2 3; do
   # Each restart replaces exactly this container's tmpfs with a blank mount.
   id=$(docker run --pull never -d --network "$network_id" --network-alias "node$slot" \
-    --hostname "node$slot" -p 127.0.0.1::9000 --tmpfs /disk:size=2g,mode=1777 \
-    -e 'NO_PROXY=*' -e 'no_proxy=*' -e RUSTFS_ADDRESS=0.0.0.0:9000 -e RUSTFS_CONSOLE_ENABLE=false \
+    --hostname "node$slot" -p 127.0.0.1::9000 -p 127.0.0.1::9001 --tmpfs /disk:size=2g,mode=1777 \
+    -e 'NO_PROXY=*' -e 'no_proxy=*' -e RUSTFS_ADDRESS=0.0.0.0:9000 \
+    -e RUSTFS_ADMIN_LEGACY_ON_S3=false -e RUSTFS_CONSOLE_ENABLE=true -e RUSTFS_CONSOLE_ADDRESS=0.0.0.0:9001 \
     -e RUSTFS_ACCESS_KEY="$access" -e RUSTFS_SECRET_KEY="$secret" -e RUSTFS_STORAGE_CLASS_STANDARD=EC:1 \
     -e RUSTFS_HEAL_ENABLED=true -e RUSTFS_HEAL_INTERVAL_SECS=5 -e RUSTFS_SCANNER_ENABLED=false \
     -e RUSTFS_HEAL_REPLACEMENT_MOUNT_ROOTS=/disk -e RUSTFS_UNSAFE_BYPASS_DISK_CHECK=false -e MINIO_CI=false \
     --entrypoint sh "$image" -ec 'test ! -e /disk/.rustfs.sys && exec rustfs "http://node{1...3}:9000/disk"')
   nodes+=("$id")
   echo "$id" >> "$evidence/resources"
+  management+=("http://$(docker port "$id" 9001/tcp)")
   urls+=("http://$(docker port "$id" 9000/tcp)")
 done
 
 wait_for 120 ready
 observer=${urls[1]}
-admin="$observer/rustfs/admin/v3"
+admin=${management[1]}
 request 200 PUT "$observer/livebucket"
 dd if=/dev/zero of="$evidence/control" bs=65536 count=1 2>/dev/null
 request 200 PUT "$observer/livebucket/control" --data-binary "@$evidence/control"
 request 200 PUT "$observer/stalebucket"
-request 200 PUT "$admin/add-user?accessKey=staleuser" \
-  --data-binary "{\"secretKey\":\"$(openssl rand -hex 20)\",\"status\":\"enabled\"}"
-request 200 PUT "$admin/add-canned-policy?name=stalepolicy" \
-  --data-binary '{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Action":["s3:GetObject"],"Resource":["arn:aws:s3:::livebucket/*"]}]}'
-mapping="$admin/set-user-or-group-policy?isGroup=false"
-request 200 PUT "$mapping&policyName=stalepolicy&userOrGroup=staleuser"
+create_user staleuser
+admin_request 200 POST 'policies?policyId=stalepolicy' \
+  '{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Action":["s3:GetObject"],"Resource":["arn:aws:s3:::livebucket/*"]}]}'
+binding='{"user":"staleuser","policies":["stalepolicy"]}'
+admin_request 200 POST policyBindings:attach "$binding"
 scene "${nodes[2]}" save
 
 request 204 DELETE "$observer/stalebucket"
-request 200 PUT "$mapping&userOrGroup=staleuser"
-request 200 DELETE "$admin/remove-user?accessKey=staleuser"
-request 200 DELETE "$admin/remove-canned-policy?name=stalepolicy"
+admin_request 200 POST policyBindings:detach "$binding"
+admin_request 200 DELETE users/staleuser
+admin_request 200 DELETE policies/stalepolicy
 for id in "${nodes[@]}"; do scene "$id" absent; done
 scene "${nodes[2]}" restore
 
@@ -161,6 +191,7 @@ earliest=$(date +%s)
 echo "$earliest" > "$evidence/replacement-start"
 docker restart -t 5 "${nodes[0]}" >/dev/null
 urls[0]="http://$(docker port "${nodes[0]}" 9000/tcp)"
+management[0]="http://$(docker port "${nodes[0]}" 9001/tcp)"
 wait_for 180 completed
 wait_for 120 ready
 
@@ -170,15 +201,17 @@ docker exec "${nodes[0]}" sh -ec '
   test -s /disk/livebucket/control/xl.meta
   test -s /disk/.rustfs.sys/config/iam/format.json/xl.meta
 '
-for url in "${urls[@]}"; do
+for slot in "${!urls[@]}"; do
+  url=${urls[slot]}
+  admin=${management[slot]}
   request 200 GET "$url/livebucket/control"
   cmp "$evidence/control" "$evidence/response"
   request 404 HEAD "$url/stalebucket" --head
-  request 200 GET "$url/rustfs/admin/v3/list-users"
-  jq -e 'type == "object" and (has("staleuser") | not)' "$evidence/response" >/dev/null
-  request 200 GET "$url/rustfs/admin/v3/list-canned-policies"
-  jq -e 'type == "object" and (has("stalepolicy") | not)' "$evidence/response" >/dev/null
+  for resource in users/staleuser policies/stalepolicy; do
+    admin_request 404 GET "$resource"
+    jq -e '.error.status == "NOT_FOUND"' "$evidence/response" >/dev/null
+  done
 done
-request 200 PUT "${urls[0]}/rustfs/admin/v3/add-user?accessKey=liveuser" \
-  --data-binary "{\"secretKey\":\"$(openssl rand -hex 20)\",\"status\":\"enabled\"}"
+admin=${management[0]}
+create_user liveuser
 echo 'HEAL-10671 passed'

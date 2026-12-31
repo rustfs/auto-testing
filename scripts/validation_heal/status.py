@@ -20,14 +20,14 @@ from urllib import request
 from urllib.error import URLError
 
 try:
-    from .heal_probe import Probe, NoRedirect, require, save, compare_inventories
+    from .heal_probe import Probe, NoRedirect, require, save, compare_inventories, management_origin
     from .heal_workload import Recorder, seed, verify_seed
     from .healthy import Fleet, physical_content, validate_topology
     from .inspector import verify as verify_inspector
     from .matrix import select
     from .shards import SIZES
 except ImportError:
-    from heal_probe import Probe, NoRedirect, require, save, compare_inventories
+    from heal_probe import Probe, NoRedirect, require, save, compare_inventories, management_origin
     from heal_workload import Recorder, seed, verify_seed
     from healthy import Fleet, physical_content, validate_topology
     from inspector import verify as verify_inspector
@@ -73,6 +73,16 @@ def validate_background(value, branch, peers):
 
 
 def validate_replacement(value, branch):
+    if value.get("name") == "replacementRecovery":
+        progress = value.get("progress") or {}
+        if branch in {"missing-peer", "disabled", "uninitialized"}:
+            require(progress.get("state") == "UNKNOWN"
+                    and (progress.get("lastError") or {}).get("reason") == "REPLACEMENT_RECOVERY_UNKNOWN"
+                    and not value.get("records"), "replacement uncertainty was lost")
+        else:
+            require(progress.get("state") == "IDLE" and value.get("records") == [] and "lastError" not in progress,
+                    "fresh replacement inventory was not definitively empty")
+        return
     cluster = value.get("cluster") or {}
     require(value.get("contractVersion") == 2 and value.get("scope") == "cluster_survivor_disks"
             and isinstance(cluster.get("records"), list) and not cluster["records"],
@@ -112,8 +122,11 @@ class Cli:
         root = Path(self.folder.name)
         root.chmod(0o700)
         text = "schema_version = 1\n"
+        from types import SimpleNamespace
         for alias, endpoint in binding["endpoints"].items():
+            admin = management_origin(SimpleNamespace(endpoint=endpoint, endpoint_name=alias, binding=binding))
             text += "[[aliases]]\n" + f"name = {json.dumps(alias)}\nendpoint = {json.dumps(endpoint)}\n"
+            text += f"adminEndpoint = {json.dumps(admin)}\n"
             text += f"access_key = {json.dumps(access)}\nsecret_key = {json.dumps(secret)}\nbucket_lookup = \"path\"\n"
             text += "[aliases.retry]\nmax_attempts = 0\ninitial_backoff_ms = 100\nmax_backoff_ms = 1000\n"
         descriptor = os.open(root / "config.toml", os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
@@ -140,11 +153,11 @@ def observations(fleet, binding, cli, endpoints, *, timeout=8):
     observed = {}
     for endpoint in endpoints:
         probe = TimedProbe(binding, endpoint, timeout=timeout)
-        def raw(path, method="POST"):
-            try: return probe.admin(path, [], b"", method=method)
+        def raw(path):
+            try: return probe.admin(path, [("view", "DETAIL")], b"", method="GET")
             except Exception as exc: return {"httpStatus": None, "error": str(exc)}
-        observed[endpoint] = {"background": raw("/rustfs/admin/v3/background-heal/status"),
-            "replacement": raw("/rustfs/admin/v4/heal/replacement-recovery", "GET"),
+        observed[endpoint] = {"background": raw("/rustfs/admin/v5/healSummary"),
+            "replacement": raw("/rustfs/admin/v5/replacementRecovery"),
             "rcJson": cli.read(endpoint, as_json=True, timeout=timeout),
             "rcText": cli.read(endpoint, as_json=False, timeout=timeout)}
     return fleet.record("status-observations", observed)
@@ -203,7 +216,7 @@ def watch_startup(fleet, binding, cli, done):
         try:
             proof = validate_observations(observed, "uninitialized", len(binding["endpoints"]))
             after = fleet.record("startup-after-cli", TimedProbe(binding, "node1", timeout=0.7).admin(
-                "/rustfs/admin/v3/background-heal/status", [], b""))
+                "/rustfs/admin/v5/healSummary", [("view", "DETAIL")], b"", method="GET"))
             require(after.get("httpStatus") == 200 and isinstance(after.get("response"), dict), "startup after-CLI raw status unavailable")
             validate_background(after["response"], "uninitialized", len(binding["endpoints"]))
             result = {"verdict": "PASS", "proof": proof, "rawBracketedCliWindow": True}

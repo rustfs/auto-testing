@@ -57,7 +57,7 @@ REFERENCE = {'candidateCommit': SELECTOR_REFERENCE['candidateCommit'], 'selector
     'control': 'unselected defects stay missing before any target GET or rescue; repair them in independent tasks only after proof'}
 REFERENCE['quotaConfig'] = {'sourceFile': 'rustfs/src/admin/handlers/quota.rs',
     'sourceSha256': '6a2b062d3d1c4cd81d934c570d21cb44dcd2c1883f6a85d2265e01b466924f5c',
-    'route': '/rustfs/admin/v3/get-bucket-quota', 'query': 'one exact owned bucket',
+    'route': '/rustfs/admin/v5/buckets/{bucket}/quota', 'query': 'one exact owned bucket',
     'assertion': 'unchanged no-quota config on the bound management endpoint; no authoritative usage claim'}
 
 
@@ -292,19 +292,24 @@ def responsibility(current, mapped, selected, repaired, options):
 
 
 def pool_status(probe, fleet, endpoint_expressions, label):
-    observed = fleet.record(label, probe.admin('/rustfs/admin/v3/pools/list', [], b'', method='GET'))
+    observed = fleet.record(label, probe.admin('/rustfs/admin/v5/pools', [('view', 'DETAIL')], b'', method='GET'))
     require(observed.get('httpStatus') == 200, 'H06 pool capacity/list observation failed')
     values = validate_pool_inventory(observed.get('response'), 2)
     require([row['id'] for row in values] == [0, 1]
             and [row['cmdline'] for row in values] == endpoint_expressions and all(row['totalSize'] > 0 for row in values),
             'H06 public pool identities/capacity differ from its original endpoint arguments')
-    for row in values:
-        specific = fleet.record(label + '-selector', probe.admin('/rustfs/admin/v3/pools/status',
-            [('pool', str(row['id'])), ('by-id', 'true')], b'', method='GET'))
-        require(specific.get('httpStatus') == 200, 'H06 selected public pool status failed')
-        selected = validate_pool_inventory(specific.get('response'), 1)[0]
-        require(all(selected[name] == row[name] for name in ('id', 'cmdline', 'status', 'totalSize')),
-                'H06 selected pool identity/state/total capacity disagrees with its pool list')
+    for row, detail in zip(values, observed['response']['pools'], strict=True):
+        resource = detail['name']
+        specific = fleet.record(label + '-selector', probe.admin('/rustfs/admin/v5/' + resource, [], b'', method='GET'))
+        selected = specific.get('response') or {}
+        require(specific.get('httpStatus') == 200 and selected.get('name') == resource
+                and selected.get('poolIndex') == row['id'] and selected.get('state') == 'CONFIGURED'
+                and selected.get('etag'), 'H06 selected pool identity/state disagrees with its list')
+    checked = fleet.record(label + '-verify', probe.admin('/rustfs/admin/v5/pools', [('view', 'DETAIL')], b'', method='GET'))
+    require(checked.get('httpStatus') == 200, 'H06 refreshed pool status failed')
+    again = validate_pool_inventory(checked.get('response'), 2)
+    require(all(left[key] == right[key] for left, right in zip(values, again, strict=True)
+                for key in ('id', 'cmdline', 'status', 'totalSize')), 'H06 selected pool status or capacity changed')
     return [{name: row[name] for name in ('id', 'cmdline', 'status', 'totalSize')} for row in values]
 
 
@@ -314,16 +319,15 @@ def quota_config(probe, fleet, bucket, label):
     while True:
         attempts += 1
         value = fleet.record(f'{label}-attempt-{attempts}', probe.admin(
-            REFERENCE['quotaConfig']['route'], [('bucket', bucket)], b'', method='GET'))
+            REFERENCE['quotaConfig']['route'].format(bucket=bucket), [], b'', method='GET'))
         response = value.get('response')
         if value.get('httpStatus') == 200:
-            require(isinstance(response, dict) and set(response) == {'quota', 'size', 'rate', 'requests'}
-                    and all(type(response[name]) is int and response[name] == 0 for name in response),
-                    'H06 changed the owned bucket quota or queried a different logical bucket')
-            return dict(response)
-        same_bucket_not_ready = (value.get('httpStatus') == 404 and isinstance(response, str)
-                                 and '<Code>NoSuchBucket</Code>' in response
-                                 and f'<Message>bucket not found: {bucket}</Message>' in response)
+            require(isinstance(response, dict) and response.get('mode') == 'UNLIMITED'
+                    and response.get('name') == f'buckets/{bucket}/quota' and response.get('etag')
+                    and 'limitBytes' not in response, 'H06 changed the owned quota or queried a different bucket')
+            return {key: response[key] for key in ('name', 'mode', 'etag')}
+        same_bucket_not_ready = (value.get('httpStatus') == 404 and isinstance(response, dict)
+                                 and (response.get('error') or {}).get('status') == 'NOT_FOUND')
         require(same_bucket_not_ready, 'H06 changed the owned bucket quota or queried a different logical bucket')
         require(time.monotonic() < deadline, 'H06 owned bucket metadata did not converge on the bound management endpoint within 30 seconds')
         time.sleep(1)
@@ -474,7 +478,7 @@ def run_branch(args, nodes, branch):
         result.update(verdict='FAIL', failure={'type': type(exc).__name__, 'message': str(exc)})
     finally:
         for path, token in active:
-            try: fleet.record('stop-unresolved', probe.admin(path, [('clientToken', token), ('forceStop', 'true')], b''))
+            try: fleet.record('stop-unresolved', probe.admin(path, [('jobId', token), ('cancel', 'true')], b''))
             except Exception as exc: fleet.record('stop-unresolved-error', {'error': str(exc)})
         pending = any(not row['resolved'] for row in ledger)
         if pending:

@@ -51,7 +51,7 @@ except ImportError:
 UTC = datetime.timezone.utc
 UNSIGNED_PAYLOAD = "UNSIGNED-PAYLOAD"
 S3_NS = "http://s3.amazonaws.com/doc/2006-03-01/"
-ADMIN_PREFIX = "/rustfs/admin/v3"
+LEGACY_ADMIN_PREFIX = "/rustfs/admin/v3"
 
 KIB = 1024
 MIB = 1024 * 1024
@@ -252,6 +252,9 @@ class S3NodeClient:
         self.endpoint = f"{parsed.scheme}://{parsed.netloc}"
         self.scheme = parsed.scheme
         self.netloc = parsed.netloc
+        host = f"[{parsed.hostname}]" if ":" in parsed.hostname else parsed.hostname
+        self.management_netloc = f"{host}:9001"
+        self.historical = False
         self.access_key = access_key
         self.secret_key = secret_key
         self.region = region
@@ -290,7 +293,11 @@ class S3NodeClient:
         headers: dict[str, str] | None = None,
         signed: bool = True,
         timeout: float | None = None,
+        management: bool = False,
     ) -> tuple[int, dict[str, str], bytes]:
+        authority = self.management_netloc if management else self.netloc
+        if management and authority == self.netloc:
+            raise ValueError("management and S3 listeners must differ")
         req_headers: dict[str, str] = {}
         if headers:
             req_headers.update(headers)
@@ -299,7 +306,8 @@ class S3NodeClient:
         if signed:
             wire_headers = sign_sigv4_headers(
                 method=method,
-                host=self.netloc,
+                host=authority,
+                payload_hash=hashlib.sha256(body or b"").hexdigest() if management else UNSIGNED_PAYLOAD,
                 path=path,
                 query=query,
                 headers=req_headers,
@@ -308,14 +316,14 @@ class S3NodeClient:
                 region=self.region,
             )
             send_headers = {k: v for k, v in wire_headers.items() if k != "host"}
-            send_headers["Host"] = self.netloc
+            send_headers["Host"] = authority
         else:
-            send_headers = {"Host": self.netloc, **req_headers}
+            send_headers = {"Host": authority, **req_headers}
 
         canon_q = _canonical_query(query) if signed else query
         wire_url = _uri_encode(path, encode_slash=False) + (f"?{canon_q}" if canon_q else "")
         conn_cls = http.client.HTTPSConnection if self.scheme == "https" else http.client.HTTPConnection
-        conn = conn_cls(self.netloc, timeout=timeout or self.timeout)
+        conn = conn_cls(authority, timeout=timeout or self.timeout)
         try:
             conn.request(method.upper(), wire_url, body=body, headers=send_headers)
             resp = conn.getresponse()
@@ -357,8 +365,10 @@ class S3NodeClient:
     ) -> tuple[int, Any]:
         raw_body = json.dumps(payload).encode("utf-8") if payload is not None else None
         headers = {"Content-Type": "application/json"} if raw_body is not None else None
-        path = f"{ADMIN_PREFIX}/{subpath.lstrip('/')}"
-        status, _, raw = self.raw_request(method, path, query=query, body=raw_body, headers=headers, signed=True)
+        prefix = LEGACY_ADMIN_PREFIX if self.historical else "/rustfs/admin/v5"
+        path = f"{prefix}/{subpath.lstrip('/')}"
+        status, _, raw = self.raw_request(method, path, query=query, body=raw_body, headers=headers,
+                                          signed=True, management=not self.historical)
         if not raw:
             return status, None
         try:
@@ -545,19 +555,43 @@ class S3NodeClient:
         return {"rules": rules}
 
     def put_bucket_quota(self, bucket: str, quota_bytes: int, quota_type: str = "HARD") -> None:
-        status, out = self.admin_request(
-            "PUT",
-            f"quota/{bucket}",
-            payload={"quota": quota_bytes, "quota_type": quota_type},
-        )
+        if self.historical:
+            status, out = self.admin_request("PUT", f"quota/{bucket}",
+                                             payload={"quota": quota_bytes, "quota_type": quota_type})
+        else:
+            from uuid import uuid4
+
+            if quota_type != "HARD" or type(quota_bytes) is not int or quota_bytes <= 0:
+                raise ValueError("expected a positive hard quota")
+            current = self._read_v5_quota(bucket)
+            status, out = self.admin_request(
+                "PATCH", current["name"], f"updateMask=limitBytes&requestId={uuid4()}",
+                {"name": current["name"], "etag": current["etag"], "limitBytes": str(quota_bytes)},
+            )
+            if (status == 200 and (out.get("name") != current["name"] or out.get("mode") != "HARD"
+                    or out.get("limitBytes") != str(quota_bytes) or out.get("reloadState") != "COMPLETE")):
+                raise RollingUpgradeError("QUOTA_PUT_FAILED", f"unconfirmed quota on {bucket}")
         if status != 200:
             raise RollingUpgradeError("QUOTA_PUT_FAILED", f"put_bucket_quota({bucket}) -> HTTP {status}: {out}")
 
-    def get_bucket_quota(self, bucket: str) -> dict[str, Any]:
-        status, out = self.admin_request("GET", f"quota/{bucket}")
-        if status != 200 or not isinstance(out, dict):
-            raise RollingUpgradeError("P0_CONTROL_PLANE_LOST", f"get_bucket_quota({bucket}) -> HTTP {status}: {out}")
+    def _read_v5_quota(self, bucket: str) -> dict[str, Any]:
+        name = f"buckets/{bucket}/quota"
+        status, out = self.admin_request("GET", name)
+        if status != 200 or not isinstance(out, dict) or out.get("name") != name or not out.get("etag"):
+            raise RollingUpgradeError("P0_CONTROL_PLANE_LOST", f"invalid quota on {bucket}: HTTP {status}")
         return out
+
+    def get_bucket_quota(self, bucket: str) -> dict[str, Any]:
+        if self.historical:
+            status, out = self.admin_request("GET", f"quota/{bucket}")
+            if status != 200 or not isinstance(out, dict):
+                raise RollingUpgradeError("P0_CONTROL_PLANE_LOST", f"get_bucket_quota({bucket}) -> HTTP {status}: {out}")
+            return out
+        out = self._read_v5_quota(bucket)
+        limit = out.get("limitBytes")
+        if out.get("mode") != "HARD" or not isinstance(limit, str) or not limit.isdecimal():
+            raise RollingUpgradeError("P0_CONTROL_PLANE_LOST", f"expected a hard quota on {bucket}")
+        return {"quota": int(limit), "quota_type": "HARD"}
 
     # ---- Object CRUD, Versioning, Multipart, WORM & SSE ----
 
@@ -866,6 +900,9 @@ class ClusterController:
             )
             for n in node_specs
         ]
+        # The fixture boots the pinned baseline first and rolls one node at a time.
+        for client in self._clients:
+            client.historical = True
 
     @property
     def nodes(self) -> list[NodeSpec]:
@@ -1059,6 +1096,7 @@ class SshSystemdClusterController(ClusterController):
                 if target_era == "OLD":
                     raise StartupRefusedError(f"{host} downgrade to OLD refused/failed: {detail}")
                 raise RollingUpgradeError("NODE_SWITCH_FAILED", f"{host} switch to {target_era} failed: {detail}")
+            self.client(index).historical = target_era == "OLD"
             if wait_ready:
                 try:
                     self.wait_node_ready(index, timeout_secs=self.readiness_timeout)
@@ -1171,13 +1209,16 @@ class LocalMultiProcessClusterController(ClusterController):
         self.drives_per_node = max(1, drives_per_node)
         self.enable_kms = enable_kms
         self.readiness_timeout = readiness_timeout
-        ports = _allocate_loopback_ports(node_count)
+        listeners = _allocate_loopback_ports(2 * node_count)
+        ports, self._management_ports = listeners[:node_count], listeners[node_count:]
         specs = [
             NodeSpec(index=i, name=f"N{i + 1}", host="127.0.0.1", endpoint=f"http://127.0.0.1:{ports[i]}")
             for i in range(node_count)
         ]
         super().__init__(specs, access_key, secret_key, region=region, s3_backend=s3_backend)
         self._ports = ports
+        for idx, admin_port in enumerate(self._management_ports):
+            self.client(idx).management_netloc = f"127.0.0.1:{admin_port}"
         self._procs: list[subprocess.Popen[bytes] | None] = [None] * node_count
         self._current_bins: list[Path] = [self.old_bin] * node_count
 
@@ -1206,6 +1247,8 @@ class LocalMultiProcessClusterController(ClusterController):
         env = {
             "PATH": os.environ.get("PATH", os.defpath),
             "RUSTFS_ADDRESS": f"127.0.0.1:{self._ports[index]}",
+            "RUSTFS_ADMIN_LEGACY_ON_S3": "false",
+            "RUSTFS_CONSOLE_ADDRESS": f"127.0.0.1:{self._management_ports[index]}",
             "RUSTFS_VOLUMES": self.volumes_arg,
             "RUSTFS_ACCESS_KEY": self.access_key,
             "RUSTFS_SECRET_KEY": self.secret_key,
@@ -1278,6 +1321,7 @@ class LocalMultiProcessClusterController(ClusterController):
         self.mark_bouncing(index, True)
         self._terminate(index, signal.SIGTERM)
         self._spawn(index, binary)
+        self.client(index).historical = target_era == "OLD"
         if wait_ready:
             self._wait_local_proc_ready(index, target_era)
             self.mark_bouncing(index, False)

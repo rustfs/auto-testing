@@ -895,7 +895,7 @@ class PerfGateReceiptAndCliTests(unittest.TestCase):
 
             def admin(self, path: str, **_kwargs: object) -> dict:
                 self.step += 1
-                if path.endswith("/scanner/status"):
+                if path.endswith("/scanner?view=DETAIL"):
                     st = _scanner_status_fixture(
                         multiplier=self.step,
                         sleep_events=15 * self.step,

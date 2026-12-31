@@ -156,7 +156,10 @@ def verify_concurrent_delete_recovery(records_by_node, deleted_responses, surviv
                 f'replacement node {node} did not expose exactly one replacement recovery record')
         record = records[0]
         state = record.get('state')
-        require(state == 'completed',
+        if state == 'COMPLETED':
+            require(record.get('generation') and record.get('verifiedAt') and record.get('targetSlotDigests')
+                    and record.get('hasReason') is False, f'incomplete replacement evidence on {node}')
+        require(state in {'completed', 'COMPLETED'},
                 f'replacement on {node} did not reach completed state (state={state!r})')
         require(record.get('healing') is not True,
                 f'replacement on {node} remained stuck with healing=true after completion')
@@ -281,7 +284,8 @@ class Case:
         self.resources()
         self.docker('create', '--platform', self.platform, '--name', name, '--privileged', '--label', f'{LABEL}={self.run_id}',
                     '--hostname', f'node{slot}', '--network', self.network, '--network-alias', f'node{slot}',
-                    '--publish', '127.0.0.1::9000', '--mount', f'type=volume,source={volume},target=/backing,volume-nocopy',
+                    '--publish', '127.0.0.1::9000', '--publish', '127.0.0.1::9001',
+                    '--mount', f'type=volume,source={volume},target=/backing,volume-nocopy',
                     '--env-file', str(self.env_file), '--env', f'NR_DRIVES={self.drives}',
                     '--env', f'NR_SLOT={slot}', '--env', f'NR_RUN_ID={self.run_id}', '--env', f'NR_LAYOUT={self.layout}',
                     '--entrypoint', 'python3', self.image, NODE_TOOL, 'serve', timeout=180)
@@ -292,10 +296,10 @@ class Case:
         self.docker('start', name)
         return name
 
-    def endpoint(self, name):
+    def endpoint(self, name, *, management=False):
         info = self.inspect('container', name)
         require(info['State']['Running'], 'XFS test container exited; see bootstrap log')
-        ports = info['NetworkSettings']['Ports']['9000/tcp']
+        ports = info['NetworkSettings']['Ports']['9001/tcp' if management else '9000/tcp']
         require(len(ports) == 1 and ports[0]['HostIp'] == '127.0.0.1', 'unexpected published endpoint')
         return 'http://127.0.0.1:' + ports[0]['HostPort']
 
@@ -352,7 +356,7 @@ class Case:
                 self.record(label, {'node': name, 'key': key, **expected, 'contentVerified': True})
 
     def replacement_status(self, names):
-        """Query /rustfs/admin/v4/heal/replacement-recovery across the cluster nodes."""
+        """Query the V5 replacement generation on every management listener."""
         from botocore.auth import SigV4Auth
         from botocore.awsrequest import AWSRequest
         from botocore.credentials import Credentials
@@ -360,7 +364,7 @@ class Case:
         opener = build_opener(ProxyHandler({}))
         observed = {}
         for name in names:
-            url = self.endpoint(name) + '/rustfs/admin/v4/heal/replacement-recovery'
+            url = self.endpoint(name, management=True) + '/rustfs/admin/v5/replacementRecovery?view=DETAIL'
             signed = AWSRequest(
                 method='GET',
                 url=url,
@@ -371,11 +375,11 @@ class Case:
             outgoing = Request(url, headers=dict(signed.headers.items()), method='GET')
             with opener.open(outgoing, timeout=5) as response:
                 body = json.loads(response.read().decode('utf-8'))
-            cluster = body.get('cluster', {})
-            require(response.status == 200 and cluster.get('definitive') is True
-                    and isinstance(cluster.get('records'), list),
+            require(response.status == 200 and body.get('name') == 'replacementRecovery'
+                    and body.get('progress', {}).get('state') == 'COMPLETED'
+                    and 'lastError' not in body['progress'] and isinstance(body.get('records'), list),
                     f'replacement recovery status on {name} is incomplete or non-definitive')
-            observed[name] = cluster['records']
+            observed[name] = body['records']
         return observed
 
     def delete_live_objects(self, name, keys):
@@ -726,7 +730,8 @@ class Case:
         descriptor = os.open(self.env_file, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
         with os.fdopen(descriptor, 'w') as output:
             config = {'RUSTFS_ACCESS_KEY': self.access, 'RUSTFS_SECRET_KEY': self.secret,
-                      'RUSTFS_ADDRESS': ':9000', 'RUSTFS_CONSOLE_ENABLE': 'false',
+                      'RUSTFS_ADMIN_LEGACY_ON_S3': 'false',
+                      'RUSTFS_ADDRESS': ':9000', 'RUSTFS_CONSOLE_ADDRESS': ':9001', 'RUSTFS_CONSOLE_ENABLE': 'false',
                       'RUSTFS_STORAGE_CLASS_STANDARD': f'EC:{self.parity}', 'RUSTFS_ERASURE_SET_DRIVE_COUNT': str(4 * self.drives),
                       'RUSTFS_SCANNER_ENABLED': 'true', 'RUSTFS_HEAL_INTERVAL_SECS': '5',
                       'RUSTFS_UNSAFE_BYPASS_DISK_CHECK': 'false', 'MINIO_CI': 'false',

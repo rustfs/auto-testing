@@ -310,7 +310,11 @@ def verify_rebalance_idle(cluster, nodes, label):
     observed = {node: cluster.admin(node, "GET", "/rebalance/status") for node in nodes}
     pool.write_json(cluster.evidence / f"{label}-rebalance-idle.json", observed)
     pool.require(
-        all(code == 404 and "NoSuchResource" in str(body) for code, body in observed.values()),
+        all((code == 404 and "NoSuchResource" in str(body)) if node in getattr(cluster, "historical_nodes", ())
+            else (code == 200 and isinstance(body, dict) and body.get("name") == "rebalance"
+                  and body.get("state") == "NOT_STARTED" and body.get("pools") == []
+                  and body.get("pendingTerminalReload") is False and "operation" not in body)
+            for node, (code, body) in observed.items()),
         f"{label}: expected no persisted Rebalance operation",
     )
 

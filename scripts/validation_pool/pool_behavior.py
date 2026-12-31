@@ -15,6 +15,7 @@ import sys
 import tempfile
 import threading
 import time
+import uuid
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -28,6 +29,7 @@ from typing import Any, Callable
 
 from case_plan import POOL_CASE_IDS as CASE_IDS, pool_harness_scored_cases
 from pool_helpers import active_endpoint_indices, active_fixture_bytes, active_rebalance_fixture_bytes
+from pool_v5 import PoolControl, plan_ready, request_id
 from pool_status import (
     PoolStatusError,
     assert_pool_parity,
@@ -72,7 +74,7 @@ except ImportError as exc:  # pragma: no cover - dependency guidance
     ) from exc
 
 
-ADMIN_PREFIX = "/rustfs/admin/v3"
+ADMIN_PREFIX = "/rustfs/admin/v5"
 EXTRA_POOL_CASE_IDS = ("pool.multi-pool-bulk-delete-contention",)
 ALL_POOL_CASE_IDS = CASE_IDS + EXTRA_POOL_CASE_IDS
 # pool.decommission must create enough concurrent bucket/set work that the
@@ -151,10 +153,34 @@ class EventRecorder:
                 handle.write(json.dumps(item, default=json_default, sort_keys=True) + "\n")
 
 
+def rebalance_detail(view: Any) -> dict[str, Any]:
+    if not isinstance(view, dict) or view.get("name") != "rebalance":
+        raise PoolStatusError("missing V5 rebalance resource")
+    detail = view.get("detail")
+    if (not isinstance(detail, dict) or not detail.get("id")
+            or view.get("operation") != f"operations/rebalance-{detail['id']}"):
+        raise PoolStatusError("rebalance detail does not belong to the observed operation")
+    return detail
+
+
 class PoolHarness:
     def __init__(self, args: argparse.Namespace) -> None:
         args.endpoint = args.endpoint.rstrip("/")
         args.node_endpoint = [endpoint.rstrip("/") for endpoint in args.node_endpoint]
+        if len(args.node_admin_endpoint) != len(args.node_endpoint):
+            raise ValueError("each S3 node requires one management endpoint")
+        self.management = {data: admin.rstrip("/") for data, admin in
+                           zip(args.node_endpoint, args.node_admin_endpoint, strict=True)}
+        if len(set(self.management.values())) != len(args.node_endpoint):
+            raise ValueError("pool management endpoints must be distinct")
+        if args.endpoint in self.management and self.management[args.endpoint] != args.admin_endpoint.rstrip("/"):
+            raise ValueError("the selected pool node has conflicting management endpoints")
+        self.management[args.endpoint] = args.admin_endpoint.rstrip("/")
+        for admin in self.management.values():
+            url = urllib.parse.urlsplit(admin)
+            if (url.scheme not in {"http", "https"} or not url.hostname or url.username is not None
+                    or url.path or url.query or url.fragment or admin in self.management):
+                raise ValueError("expected a separate management origin")
         self.args = args
         self.evidence_dir = args.evidence_dir.resolve()
         self.case_dir = self.evidence_dir / "cases"
@@ -278,6 +304,8 @@ class PoolHarness:
             endpoint,
             self.args.access_key,
             self.args.secret_key,
+            "--admin-endpoint",
+            self.management[endpoint],
             "--bucket-lookup",
             "path",
         ]
@@ -343,6 +371,65 @@ class PoolHarness:
         if self.rc_configured:
             self.set_rc_alias(endpoint)
 
+    def verify_v5_rejection(self, case_id, name, arguments, expected, result, document):
+        """Check the rc classification against an independently signed server observation."""
+        details, message = document["details"], document["error"]
+        observed = result.returncode, details.get("type"), message
+        conflict = (6, "conflict", "Conflict: Admin v5 conflict. Refresh the resource before retrying.")
+        if (document.get("code") != result.returncode or details.get("message") != message
+                or details.get("retryable") is not False):
+            raise AssertionError(f"rc {name} returned inconsistent V5 rejection details")
+        proof = f"{name}-server-rejection"
+        if name.startswith("unknown-pool-") and expected == "InvalidArgument":
+            if observed != (5, "not_found", "Not found: Pool") or arguments[-2:] != ["999999", "--by-id"]:
+                raise AssertionError(f"rc {name} did not reject the missing pool")
+            pools = self.admin_json(case_id, proof, "pools")
+            validate_pool_inventory(pools, 1)
+            if any(row["id"] == 999999 for row in pool_entries(pools)):
+                raise AssertionError("the rejected pool exists")
+        elif name in {"idle-pool-decommission-cancel", "idle-pool-decommission-clear"} and expected == "InvalidArgument":
+            if (observed != (6, "conflict", "Conflict: Expected exactly one decommission for this pool")
+                    or not decommission_cleared(self.admin_json(case_id, proof, "decommissions"), 0)):
+                raise AssertionError(f"rc {name} did not prove an idle pool")
+        elif name in {"only-pool-decommission", "single-pool-rebalance"}:
+            pools = self.admin_json(case_id, f"{proof}-topology", "pools")
+            validate_pool_inventory(pools, 1)
+            if name == "single-pool-rebalance":
+                if expected != "NotImplemented" or observed != conflict or arguments != ["admin", "rebalance", "start", self.rc_alias]:
+                    raise AssertionError("unexpected single-pool rebalance error")
+                resource, query, payload = "cluster:startRebalance", "", {}
+                rejection = (412, "FAILED_PRECONDITION", "PRECONDITION_FAILED")
+            else:
+                if (expected != "InvalidArgument" or arguments != ["admin", "decommission", "start", self.rc_alias, "0", "--by-id"]
+                        or observed != (7, "unsupported_feature", "Unsupported feature: Admin v5 method unavailable")):
+                    raise AssertionError("unexpected single-pool decommission error")
+                resource, query = "decommissions", f"requestId={uuid.uuid4()}"
+                payload = {"pools": [pools["pools"][0]["name"]], "etag": pools["snapshotEtag"]}
+                rejection = (501, "UNIMPLEMENTED", "NOT_IMPLEMENTED")
+            status, headers, raw = self.signed_request(
+                self.args.endpoint, "POST", f"{ADMIN_PREFIX}/{resource}", query=query, body=json.dumps(payload).encode(),
+            )
+            response = json.loads(raw)
+            self.save_json(case_id, f"{proof}.json", {
+                "status": status, "requestId": headers.get("x-amz-request-id"), "body": response,
+            })
+            error = response.get("error", {})
+            reasons = [item.get("reason") for item in error.get("details", [])]
+            if (status, error.get("status"), reasons) != (*rejection[:2], [rejection[2]]) or error.get("code") != status:
+                raise AssertionError(f"rc {name} lacks the expected V5 server rejection")
+        elif observed == conflict and name in {"duplicate-rebalance-start", "decommission-during-rebalance"} and expected == "OperationAborted":
+            active = rebalance_detail(self.admin_json(case_id, proof, "rebalance"))
+            if not rebalance_active(active, active["id"], require_progress=False):
+                raise AssertionError("the conflicting rebalance is no longer active")
+        elif observed == conflict and name in {"duplicate-decommission-start", "rebalance-during-decommission"} and expected == "InvalidRequest":
+            if not decommission_active(self.admin_json(case_id, proof, "decommissions"), 0, require_progress=False):
+                raise AssertionError("the conflicting decommission is no longer active")
+        elif observed == conflict and name == "restart-canceled-decommission-before-clear" and expected == "InvalidArgument":
+            if not decommission_canceled(self.admin_json(case_id, proof, "decommissions"), 0):
+                raise AssertionError("the canceled decommission no longer exists")
+        else:
+            raise AssertionError(f"rc {name} did not retain its expected V5 rejection")
+
     def run_rc(
         self,
         case_id: str,
@@ -398,6 +485,9 @@ class PoolHarness:
             xml_start = message.find("<Error>")
             if xml_start >= 0:
                 error_xml = message[xml_start:]
+            elif "code" in document:
+                self.verify_v5_rejection(case_id, name, arguments, expected_error_code, result, document)
+                return result
             elif (
                 expected_error_code == "NotImplemented"
                 and arguments == ["admin", "rebalance", "start", self.rc_alias]
@@ -407,7 +497,7 @@ class PoolHarness:
                 # rc strips the XML code from NotImplemented. Confirm the
                 # single-pool server guard directly, not merely CLI capability.
                 status, headers, body = self.signed_request(
-                    self.args.endpoint, "POST", f"{ADMIN_PREFIX}/rebalance/start"
+                    self.args.endpoint, "POST", f"{ADMIN_PREFIX}/cluster:startRebalance", body=b"{}"
                 )
                 error_xml = body.decode("utf-8", errors="replace")
                 self.save_json(case_id, f"{name}-server-rejection.json", {
@@ -451,11 +541,15 @@ class PoolHarness:
         body: bytes | None = None,
         timeout: float = 60,
     ) -> tuple[int, dict[str, str], bytes]:
-        url = endpoint.rstrip("/") + urllib.parse.quote(path, safe="/-._~")
+        if not path.startswith(f"{ADMIN_PREFIX}/"):
+            raise ValueError("pool management requests must use V5")
+        url = self.management[endpoint] + urllib.parse.quote(path, safe="/-._~:")
         if query:
             url += f"?{query}"
         payload = body or b""
         headers = {"x-amz-content-sha256": hashlib.sha256(payload).hexdigest()}
+        if body is not None:
+            headers["Content-Type"] = "application/json"
         request = AWSRequest(method=method, url=url, data=body, headers=headers)
         SigV4Auth(
             Credentials(self.args.access_key, self.args.secret_key),
@@ -485,6 +579,10 @@ class PoolHarness:
         query: str = "",
         expected_status: int = 200,
     ) -> Any:
+        if subpath in {"pools", "decommissions", "rebalance", "storage"}:
+            if query:
+                raise ValueError("detail reads cannot be combined with selectors")
+            query = "view=DETAIL"
         status, headers, body = self.signed_request(
             endpoint or self.args.endpoint,
             "GET",
@@ -510,43 +608,20 @@ class PoolHarness:
             )
         return parsed
 
-    def admin_post_json(
-        self,
-        case_id: str,
-        name: str,
-        subpath: str,
-        payload: dict[str, Any] | None = None,
-        *,
-        endpoint: str | None = None,
-        expected_status: int | tuple[int, ...] = 200,
-    ) -> tuple[int, Any]:
-        raw_body = json.dumps(payload).encode("utf-8") if payload is not None else b""
-        status, headers, body = self.signed_request(
-            endpoint or self.args.endpoint,
-            "POST",
-            f"{ADMIN_PREFIX}/{subpath}",
-            body=raw_body,
-        )
-        try:
-            parsed = json.loads(body) if body.strip() else {}
-        except json.JSONDecodeError:
-            parsed = {"raw": body.decode("utf-8", errors="replace")}
-        self.save_json(
-            case_id,
-            f"{name}.json",
-            {
-                "status": status,
-                "requestId": headers.get("x-amz-request-id"),
-                "body": parsed,
-            },
-        )
-        expected = (expected_status,) if isinstance(expected_status, int) else expected_status
-        if status not in expected:
-            raise AssertionError(
-                f"POST {subpath} returned HTTP {status}, expected {expected}: {parsed!r}"
+    def pool_control(self, case_id: str, endpoint: str | None = None) -> PoolControl:
+        def send(method: str, resource: str, payload: Any, query: str) -> tuple[int, Any]:
+            status, headers, body = self.signed_request(
+                endpoint or self.args.endpoint, method, f"{ADMIN_PREFIX}/{resource}",
+                body=json.dumps(payload).encode() if payload is not None else None, query=query,
             )
-        self.assert_no_secrets(parsed, f"{name} response")
-        return status, parsed
+            data = json.loads(body)
+            self.save_json(case_id, f"{safe_name(resource)}-{time.monotonic_ns()}.json", {
+                "status": status, "requestId": headers.get("x-amz-request-id"),
+                "body": {k: v for k, v in data.items() if k != "planId"},
+            })
+            return status, data
+
+        return PoolControl(send)
 
     def hook(
         self,
@@ -647,7 +722,7 @@ class PoolHarness:
                 self.admin_json(
                     case_id,
                     f"diagnostic-{safe_name(phase)}-node-{index}-decommission",
-                    "decommission/status",
+                    "decommissions",
                     endpoint=endpoint,
                 )
             except Exception as exc:
@@ -679,7 +754,7 @@ class PoolHarness:
             for endpoint in self.args.node_endpoint:
                 try:
                     status, _, body = self.signed_request(
-                        endpoint, "GET", f"{ADMIN_PREFIX}/decommission/status"
+                        endpoint, "GET", f"{ADMIN_PREFIX}/decommissions", query="view=DETAIL"
                     )
                 except INFRA_EXCEPTIONS as exc:
                     # A gap in observations is not evidence of quiescence.
@@ -1052,12 +1127,12 @@ class PoolHarness:
             attempt += 1
             suffix = "" if require_active else f"-{attempt}"
             api = self.admin_json(
-                case_id, f"{label}{suffix}-admin-pool-list", "pools/list"
+                case_id, f"{label}{suffix}-admin-pool-list", "pools"
             )
             rc_result = self.run_rc(
                 case_id,
                 f"{label}{suffix}-rc-pool-list",
-                ["admin", "pool", "list", self.rc_alias],
+                ["admin", "pool", "list", self.rc_alias, "--detail"],
             )
             rc = self.parse_json_output(rc_result, "rc admin pool list")
             self.assert_no_secrets(api, f"{label} Admin pool response")
@@ -1095,13 +1170,18 @@ class PoolHarness:
                     (str(pool_id), True, f"pool-{pool_id}-status"),
                     (expected["cmdline"], False, f"pool-{pool_id}-expression-status"),
                 ):
-                    query = urllib.parse.urlencode({"pool": selector, "by-id": str(by_id).lower()})
                     api = self.admin_json(
-                        case_id, f"admin-{label}{suffix}", "pools/status", query=query,
+                        case_id, f"admin-{label}{suffix}", "pools",
                     )
+                    rows = validate_pool_inventory(api, expected_count)
+                    matches = [row for row in rows if
+                               (row["id"] == int(selector) if by_id else row["cmdline"] == selector)]
+                    if len(matches) != 1:
+                        raise AssertionError(f"pool selector {selector} returned {len(matches)} rows")
+                    api = matches[0]
                     self.assert_no_secrets(api, f"{label} Admin status")
-                    observed.extend(validate_pool_inventory(api, 1))
-                    arguments = ["admin", "pool", "status", self.rc_alias, selector]
+                    observed.append(api)
+                    arguments = ["admin", "pool", "status", self.rc_alias, selector, "--detail"]
                     if by_id:
                         arguments.append("--by-id")
                     rc_result = self.run_rc(case_id, f"rc-{label}{suffix}", arguments)
@@ -1135,7 +1215,7 @@ class PoolHarness:
                     raise AssertionError(f"pool {pool_id} selector capacity snapshots did not converge before deadline")
                 refreshed_api = self.admin_json(
                     case_id, f"specific-source-pool-{pool_id}-resample-{attempt + 1}-admin-pool-list",
-                    "pools/list",
+                    "pools",
                 )
                 self.assert_no_secrets(refreshed_api, f"pool {pool_id} refreshed Admin pool list")
                 refreshed = validate_pool_inventory(refreshed_api, expected_count)
@@ -1171,14 +1251,13 @@ class PoolHarness:
                 document = self.parse_json_output(
                     result, f"rc admin {command} start"
                 )
-                operation_id = (
-                    document.get("id") if isinstance(document, dict) else None
-                )
-                if not isinstance(operation_id, str) or not operation_id:
+                prefix = "operations/rebalance-"
+                resource = document.get("name") if isinstance(document, dict) else None
+                if not isinstance(resource, str) or not resource.startswith(prefix) or not resource[len(prefix):]:
                     raise AssertionError(
                         f"{command} start omitted operation ID: {document!r}"
                     )
-                return operation_id
+                return resource[len(prefix):]
             error_text = f"{result.stdout}\n{result.stderr}"
             if (
                 rc_failure_is_retryable(result.stdout, result.stderr)
@@ -1204,16 +1283,18 @@ class PoolHarness:
         while True:
             attempt += 1
             api = self.admin_json(
-                case_id, f"{label}-{attempt}-admin", "rebalance/status"
+                case_id, f"{label}-{attempt}-admin", "rebalance"
             )
             rc_result = self.run_rc(
                 case_id,
                 f"{label}-{attempt}-rc",
-                ["admin", "rebalance", "status", self.rc_alias],
+                ["admin", "rebalance", "status", self.rc_alias, "--detail"],
             )
             rc = self.parse_json_output(rc_result, "rc admin rebalance status")
             self.assert_no_secrets(api, f"{label} Admin rebalance response")
             self.assert_no_secrets(rc, f"{label} rc rebalance response")
+            api = rebalance_detail(api)
+            rc = rebalance_detail(rc)
             api_pools = rebalance_entries(
                 api,
                 operation_id,
@@ -1263,11 +1344,11 @@ class PoolHarness:
 
         def probe() -> tuple[bool, Any]:
             status, _, body = self.signed_request(
-                self.args.endpoint, "GET", f"{ADMIN_PREFIX}/rebalance/status"
+                self.args.endpoint, "GET", f"{ADMIN_PREFIX}/rebalance", query="view=DETAIL"
             )
             if status != 200:
                 return False, {"httpStatus": status, "body": body.decode(errors="replace")[:500]}
-            document = json.loads(body)
+            document = rebalance_detail(json.loads(body))
             try:
                 matched = predicates[state](document, operation_id)
                 if state == "active" and not allow_fast_completion and not matched:
@@ -1401,12 +1482,12 @@ class PoolHarness:
         while True:
             attempt += 1
             api = self.admin_json(
-                case_id, f"{label}-{attempt}-admin", "decommission/status"
+                case_id, f"{label}-{attempt}-admin", "decommissions"
             )
             rc_result = self.run_rc(
                 case_id,
                 f"{label}-{attempt}-rc",
-                ["admin", "decommission", "status", self.rc_alias],
+                ["admin", "decommission", "status", self.rc_alias, "--detail"],
             )
             rc = self.parse_json_output(rc_result, "rc admin decommission status")
             self.assert_no_secrets(api, f"{label} Admin decommission response")
@@ -1451,7 +1532,7 @@ class PoolHarness:
 
         def probe() -> tuple[bool, Any]:
             status, _, body = self.signed_request(
-                self.args.endpoint, "GET", f"{ADMIN_PREFIX}/decommission/status"
+                self.args.endpoint, "GET", f"{ADMIN_PREFIX}/decommissions", query="view=DETAIL"
             )
             if status != 200:
                 return False, {"httpStatus": status, "body": body.decode(errors="replace")[:500]}
@@ -1661,7 +1742,7 @@ class PoolHarness:
         # The strict active oracle needs published movement before stop/live I/O.
         # Reserve room for an EC ratio up to 2 and metadata; refuse an oversized
         # fixture before writing it instead of filling the environment's disks.
-        document = self.admin_json(case_id, "rebalance-fixture-capacity", "storageinfo")
+        document = self.admin_json(case_id, "rebalance-fixture-capacity", "storage")
         current = capacity_sample(document)
         logical_bytes = (self.args.fixture_objects - 3) * size + 4098
         required_free = logical_bytes * 2 / current["disk_count"] + 1024**3
@@ -1864,12 +1945,12 @@ class PoolHarness:
         self.wait_rebalance(case_id, operation_id, "active")
         live = self.exercise_live_io(case_id, bucket, prefix="during-rebalance")
         status, _, body = self.signed_request(
-            self.args.endpoint, "GET", f"{ADMIN_PREFIX}/rebalance/status"
+            self.args.endpoint, "GET", f"{ADMIN_PREFIX}/rebalance", query="view=DETAIL"
         )
         self.save_json(case_id, "rebalance-live-after-io.json", {
             "httpStatus": status, "body": body.decode(errors="replace")
         })
-        if status != 200 or not rebalance_active(json.loads(body), operation_id, require_progress=True):
+        if status != 200 or not rebalance_active(rebalance_detail(json.loads(body)), operation_id, require_progress=True):
             raise AssertionError("rebalance did not remain active across the live-I/O window")
         self.wait_rebalance(case_id, operation_id, "complete")
         self.assert_inventory(case_id, self.client, bucket, inventory + live, "rebalance-live-final")
@@ -2315,7 +2396,7 @@ class PoolHarness:
         def probe() -> tuple[bool, Any]:
             nonlocal attempt
             attempt += 1
-            status, _, body = self.signed_request(self.args.endpoint, "GET", f"{ADMIN_PREFIX}/decommission/status")
+            status, _, body = self.signed_request(self.args.endpoint, "GET", f"{ADMIN_PREFIX}/decommissions", query="view=DETAIL")
             if status != 200:
                 raise PoolStatusError(f"MPU drain status returned HTTP {status}")
             document = json.loads(body)
@@ -2331,7 +2412,7 @@ class PoolHarness:
             nonlocal node_attempt
             node_attempt += 1
             documents = [
-                self.admin_json(case_id, f"mpu-drain-blocked-{node_attempt}-node-{index}", "decommission/status", endpoint=endpoint)
+                self.admin_json(case_id, f"mpu-drain-blocked-{node_attempt}-node-{index}", "decommissions", endpoint=endpoint)
                 for index, endpoint in enumerate(self.args.node_endpoint)
             ]
             matched = [decommission_multipart_blocked(document, 0) for document in documents]
@@ -2507,7 +2588,7 @@ class PoolHarness:
             )
         )
         status, _, body = self.signed_request(
-            self.args.endpoint, "GET", f"{ADMIN_PREFIX}/decommission/status"
+            self.args.endpoint, "GET", f"{ADMIN_PREFIX}/decommissions", query="view=DETAIL"
         )
         if status != 200 or not decommission_active(json.loads(body), 0, require_progress=True):
             raise AssertionError("decommission did not remain active across concurrent I/O")
@@ -2675,56 +2756,34 @@ class PoolHarness:
         bucket = self.create_bucket(case_id)
         inventory = self.put_inventory(case_id, bucket, count=16)
 
-        before_status = self.admin_json(case_id, "maintenance-status-before", "pools/maintenance/status")
+        before_status = self.admin_json(case_id, "maintenance-status-before", "poolMaintenance")
         pid_before = int(before_status["processPid"])
         gen_before = int(before_status["topologyGeneration"])
 
-        _, entered = self.admin_post_json(
-            case_id,
-            "maintenance-enter-expand",
-            "pools/maintenance/enter",
-            {"mode": "expand", "reason": "validation hot-reload expand"},
-        )
-        if not entered.get("active") or not entered.get("configLocked"):
-            raise AssertionError(f"expand maintenance mode failed to lock configuration: {entered!r}")
+        control = self.pool_control(case_id)
+        entered = control.enter("EXPAND", "validation hot-reload expand")
 
         self.hook(case_id, "prepare-expanded-pool", self.args.topology_hook, ("--layout", "prepare-expand"))
         inventory += self.put_inventory(case_id, bucket, count=4, prefix="maintenance")
         self.assert_inventory(case_id, self.client, bucket, inventory, "during-expand-maintenance")
 
-        _, check_report = self.admin_post_json(
-            case_id,
-            "config-check-expand",
-            "pools/config/check",
-            {"mode": "expand"},
-        )
-        if not check_report.get("valid") or not check_report.get("canExitMaintenance"):
-            raise AssertionError(f"expand config check did not pass: {check_report!r}")
+        config = control.config(None)
+        checked = control.validate(entered, config)
+        if not checked["valid"] or checked["issues"] or not checked.get("candidateVolumes"):
+            raise AssertionError(f"expand config check did not pass: {checked!r}")
 
         def expanded_pool_ready() -> tuple[bool, Any]:
-            _, report = self.admin_post_json(case_id, "preflight-expand", "pools/preflight", {"mode": "expand"})
-            return bool(report.get("ready") and report.get("readyForHotReload")), report
+            report = control.validate(entered, config, preflight=True)
+            return plan_ready(report), report
 
-        self.wait_until(case_id, "expanded pool ready for hot reload", expanded_pool_ready)
-
-        _, reload_outcome = self.admin_post_json(
-            case_id,
-            "maintenance-exit-expand",
-            "pools/maintenance/exit",
-            {"apply": True, "mode": "expand"},
-        )
-        if not reload_outcome.get("reloaded") or not reload_outcome.get("zeroDowntime"):
-            raise AssertionError(f"expand hot-reload did not report zero-downtime reload: {reload_outcome!r}")
-        if int(reload_outcome["processPid"]) != pid_before:
-            raise AssertionError(
-                f"expand hot-reload changed process PID ({pid_before} -> {reload_outcome['processPid']})"
-            )
-        if int(reload_outcome["newGeneration"]) <= gen_before:
-            raise AssertionError(
-                f"expand hot-reload did not advance topology generation ({gen_before} -> {reload_outcome['newGeneration']})"
-            )
-        if int(reload_outcome["newPoolCount"]) <= int(reload_outcome["previousPoolCount"]):
-            raise AssertionError(f"expand hot-reload did not increase pool count: {reload_outcome!r}")
+        plan = self.wait_until(case_id, "expanded pool ready for hot reload", expanded_pool_ready)
+        if checked["candidateVolumes"] != plan["candidateVolumes"] or plan["etag"] != checked["etag"]:
+            raise AssertionError("the expansion topology changed during preflight")
+        after = control.reload(entered, plan, self.args.timeout)
+        if after["processPid"] != pid_before or int(after["topologyGeneration"]) <= gen_before:
+            raise AssertionError("expand changed process PID or did not advance the topology")
+        if len(after["activeVolumes"]) <= len(before_status["activeVolumes"]):
+            raise AssertionError("expand hot-reload did not increase the pool count")
 
         self.current_layout = "expanded"
         self.pool_snapshot(case_id, "after-hot-reload", 2)
@@ -2736,7 +2795,7 @@ class PoolHarness:
         self.wait_decommission(case_id, 0, "complete", label="before-hot-reload-decommission")
 
         endpoint = self.retained_pool_endpoints()[0]
-        before_status = self.admin_json(case_id, "maintenance-status-before-decom", "pools/maintenance/status", endpoint=endpoint)
+        before_status = self.admin_json(case_id, "maintenance-status-before-decom", "poolMaintenance", endpoint=endpoint)
         pid_before = int(before_status["processPid"])
         gen_before = int(before_status["topologyGeneration"])
         active_volumes = list(before_status.get("activeVolumes", []))
@@ -2744,64 +2803,19 @@ class PoolHarness:
             raise AssertionError(f"decommission hot-reload requires at least 2 active volumes: {active_volumes!r}")
         surviving_volumes = active_volumes[1:]
 
-        _, entered = self.admin_post_json(
-            case_id,
-            "maintenance-enter-decom",
-            "pools/maintenance/enter",
-            {"mode": "decommission", "reason": "validation hot-reload decommission"},
-            endpoint=endpoint,
-        )
-        if not entered.get("active") or not entered.get("configLocked"):
-            raise AssertionError(f"decommission maintenance mode failed to lock configuration: {entered!r}")
-
-        _, check_report = self.admin_post_json(
-            case_id,
-            "config-check-decom",
-            "pools/config/check",
-            {"mode": "decommission", "volumes": surviving_volumes},
-            endpoint=endpoint,
-        )
-        if not check_report.get("valid") or not check_report.get("canExitMaintenance"):
-            raise AssertionError(f"decommission config check did not pass: {check_report!r}")
-
-        _, preflight_report = self.admin_post_json(
-            case_id,
-            "preflight-decom",
-            "pools/preflight",
-            {"mode": "decommission", "volumes": surviving_volumes},
-            endpoint=endpoint,
-        )
-        if not preflight_report.get("ready") or not preflight_report.get("readyForHotReload"):
-            raise AssertionError(f"decommission preflight did not pass: {preflight_report!r}")
-
-        _, reload_outcome = self.admin_post_json(
-            case_id,
-            "maintenance-exit-decom",
-            "pools/maintenance/exit",
-            {"apply": True, "mode": "decommission", "volumes": surviving_volumes},
-            endpoint=endpoint,
-        )
-        if not reload_outcome.get("reloaded") or not reload_outcome.get("zeroDowntime"):
-            raise AssertionError(f"decommission hot-reload did not report zero-downtime reload: {reload_outcome!r}")
-        if int(reload_outcome["processPid"]) != pid_before:
-            raise AssertionError(
-                f"decommission hot-reload changed process PID ({pid_before} -> {reload_outcome['processPid']})"
-            )
-        if int(reload_outcome["newGeneration"]) <= gen_before:
-            raise AssertionError(
-                f"decommission hot-reload did not advance topology generation ({gen_before} -> {reload_outcome['newGeneration']})"
-            )
-        if int(reload_outcome["newPoolCount"]) != len(surviving_volumes):
-            raise AssertionError(f"decommission hot-reload reported unexpected pool count: {reload_outcome!r}")
-
-        status = self.admin_json(case_id, "maintenance-status-after-decom", "pools/maintenance/status", endpoint=endpoint)
-        if (
-            status.get("active") is not False
-            or status.get("processPid") != pid_before
-            or status.get("topologyGeneration") != reload_outcome["newGeneration"]
-            or status.get("activeVolumes") != surviving_volumes
-        ):
-            raise AssertionError(f"surviving peer did not publish the reloaded topology: {status!r}")
+        control = self.pool_control(case_id, endpoint)
+        entered = control.enter("DECOMMISSION", "validation hot-reload decommission")
+        config = control.config(surviving_volumes)
+        checked = control.validate(entered, config)
+        if not checked["valid"] or checked["issues"] or checked.get("candidateVolumes") != surviving_volumes:
+            raise AssertionError(f"decommission config check did not pass: {checked!r}")
+        plan = control.validate(entered, config, preflight=True)
+        if not plan_ready(plan) or plan["candidateVolumes"] != surviving_volumes or plan["etag"] != checked["etag"]:
+            raise AssertionError("the decommission preflight did not confirm the surviving pools")
+        after = control.reload(entered, plan, self.args.timeout)
+        if (after["processPid"] != pid_before or int(after["topologyGeneration"]) <= gen_before
+                or after["activeVolumes"] != surviving_volumes):
+            raise AssertionError("surviving peer did not publish the new topology in the same process")
         self.current_layout = "retired"
         self.select_control_endpoint("retired")
         self.pool_snapshot(case_id, "after-decommission-hot-reload", len(surviving_volumes))
@@ -2809,62 +2823,51 @@ class PoolHarness:
 
     def case_hot_reload_negative_guards(self, case_id: str) -> None:
         bucket, inventory = self.seed_and_expand(case_id)
-        before_status = self.admin_json(case_id, "maintenance-status-guards", "pools/maintenance/status")
+        before_status = self.admin_json(case_id, "maintenance-status-guards", "poolMaintenance")
         active_volumes = list(before_status.get("activeVolumes", []))
-        gen_before = int(before_status["topologyGeneration"])
-
-        _, entered = self.admin_post_json(
-            case_id,
-            "maintenance-enter-guards",
-            "pools/maintenance/enter",
-            {"mode": "expand", "reason": "negative guard validation"},
-        )
-        if not entered.get("active"):
-            raise AssertionError(f"failed to enter maintenance mode for guard test: {entered!r}")
-
+        control = self.pool_control(case_id)
+        entered = control.enter("EXPAND", "negative guard validation")
         if len(active_volumes) < 2:
             raise AssertionError(f"guard validation requires two active pools: {active_volumes!r}")
-        duplicate = {"mode": "expand", "volumes": [*active_volumes, active_volumes[-1]]}
-        # Retaining the coordinator's pool lets the removal reach the decommission guard.
-        candidates = [
-            ("bad-syntax", {"mode": "expand", "volumesSpec": '"unterminated-quote'}, ("unclosed quote", "unterminated")),
-            ("duplicate-endpoint", duplicate, ("duplicate", "not unique")),
-            ("undrained-remove", {"mode": "decommission", "volumes": active_volumes[:-1]}, ("not been decommissioned", "not completed decommission")),
-        ]
-        for label, candidate, reasons in candidates:
-            for name, route, flags in [
-                ("config-check", "pools/config/check", ("valid", "canExitMaintenance")),
-                ("preflight", "pools/preflight", ("ready", "readyForHotReload")),
-            ]:
-                _, report = self.admin_post_json(case_id, f"{name}-{label}", route, candidate)
-                errors = report.get("errors", [])
-                if any(report.get(flag) is not False for flag in flags) or not any(
-                    reason in str(error).lower() for reason in reasons for error in errors
-                ):
-                    raise AssertionError(f"{name} did not reject {label} for the expected reason: {report!r}")
+        # Retain the coordinator so that an undrained removal reaches the movement guard.
+        for label, volumes, reasons in (
+            ("bad-syntax", ['"unterminated-quote'], {"INVALID_REQUEST"}),
+            ("duplicate-endpoint", [*active_volumes, active_volumes[-1]], {"ENDPOINT_SYNTAX", "POOL_GEOMETRY"}),
+            ("undrained-remove", active_volumes[:-1], {"TOPOLOGY_TRANSITION", "INVALID_TOPOLOGY"}),
+        ):
+            for preflight in (False, True):
+                report = control.validate(entered, control.config(volumes), preflight=preflight,
+                                          expected=(400,) if label == "bad-syntax" else (200,))
+                if label == "bad-syntax":
+                    observed = {report["error"]["details"][0]["reason"]}
+                else:
+                    if report.get("valid") is not False or "planId" in report:
+                        raise AssertionError(f"{label} was admitted")
+                    observed = {issue["reason"] for issue in report["issues"]}
+                if not observed.intersection(reasons):
+                    raise AssertionError(f"{label} was rejected for an unrelated reason: {observed}")
 
-        _, blocked = self.admin_post_json(
-            case_id, "rebalance-blocked-by-maintenance", "rebalance/start", {}, expected_status=(400, 409, 412),
-        )
-        if "maintenance" not in str(blocked).lower():
-            raise AssertionError(f"rebalance was rejected for an unrelated reason: {blocked!r}")
-        self.admin_post_json(
-            case_id, "reload-blocked-by-preflight", "pools/maintenance/exit", {**duplicate, "apply": True}, expected_status=412,
-        )
+        blocked = control.request("POST", "cluster:startRebalance", {}, expected=(409, 412))
+        if blocked["error"]["details"][0]["reason"] not in {"OPERATION_ABORTED", "PRECONDITION_FAILED"}:
+            raise AssertionError(f"unexpected rebalance rejection: {blocked!r}")
+        if control.window()["maintenanceId"] != entered["maintenanceId"]:
+            raise AssertionError("maintenance changed while verifying the rebalance rejection")
+        # V5 never issues a plan for an invalid candidate. Require the server
+        # to reject a submission without its sealed preflight proof.
+        control.request("POST", "pools:reload", {
+            "maintenanceId": entered["maintenanceId"], "etag": control.inventory()[0],
+            "planId": "invalid-plan", "requestId": request_id(),
+        }, expected=(400, 412))
 
         def check_status(label: str, active: bool) -> None:
-            status = self.admin_json(case_id, label, "pools/maintenance/status")
+            status = self.admin_json(case_id, label, "poolMaintenance")
             if status.get("active") is not active or status.get("configLocked") is not active or any(
                 status.get(field) != before_status[field] for field in ("processPid", "topologyGeneration", "activeVolumes")
             ):
                 raise AssertionError(f"unexpected live state after {label}: {status!r}")
 
         check_status("after-rejected-apply", True)
-        _, aborted = self.admin_post_json(
-            case_id, "maintenance-abort-guards", "pools/maintenance/exit", {"apply": False},
-        )
-        if aborted.get("aborted") is not True or aborted.get("reloaded") is not False or aborted.get("newGeneration") != gen_before:
-            raise AssertionError(f"aborting maintenance returned unexpected outcome: {aborted!r}")
+        control.abort(entered)
         check_status("after-maintenance-abort", False)
         self.assert_inventory(case_id, self.client, bucket, inventory, "after-negative-guards-abort")
 
@@ -3415,6 +3418,8 @@ def parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--endpoint", default=os.environ.get("RUSTFS_POOL_ENDPOINT"))
     parser.add_argument("--node-endpoint", action="append", required=True)
+    parser.add_argument("--admin-endpoint", required=True)
+    parser.add_argument("--node-admin-endpoint", action="append", required=True)
     parser.add_argument("--access-key", default=os.environ.get("RUSTFS_ACCESS_KEY"))
     parser.add_argument("--secret-key", default=os.environ.get("RUSTFS_SECRET_KEY"))
     parser.add_argument("--region", default=os.environ.get("RUSTFS_REGION", "us-east-1"))

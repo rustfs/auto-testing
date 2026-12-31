@@ -3,13 +3,12 @@
 import hashlib
 import json
 import time
-from urllib.parse import quote
 
 try:
-    from .heal_probe import Probe, payload, require
+    from .heal_probe import Probe, automatic_read, automatic_status, payload, require
     from .scanner_repair import JournalWindow
 except ImportError:
-    from heal_probe import Probe, payload, require
+    from heal_probe import Probe, automatic_read, automatic_status, payload, require
     from scanner_repair import JournalWindow
 
 
@@ -86,12 +85,11 @@ def tracked_read_task(probe, fleet, bucket, branch, entry):
     # start, stop, retry or deep verifier contributes to this repair proof.
     endpoint = "node" + str(fleet.nodes.index(node) + 1)
     status_probe = Probe(probe.binding, endpoint)
-    path = "/rustfs/admin/v3/heal/" + quote(bucket, safe="") + "/" + quote(entry["key"], safe="/")
     while True:
-        observed = fleet.record("read-source-task-status", status_probe.admin(path, [("clientToken", token)], b""))
+        observed = fleet.record("read-source-task-status", automatic_read(status_probe, token, bucket, entry["key"]))
         require(observed.get("httpStatus") == 200 and isinstance(observed.get("response"), dict),
                 "ReadRepair task cannot be queried by its exact source ID")
-        status = observed["response"]
+        status = automatic_status(observed["response"], token, bucket, entry["key"])
         if status.get("summary") != "running": break
         require(time.monotonic() < deadline, "ReadRepair task did not finish before the physical repair budget")
         time.sleep(0.2)

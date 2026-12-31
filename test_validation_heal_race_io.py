@@ -2,6 +2,7 @@
 import copy
 from contextlib import ExitStack
 from pathlib import Path
+import json
 import tempfile
 from types import SimpleNamespace
 import unittest
@@ -258,7 +259,15 @@ class RaceIoTests(unittest.TestCase):
                 fleet.snapshot.return_value = {'vm000':{'files':[],'formats':[]}}
                 fleet.remote.return_value = {}
                 fleet.cleanup.return_value = True
-                probe = Mock(); probe.admin.side_effect = lambda *a:(trace.append('admin') or {'httpStatus':200,'response':{'clientToken':'token'}})
+                def admin(path, query, body):
+                    self.assertTrue(path.startswith('heal/'))
+                    if body and json.loads(body).get('nolock'):
+                        trace.append('refused-nolock')
+                        return {'path':'/rustfs/admin/v5/healJobs','httpStatus':400,
+                                'response':{'error':{'code':400,'status':'INVALID_ARGUMENT','details':[{'reason':'INVALID_REQUEST','domain':'admin.rustfs.com'}]}}}
+                    trace.append('admin')
+                    return {'httpStatus':200,'response':{'jobId':'token'}}
+                probe = Mock(); probe.admin.side_effect = admin
                 probe.inventory.return_value = {'entries':expected}
                 def cap(f,c,b,enabled,*,nodes):
                     self.assertIs(f,fleet); self.assertEqual(nodes,['vm000']); trace.append('cap-on' if enabled else 'cap-off')
@@ -276,7 +285,8 @@ class RaceIoTests(unittest.TestCase):
                 args = SimpleNamespace(evidence=root/'evidence',candidate=candidate,rc_bin=rc,tool_directory=root,
                                        testing_commit='helper',binary_sha='binary',case_id=case_id)
                 with self.assertRaises(ReachedTerminalBoundary): driver.run_branch(args,'H1',['vm000'],branch)
-                self.assertEqual(trace[:trace.index('terminal')+1],['cap-on','admin','foreground','cap-off','terminal'])
+                admission = ['refused-nolock','admin'] if driver is nolock else ['admin']
+                self.assertEqual(trace[:trace.index('terminal')+1],['cap-on',*admission,'foreground','cap-off','terminal'])
 
 
 if __name__ == '__main__': unittest.main()
