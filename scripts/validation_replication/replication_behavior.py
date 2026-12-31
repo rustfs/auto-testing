@@ -91,6 +91,7 @@ def without_response_metadata(value: dict[str, Any]) -> dict[str, Any]:
 class Site:
     id: str
     endpoint: str
+    admin_endpoint: str
     access_key: str
     secret_key: str
 
@@ -204,8 +205,14 @@ class ReplicationHarness:
         self.expected_rc_binary_sha256 = os.environ.get(
             "RUSTFS_EXPECTED_RC_SHA256", ""
         ).lower()
-        self.site_a = Site("site-a", args.endpoint_a.rstrip("/"), args.access_key, args.secret_key)
-        self.site_b = Site("site-b", args.endpoint_b.rstrip("/"), args.access_key, args.secret_key)
+        self.site_a = Site(
+            "site-a", args.endpoint_a.rstrip("/"), args.admin_endpoint_a.rstrip("/"),
+            args.access_key, args.secret_key,
+        )
+        self.site_b = Site(
+            "site-b", args.endpoint_b.rstrip("/"), args.admin_endpoint_b.rstrip("/"),
+            args.access_key, args.secret_key,
+        )
         self.alias_a = f"rv-a-{safe_name(args.run_id)[-12:]}"
         self.alias_b = f"rv-b-{safe_name(args.run_id)[-12:]}"
         self.client_a = self.s3_client(self.site_a)
@@ -361,6 +368,8 @@ class ReplicationHarness:
                     site.endpoint,
                     site.access_key,
                     site.secret_key,
+                    "--admin-endpoint",
+                    site.admin_endpoint,
                     "--bucket-lookup",
                     "path",
                 ],
@@ -426,7 +435,8 @@ class ReplicationHarness:
         content_type: str | None = None,
         timeout: float = 30,
     ) -> tuple[int, dict[str, str], bytes]:
-        url = f"{site.endpoint}{urllib.parse.quote(path, safe='/-._~')}"
+        endpoint = site.admin_endpoint if path.startswith("/rustfs/admin/v5/") else site.endpoint
+        url = f"{endpoint}{urllib.parse.quote(path, safe='/-._~')}"
         if query:
             url += f"?{query}"
         payload = body or b""
@@ -447,6 +457,14 @@ class ReplicationHarness:
                 return response.status, dict(response.headers.items()), response.read()
         except urllib.error.HTTPError as exc:
             return exc.code, dict(exc.headers.items()), exc.read()
+
+    def replication_metrics(self, site: Site, bucket: str) -> tuple[int, dict[str, str], bytes]:
+        return self.signed_request(
+            site,
+            "GET",
+            "/rustfs/admin/v5/replicationMetrics",
+            query=urllib.parse.urlencode({"bucket": bucket, "view": "DETAIL"}),
+        )
 
     def admin_request(
         self,
@@ -1782,12 +1800,7 @@ class ReplicationHarness:
             "status-list",
             ["bucket", "replication", "list", f"{self.alias_a}/{source}", "--force"],
         )
-        raw_status, raw_headers, raw_body = self.admin_request(
-            self.site_a,
-            "GET",
-            "replicationmetrics",
-            query=urllib.parse.urlencode({"bucket": source}),
-        )
+        raw_status, raw_headers, raw_body = self.replication_metrics(self.site_a, source)
         raw_document = {
             "httpStatus": raw_status,
             "headers": raw_headers,
@@ -3781,7 +3794,9 @@ def parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--module", choices=("bucket", "site"), required=True)
     parser.add_argument("--endpoint-a", default=os.environ.get("RUSTFS_REPLICATION_ENDPOINT_A"))
+    parser.add_argument("--admin-endpoint-a", default=os.environ.get("RUSTFS_REPLICATION_ADMIN_ENDPOINT_A"))
     parser.add_argument("--endpoint-b", default=os.environ.get("RUSTFS_REPLICATION_ENDPOINT_B"))
+    parser.add_argument("--admin-endpoint-b", default=os.environ.get("RUSTFS_REPLICATION_ADMIN_ENDPOINT_B"))
     parser.add_argument("--access-key", default=os.environ.get("RUSTFS_ACCESS_KEY"))
     parser.add_argument("--secret-key", default=os.environ.get("RUSTFS_SECRET_KEY"))
     parser.add_argument("--region", default=os.environ.get("RUSTFS_REGION", "us-east-1"))
@@ -3816,13 +3831,18 @@ def parse_args() -> argparse.Namespace:
     selection_mode_was_explicit = args.selection_mode is not None
     if not args.endpoint_a or not args.endpoint_b or not args.access_key or not args.secret_key:
         parser.error("both endpoints and the administrator access/secret keys are required")
+    if not args.admin_endpoint_a or not args.admin_endpoint_b:
+        parser.error("both management endpoints are required")
     endpoint_identities: list[tuple[str, int]] = []
-    for endpoint in (args.endpoint_a, args.endpoint_b):
+    for endpoint in (args.endpoint_a, args.endpoint_b, args.admin_endpoint_a, args.admin_endpoint_b):
         identity = _site_endpoint_identity(endpoint)
         if identity is None:
             parser.error("replication endpoints must be absolute HTTP(S) URLs")
+        parsed = urllib.parse.urlsplit(endpoint)
+        if parsed.username is not None or parsed.query or parsed.fragment or parsed.path not in ("", "/"):
+            parser.error("replication endpoints must be HTTP(S) origins without credentials")
         endpoint_identities.append(identity)
-    if len(set(endpoint_identities)) != 2:
+    if len(set(endpoint_identities)) != len(endpoint_identities):
         parser.error("replication endpoints must be distinct")
     if args.timeout <= 0 or args.poll_interval <= 0 or args.negative_window <= 0:
         parser.error("timing values must be positive")

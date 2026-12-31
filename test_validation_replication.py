@@ -28,6 +28,16 @@ def replication_behavior():
 
 
 class ReplicationContractTest(unittest.TestCase):
+    def test_bucket_metrics_select_detail_on_v5(self):
+        with replication_behavior() as rb:
+            harness = rb.ReplicationHarness.__new__(rb.ReplicationHarness)
+            site = rb.Site("site-a", "http://host:9000", "http://host:9001", "access", "secret")
+            with mock.patch.object(harness, "signed_request") as request:
+                harness.replication_metrics(site, "a-bucket")
+                request.assert_called_once_with(
+                    site, "GET", "/rustfs/admin/v5/replicationMetrics", query="bucket=a-bucket&view=DETAIL"
+                )
+
     def test_catalog_and_fixture_selection(self) -> None:
         self.assertEqual(18, len(BUCKET_CASE_IDS))
         self.assertEqual(20, len(SITE_CASE_IDS))
