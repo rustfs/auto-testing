@@ -171,6 +171,56 @@ def check_login(node, user):
                 "The permission check disagreed with the caller's access")
 
 
+def exercise_user_binding(nodes, user):
+    left, right = nodes
+    principal = "users/" + user.access_key
+    target = "policies/listbuckets"
+    document = {"document": policy("s3:ListAllMyBuckets")}
+    created = right.call("POST", f"policies?policyId=listbuckets&requestId={uuid4()}", document)
+
+    def binding(node):
+        page = node.call("POST", "policyBindings:search", {"principals": [principal]})
+        row, = page["policyBindings"]
+        require(row["principal"] == principal and not page.get("nextPageToken"), "Ambiguous user binding")
+        return row
+
+    empty = binding(left)
+    require(empty["policies"] == [], "Fresh user already has a direct policy")
+    attach = {"principal": principal, "policies": [target], "etag": empty["etag"], "requestId": str(uuid4())}
+    bound = right.call("POST", "policyBindings:attach", attach)
+    require(bound["policies"] == [target] and binding(left) == bound, "Binding did not reach the peer")
+    require(left.call("POST", "policyBindings:attach", attach) == bound, "Binding replay changed")
+    left.call("POST", "policyBindings:detach", {**attach, "requestId": str(uuid4())}, expected=409)
+    delete = target + "?" + urlencode({"etag": created["etag"], "requestId": uuid4()})
+    left.call("DELETE", delete, expected=412)
+    for node in nodes:
+        node.list_buckets(user, 200)
+
+    removed = left.call("POST", "policyBindings:detach", {**attach, "etag": bound["etag"], "requestId": str(uuid4())})
+    require(removed["policies"] == [] and binding(right) == removed, "Removal did not reach the peer")
+    for node in nodes:
+        node.list_buckets(user, 403)
+    replace = {"principal": principal, "policies": [target], "etag": removed["etag"], "requestId": str(uuid4())}
+    restored = right.call("POST", "policyBindings:replace", replace)
+    require(restored["policies"] == [target] and binding(left) == restored, "Replacement did not reach the peer")
+    for node in nodes:
+        node.list_buckets(user, 200)
+    clear = {**replace, "policies": [], "etag": restored["etag"], "requestId": str(uuid4())}
+    cleared = left.call("POST", "policyBindings:replace", clear)
+    require(cleared["policies"] == [] and binding(right) == cleared, "Clearing did not reach the peer")
+    for node in nodes:
+        node.list_buckets(user, 403)
+    require(left.call("DELETE", delete) == {}, "Missing deletion receipt")
+    right.call("GET", target, expected=404)
+    replacement = right.call("POST", f"policies?policyId=listbuckets&requestId={uuid4()}", document)
+    require(replacement["etag"] != created["etag"], "Recreated policy reused its revision")
+    require(right.call("DELETE", delete) == {}, "Policy deletion replay changed")
+    for node in nodes:
+        require(node.call("GET", target)["etag"] == replacement["etag"], "Replay removed the replacement")
+        node.list_buckets(user, 403)
+    print("PASS binding revisions, immediate peer access, revocation and deletion replay", flush=True)
+
+
 def exercise(nodes):
     left, right = nodes
     user = new_credentials()
@@ -209,6 +259,9 @@ def exercise(nodes):
         node.list_buckets(user, 403)
         node.call("POST", policy_query, original, as_user=user, expected=403)
     print("PASS create replay and permission checks", flush=True)
+    exercise_user_binding(nodes, user)
+    current = left.call("GET", path + "?view=DETAIL")
+    require(current["etag"] == created["etag"], "Changing a binding rotated user credentials")
 
     edits = [
         ("POST", API + path + ":setAccess",
