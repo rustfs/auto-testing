@@ -26,6 +26,8 @@ on:
       - test_perf_gate.py
       - scripts/publish_daily_report.py
       - scripts/test_publish_daily_report.py
+      - scripts/test_report_delivery.py
+      - scripts/test_test_report_delivery.py
   workflow_dispatch:
     inputs:
       smoke_image:
@@ -113,7 +115,7 @@ jobs:
             test_validation_ilm.py \
             test_validation_replication.py \
             test_rustfs_performance_testing.py
-          python3 -B -m unittest -v scripts.test_publish_daily_report
+          python3 -B -m unittest -v scripts.test_publish_daily_report scripts.test_test_report_delivery
           (cd scripts && python3 -B -m unittest -v test_functional_dispatch.py test_prepare_functional_package.py)
 
       - name: Verify smoke topology and performance gate dry-run contracts

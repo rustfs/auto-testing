@@ -12,11 +12,13 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-# Downstream of rustfs Nightly. rustfs stays upstream-only: after the immutable
-# R2 candidate and this repo's Release tag `nightly` both succeed, Nightly sends
-# repository_dispatch type nightly-candidate-ready. Vault/KMS lanes stay on
-# rustfs and do not gate this chain. Phase 1 keeps the rustfs workflow_run
-# chain running in parallel; this workflow does not listen for workflow_run.
+# Downstream of rustfs Nightly and formal releases. rustfs stays upstream-only:
+# after the immutable R2 candidate and this repo's Release tag `nightly` both
+# succeed, Nightly sends repository_dispatch type nightly-candidate-ready.
+# A published x.y.z GitHub Release sends formal-release-ready. Vault/KMS lanes
+# stay on rustfs and do not gate this chain. Phase 1 keeps the rustfs
+# workflow_run chain running in parallel; this workflow does not listen for
+# workflow_run.
 #
 # client_payload has at most 10 top-level properties. The schema 2 object is
 # nested under candidate. package_url is the immutable R2 object. latest_alias_url
@@ -24,10 +26,17 @@
 #   event_type, source_repo, candidate, latest_alias_url, auto_testing_release,
 #   channel, deb_date, nightly_workflow
 #
-# Optional re-verify downloads nightly-candidate-* from rustfs/rustfs with
-# secrets.PF_TESTING_GH_TOKEN (actions:read). AUTO_TESTING_DISPATCH_TOKEN is the
-# upstream dispatch secret and is not read here. Suites check out this
-# repository; there is no cross-repo harness pin.
+# formal-release-ready client_payload fields:
+#   event_type, source_repo, version, source_sha, package_url, package_sha256
+# The receiver rejects any other field set, a non-x.y.z version, or a package
+# URL that is not the matching GitHub Release Debian asset. HTTP 204 from the
+# upstream dispatch is only API acceptance; this workflow validates the payload
+# before suites run.
+#
+# Optional re-verify downloads nightly-candidate-* or the formal release asset
+# from rustfs/rustfs with secrets.PF_TESTING_GH_TOKEN (actions:read).
+# AUTO_TESTING_DISPATCH_TOKEN is the upstream dispatch secret and is not read
+# here. Suites check out this repository; there is no cross-repo harness pin.
 #
 # Reusable workflows run from this driver's commit in one Actions run. Nightly
 # runs performance first, scales the shared PF VMSS down, then starts the
@@ -171,7 +180,7 @@ on:
         required: false
         default: '1'
   repository_dispatch:
-    types: [nightly-candidate-ready]
+    types: [nightly-candidate-ready, formal-release-ready]
 
 permissions:
   contents: read

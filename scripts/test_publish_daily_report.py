@@ -4,6 +4,7 @@ import base64
 from pathlib import Path
 import tempfile
 import unittest
+from unittest import mock
 
 if __package__:
     from . import publish_daily_report as report
@@ -170,6 +171,9 @@ class DailyReportTest(unittest.TestCase):
                 self.assertIn("if: ${{ always() }}", text)
                 self.assertIn("continue-on-error: true", text)
                 self.assertIn("publish_daily_report.py --category ft", text)
+                self.assertIn("vars.TEST_REPORT_EMAIL_RECIPIENTS", text)
+                self.assertIn("secrets.TEST_REPORT_SMTP_PASSWORD", text)
+                self.assertIn("continue-on-error: true", text)
                 self.assertNotIn("repos/rustfs/dashboard/contents", text)
         performance = (workflows / "rustfs-performance-test.yml").read_text(encoding="utf-8")
         self.assertIn("name: Publish daily performance report", performance)
@@ -177,6 +181,8 @@ class DailyReportTest(unittest.TestCase):
         self.assertIn("name: Upload benchmark report (reports/YYYY-MM-DD.md)", performance)
         self.assertIn("reports/${REPORT_DATE}.md", performance)
         self.assertIn("continue-on-error: true", performance)
+        self.assertIn("scripts/test_report_delivery.py email", performance)
+        self.assertIn("REPORT_RELEASE_VERSION", performance)
         self.assertIn('if [ -z "${GH_TOKEN:-}" ]; then', performance)
         self.assertNotIn("repos/rustfs/dashboard/contents", performance)
         scanner_soak = (workflows / "rustfs-scanner-soak.yml").read_text(encoding="utf-8")
@@ -322,6 +328,55 @@ class DailyReportTest(unittest.TestCase):
                 server_url="https://github.com", repository="rustfs/rustfs",
                 commit="a" * 40, trigger="schedule", suite_outcome="success",
             )
+
+    def test_formal_release_section_records_version_source_and_package(self):
+        _, section = report.render_section(
+            category="ft", date="2026-12-31", suite="storage", run_id="11", attempt="1",
+            report_text="| Case | Status |\n| --- | --- |\n| FT-1 | PASS |\n",
+            server_url="https://github.com", repository="rustfs/auto-testing",
+            commit="a" * 40, trigger="repository_dispatch", suite_outcome="success",
+            release_version="1.1.0", source_sha="b" * 40,
+            package_url="https://github.com/rustfs/rustfs/releases/download/1.1.0/rustfs-linux-x86_64-gnu-v1.1.0.deb",
+            package_sha256="c" * 64,
+        )
+        self.assertIn("- **Release**: `1.1.0`", section)
+        self.assertIn("- **Source**: `" + "b" * 40 + "`", section)
+        self.assertIn("rustfs-linux-x86_64-gnu-v1.1.0.deb", section)
+        self.assertIn("- **Package SHA-256**: `" + "c" * 64 + "`", section)
+
+    def test_invalid_release_version_is_rejected(self):
+        with mock.patch.dict("os.environ", {"REPORT_RELEASE_VERSION": "1.1.0-rc.1"}, clear=False):
+            with self.assertRaisesRegex(ValueError, "formal x.y.z"):
+                report.release_identity_from_environment()
+        with mock.patch.dict("os.environ", {"REPORT_RELEASE_VERSION": "v1.1.0"}, clear=False):
+            with self.assertRaisesRegex(ValueError, "formal x.y.z"):
+                report.release_identity_from_environment()
+        with mock.patch.dict("os.environ", {"REPORT_RELEASE_VERSION": "1.1.0"}, clear=False):
+            self.assertEqual(report.release_identity_from_environment()["release_version"], "1.1.0")
+
+    def test_main_emails_non_release_reports_and_does_not_publish(self):
+        with tempfile.TemporaryDirectory() as tempdir:
+            report_file = Path(tempdir) / "report.md"
+            report_file.write_text("| Case | Status |\n| --- | --- |\n| FT-1 | PASS |\n", encoding="utf-8")
+            env = {
+                "SUITE": "storage",
+                "REPORT_FILE": str(report_file),
+                "REPORT_DATE": "2026-12-31",
+                "GITHUB_RUN_ID": "11",
+                "GITHUB_RUN_ATTEMPT": "1",
+                "GITHUB_SERVER_URL": "https://github.com",
+                "GITHUB_REPOSITORY": "rustfs/auto-testing",
+                "GITHUB_SHA": "a" * 40,
+                "GITHUB_EVENT_NAME": "repository_dispatch",
+                "SUITE_OUTCOME": "success",
+            }
+            with mock.patch.dict("os.environ", env, clear=False), \
+                    mock.patch.object(report, "publish_report") as published, \
+                    mock.patch.object(report, "deliver_email", return_value="skipped: TEST_REPORT_EMAIL_RECIPIENTS is not configured") as emailed, \
+                    mock.patch("sys.argv", ["publish_daily_report.py", "--category", "ft"]):
+                self.assertEqual(report.main(), 0)
+            published.assert_not_called()
+            emailed.assert_called_once()
 
 
 if __name__ == "__main__":
