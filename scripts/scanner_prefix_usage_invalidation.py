@@ -14,6 +14,7 @@ import secrets
 import socket
 import subprocess
 import tempfile
+from threading import Barrier
 import time
 
 if __package__:
@@ -237,17 +238,26 @@ def concurrent_prefix_samples(
     workers: int = 4,
     reads_per_worker: int = 4,
 ) -> list[dict]:
-    def worker() -> list[dict]:
-        rows: list[dict] = []
-        with closing(HTTPConnection(HOST, port, timeout=15)) as conn:
-            for _ in range(reads_per_worker):
-                rows.append(fetch_prefix_usage(port, access_key, secret_key, conn=conn))
-        return rows
+    # Start the cold readers together. A sibling query shares the bucket
+    # but must never inherit the result of a concurrent alpha/ request.
+    start = Barrier(workers + 1, timeout=15)
 
-    results: list[dict] = []
-    with ThreadPoolExecutor(max_workers=workers) as pool:
-        for batch in pool.map(lambda _: worker(), range(workers)):
-            results.extend(batch)
+    def worker(prefix: str) -> list[dict]:
+        with closing(HTTPConnection(HOST, port, timeout=15)) as conn:
+            start.wait()
+            return [fetch_prefix_usage(port, access_key, secret_key, prefix=prefix, conn=conn) for _ in range(reads_per_worker)]
+
+    with ThreadPoolExecutor(max_workers=workers + 1) as pool:
+        readers = [pool.submit(worker, PREFIX) for _ in range(workers)]
+        sibling = pool.submit(worker, "beta/")
+        results = [sample for reader in readers for sample in reader.result()]
+        assert_converged_and_monotonic(
+            sibling.result(),
+            expected_size=len(PAYLOAD_B1),
+            expected_objects=1,
+            stale_size=0,
+            phase="concurrent sibling beta/",
+        )
     return results
 
 
@@ -286,9 +296,9 @@ def exercise(binary: Path) -> dict:
                 phase="initial-scan",
             )
             warm_time = time.monotonic()
-            initial = fetch_prefix_usage(admin_port, access_key, secret_key)
+            initial = concurrent_prefix_samples(admin_port, access_key, secret_key)
             assert_converged_and_monotonic(
-                [initial],
+                initial,
                 expected_size=len(PAYLOAD_A1),
                 expected_objects=1,
                 stale_size=0,
@@ -319,13 +329,13 @@ def exercise(binary: Path) -> dict:
                 timeout_secs=25.0,
                 phase="post-put-scan",
             )
+            second_warm_time = time.monotonic()
+            post_put_samples = concurrent_prefix_samples(admin_port, access_key, secret_key)
             grow_elapsed = time.monotonic() - warm_time
             if grow_elapsed >= CACHE_TTL_SECS:
                 raise TimeoutError(
-                    f"post-put scan exceeded 30s cache TTL ({grow_elapsed:.2f}s), cannot prove invalidation beat TTL"
+                    f"post-put reads exceeded 30s cache TTL ({grow_elapsed:.2f}s), cannot prove invalidation beat TTL"
                 )
-            second_warm_time = time.monotonic()
-            post_put_samples = concurrent_prefix_samples(admin_port, access_key, secret_key)
             assert_converged_and_monotonic(
                 post_put_samples,
                 expected_size=len(PAYLOAD_A1) + len(PAYLOAD_A2),
@@ -349,12 +359,12 @@ def exercise(binary: Path) -> dict:
                 timeout_secs=25.0,
                 phase="post-delete-scan",
             )
+            post_delete_samples = concurrent_prefix_samples(admin_port, access_key, secret_key)
             shrink_elapsed = time.monotonic() - second_warm_time
             if shrink_elapsed >= CACHE_TTL_SECS:
                 raise TimeoutError(
-                    f"post-delete scan exceeded 30s cache TTL ({shrink_elapsed:.2f}s), cannot prove invalidation beat TTL"
+                    f"post-delete reads exceeded 30s cache TTL ({shrink_elapsed:.2f}s), cannot prove invalidation beat TTL"
                 )
-            post_delete_samples = concurrent_prefix_samples(admin_port, access_key, secret_key)
             assert_converged_and_monotonic(
                 post_delete_samples,
                 expected_size=len(PAYLOAD_A2),
@@ -370,7 +380,7 @@ def exercise(binary: Path) -> dict:
 
     return {
         "case_id": CASE_ID,
-        "initial_size": initial["usage"]["size"],
+        "initial_size": initial[0]["usage"]["size"],
         "grown_size": post_put_samples[-1]["usage"]["size"],
         "grow_elapsed_secs": round(grow_elapsed, 3),
         "shrunk_size": post_delete_samples[-1]["usage"]["size"],

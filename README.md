@@ -342,7 +342,7 @@ For native fixtures, build the library test executable in the candidate RustFS c
 
 ## Scanner prefix usage cache invalidation
 
-Run `python3 scripts/scanner_prefix_usage_invalidation.py --rustfs-bin /absolute/path/to/rustfs` with Python 3.10+ (stdlib only). The `scanner.prefix-usage-invalidation` case starts a four-disk scanner-enabled instance, warms the 30-second prefix usage cache on the V5 bucket usage view for the `alpha/` prefix, mutates `alpha/` with PUT and DELETE, waits on the V5 data usage snapshot for each certified scanner cycle without touching the prefix cache, checks that concurrent readers converge well within the 30-second cache TTL without regressing to stale cached values, and verifies unrelated sibling prefixes stay exact. Run `python3 -B -m unittest test_scanner_prefix_usage_invalidation.py` to check the response and monotonicity verifiers without a RustFS binary.
+Run `python3 scripts/scanner_prefix_usage_invalidation.py --rustfs-bin /absolute/path/to/rustfs` with Python 3.10+ (stdlib only). The `scanner.prefix-usage-invalidation` case starts a four-disk scanner-enabled instance and synchronizes four readers of the cold V5 bucket usage view for `alpha/` with one reader of `beta/`. After a PUT and a DELETE under `alpha/`, it waits for each certified V5 data usage snapshot without touching the prefix cache. It verifies all concurrent reads before the 30-second cache TTL expires and checks that sibling totals stay exact. The scanner unit tests count internal computations. Run `python3 -B -m unittest test_scanner_prefix_usage_invalidation.py` to check the response and monotonicity verifiers without a RustFS binary.
 
 ## Strict SSE contract cases
 

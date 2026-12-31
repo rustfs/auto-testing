@@ -4,10 +4,13 @@ import json
 import os
 from pathlib import Path
 import unittest
+from unittest.mock import patch
 
 from scripts.scanner_prefix_usage_invalidation import (
     BUCKET,
     PREFIX,
+    PAYLOAD_B1,
+    concurrent_prefix_samples,
     assert_converged_and_monotonic,
     exercise,
     verify_prefix_usage_response,
@@ -62,6 +65,22 @@ class ScannerPrefixUsageInvalidationTests(unittest.TestCase):
 
         with self.assertRaisesRegex(ValueError, "no post-convergence"):
             assert_converged_and_monotonic([], expected_size=3072, expected_objects=2, stale_size=1024, phase="post-put")
+
+    @patch("scripts.scanner_prefix_usage_invalidation.fetch_prefix_usage")
+    def test_concurrent_prefix_readers_keep_sibling_totals_separate(self, fetch):
+        def read(*args, prefix, conn):
+            size = 3072 if prefix == PREFIX else len(PAYLOAD_B1)
+            return sample_payload(size, 1, prefix=prefix.strip("/"))
+
+        fetch.side_effect = read
+        samples = concurrent_prefix_samples(0, "user", "secret", workers=8, reads_per_worker=2)
+        self.assertEqual(fetch.call_count, 18)
+        self.assertEqual(samples, [sample_payload(3072, 1)] * 16)
+
+        fetch.side_effect = None
+        fetch.return_value = sample_payload(3072, 1)
+        with self.assertRaisesRegex(ValueError, "concurrent sibling"):
+            concurrent_prefix_samples(0, "user", "secret")
 
     @unittest.skipUnless(os.environ.get("RUSTFS_BIN"), "set RUSTFS_BIN to test a local RustFS binary")
     def test_prefix_usage_invalidation_on_local_binary(self):
