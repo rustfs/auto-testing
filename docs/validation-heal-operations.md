@@ -241,28 +241,26 @@ Scanner, automatic, and MRF scenarios enable the corresponding fields item by it
 <a id="WAIT"></a>
 <a id="ADMIN_RAW"></a>
 
-### Raw Admin commands
+### V5 Heal job controls
 
-`SCOPE_PATH` is the encoded `/rustfs/admin/v3/heal/<bucket>/<key-or-prefix>`. Every byte of the key is URL-encoded, and root is `/rustfs/admin/v3/heal/`. pool and set in the JSON are the actual zero-based indexes, and they must not be fixed at 0 on H5. Example:
+`SCOPE_PATH` is a logical probe target. Use `heal/` for root or `heal/<bucket>/<percent-encoded-key-or-prefix>` for a scoped job. Set `pool` and `set` to the verified zero-based location when selecting a specific set. Omit both when no selector is required. Save the successful start evidence. Each subsequent invocation checks the run, binding, endpoint, target, job identity and revision before issuing a control request.
 
 ```bash
-hp start admin --path "$SCOPE_PATH" \
-  --body '{"recursive":false,"dryRun":false,"remove":false,"recreate":false,"scanMode":2,"updateParity":false,"nolock":false,"readRepair":false,"pool":0,"set":0}'
-TOKEN=$(jq -er '.observation.response.clientToken | select(type=="string" and length>0)' "$HEAL_REPORT/start.json")
-hp status-001 admin --path "$SCOPE_PATH" --query "clientToken=$TOKEN"
-hp stop admin --path "$SCOPE_PATH" --query "clientToken=$TOKEN" --query forceStop=true
-hp force-start admin --path "$SCOPE_PATH" --query forceStart=true --body-file heal-options.json
-# Keep the duplicate query and actually send it to the server for verification:
-hp invalid-duplicate admin --path "$SCOPE_PATH" --query clientToken=a \
-  --query clientToken=b --expect-http 400
+SCOPE_PATH="heal/$B/"
+hp start admin --path "$SCOPE_PATH" --body '{"recursive":true,"scanMode":2}'
+ADMISSION="$HEAL_REPORT/start.json"
+hp status-001 admin --path "$SCOPE_PATH" --admission "$ADMISSION"
+hp invalid-duplicate admin --path "$SCOPE_PATH" --query invalidCase=duplicate-query --expect-http 400
 ```
+
+For a cancellation scenario, run `hp stop admin --path "$SCOPE_PATH" --admission "$ADMISSION" --query cancel=true` while the owned job is still running. The probe submits the original ETag. Preserve a terminal refusal and never redirect cancellation to a replacement job.
 
 WAIT uses a bounded loop to save every response, not only the last green status. 900 seconds for an ordinary repair and 1800 seconds after a restart are starting test budgets. They must be pre-registered, and they are not a product SLO:
 
 ```bash
 for i in $(seq 1 900); do
   label=$(printf 'wait-%04d' "$i")
-  hp "$label" admin --path "$SCOPE_PATH" --query "clientToken=$TOKEN"
+  hp "$label" admin --path "$SCOPE_PATH" --admission "$ADMISSION"
   summary=$(jq -er '.observation.response.summary' "$HEAL_REPORT/$label.json")
   if [ "$summary" != running ]; then break; fi
   sleep 1
@@ -278,8 +276,8 @@ After the loop exits, a person or the candidate adapter checks: execution comple
 <a id="RC_STATUS"></a>
 
 ```bash
-hp background admin --path /rustfs/admin/v3/background-heal/status
-hp replacement admin --method GET --path /rustfs/admin/v4/heal/replacement-recovery
+hp background admin --method GET --path /rustfs/admin/v5/backgroundHeal
+hp replacement admin --method GET --path /rustfs/admin/v5/replacementRecovery --query view=DETAIL
 "$RC_BIN" --json --no-color admin heal status "$RC_ALIAS"
 ```
 
@@ -291,16 +289,16 @@ The rc must be this batch's frozen binary. The private RC_CONFIG_DIR and alias p
 ### Partial progress and incremental cursors
 
 ```bash
-hp cursor-001 admin --path "$SCOPE_PATH" --query "clientToken=$TOKEN" --query sinceSeq=0
-NEXT=$(jq -er '.observation.response.nextSeq - 1' "$HEAL_REPORT/cursor-001.json")
-hp cursor-002 admin --path "$SCOPE_PATH" --query "clientToken=$TOKEN" --query "sinceSeq=$NEXT"
+hp cursor-001 admin --path "$SCOPE_PATH" --admission "$ADMISSION" --query afterSequence=0
+NEXT=$(jq -er '.observation.response | select(.truncated == false and .nextSeq > 0) | .nextSeq - 1' "$HEAL_REPORT/cursor-001.json")
+hp cursor-002 admin --path "$SCOPE_PATH" --admission "$ADMISSION" --query "afterSequence=$NEXT"
 ```
 
 The evidence required for WINDOW is that the task is running and `0<processed<pre-frozen object total>`, combined with a snapshot of the target shards proving that files have indeed not yet been created. Save the observation response, the trigger command, and the target PID and generation. When processed alone is insufficient, an explicit target completed/expected set is required. Status and sampling latency must be shorter than the fault window. If it exceeds that window, judge NOT_OBSERVED. Do not unconditionally kill the process after a fixed sleep, and do not rerun without bound until a hit happens to occur.
 
 CURSOR saves nextSeq, minSeq, truncated, and items for every response. A gap from a cursor that is too old is an expected observation and must not be silently discarded. After cross-node operation and after a restart, group by task and epoch, and supplement evidence outside the bounded window with the complete manifest. DX 257 is the starting data volume. If it is still too fast, the next batch pre-registers additional load or a restricted fault layer, instead of temporarily changing the denominator in this batch.
 
-For a fixed candidate, `sinceSeq` is an exclusive cursor and `nextSeq` is the next sequence number to be assigned, so after a complete response pass `nextSeq - 1`. The example above applies only when this response's items were returned in full. If the payload itself trimmed the items, advance only to `max(sinceSeq + 1, minSeq) + actual number of items received - 1`, and continue reading the suffix that was not returned. Do not hide response trimming, or a retained gap, inside a nextSeq jump. The J03 automatic executor pre-registers 1025 external objects of 1MiB+73 bytes, which actually exceeds that candidate's item retention of 1024 items. The 128-item outcome diagnostic window is verified separately. Each node's physical inventory is explicitly limited to 16384 files, and each batch's independent streaming verification covers at most 128 parts. When two valid running incremental windows are not observed, record NOT_OBSERVED, and the complete case cannot PASS. H1's cross-node branch is explicitly inapplicable. H2 queries all four actual nodes.
+For a fixed candidate, `afterSequence` is an exclusive cursor and `nextSeq` is the next sequence number to be assigned, so after a complete response pass `nextSeq - 1`. The example above applies only when this response's items were returned in full. If the payload itself trimmed the items, advance only to `max(afterSequence + 1, minSeq) + actual number of items received - 1`, and continue reading the suffix that was not returned. Do not hide response trimming, or a retained gap, inside a nextSeq jump. The J03 automatic executor pre-registers 1025 external objects of 1MiB+73 bytes, which actually exceeds that candidate's item retention of 1024 items. The 128-item outcome diagnostic window is verified separately. Each node's physical inventory is explicitly limited to 16384 files, and each batch's independent streaming verification covers at most 128 parts. When two valid running incremental windows are not observed, record NOT_OBSERVED, and the complete case cannot PASS. H1's cross-node branch is explicitly inapplicable. H2 queries all four actual nodes.
 
 <a id="IAM"></a>
 
@@ -710,7 +708,7 @@ The A09/G01-G04/G06 public race adapters retain the frozen fourth-physical-drive
 
 ### A09/G06 native groups and frozen G06 public fixtures
 
-Source `757b751482bb970bc321e92059690a7698554358` adds two collector-only groups. `default-heal-exclusive-owner` observes actual PUT and exact historical DELETE lock futures becoming pending while default Deep Heal exclusively owns a real staged external repair. Physical reconstruction precedes foreground publication; all acknowledged successor or retained-current shards and full bodies are checked in 4/2 and 16/4. Its sixteen events prove the storage fence, while Admin `nolock=true` normalization and public request timing still require separate evidence. `copy-and-metadata-final-rename` covers real streamed cross-key COPY source/destination, self metadata replacement and tags. Twenty-four events bind actual ACK and physical-tail completion before releasing shared reconstruction, exact stale refusal or unchanged-source repair, final source/target/control payloads, metadata and tags. The registry binds all five storage fixture/barrier source files. This candidate admits A09, G05 and G06 only with their distinct complete case-specific native group and matching hosted helper/source artifact. Both workflow and executor run read-only preflight before bootstrap. A09 always sends wire `nolock=true` and requires effective `nolock=false`, plus both original H1/H2 public branches and the separate storage-native proof. G05 uses the separate same-key runtime described below.
+Source `757b751482bb970bc321e92059690a7698554358` adds two collector-only groups. `default-heal-exclusive-owner` observes actual PUT and exact historical DELETE lock futures becoming pending while default Deep Heal exclusively owns a real staged external repair. Physical reconstruction precedes foreground publication; all acknowledged successor or retained-current shards and full bodies are checked in 4/2 and 16/4. Its sixteen events prove the storage fence, while Admin `nolock=true` normalization and public request timing still require separate evidence. `copy-and-metadata-final-rename` covers real streamed cross-key COPY source/destination, self metadata replacement and tags. Twenty-four events bind actual ACK and physical-tail completion before releasing shared reconstruction, exact stale refusal or unchanged-source repair, final source/target/control payloads, metadata and tags. The registry binds all five storage fixture/barrier source files. This candidate admits A09, G05 and G06 only with their distinct complete case-specific native group and matching hosted helper/source artifact. Both workflow and executor run read-only preflight before bootstrap. A09 verifies the V5 rejection of `nolock=true` before running with locking enabled. The H1/H2 branches and separate storage-native proof remain required. G05 uses the separate same-key runtime described below.
 
 The G06 public adapter uses the existing DS workload: all 257 original keys, including Chinese, spaces, literal `%2F`, actual slashes and parent-like prefixes. The observed missing key is `中文/文件/0252.bin`; its companion is `literal%2Fslash/0254.bin`. `copy-source` copies from the observed key into the companion; `copy-destination` copies in the reverse direction. Default COPY expectations inherit the source payload, content properties, metadata and tags. Both directions verify the unchanged source, exact destination coding-index shard bytes and a distinct destination generation before GET, rejecting retained old destination directories. Registry, fixture and local transition tests do not establish public overlap or complete canonical PASS.
 

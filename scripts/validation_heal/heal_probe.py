@@ -449,6 +449,28 @@ def heal_job_response(evidence, expected):
     return evidence
 
 
+def saved_admission(probe, target, current, saved):
+    """Restore only a successful, independently admitted job from this binding."""
+    require(target.startswith("heal/") and isinstance(saved, dict)
+            and saved.get("command") == "admin" and saved.get("operationCheck") == "PASS"
+            and all(saved.get(k) == current[k] for k in ("schemaVersion", "runId", "bindingSha256")),
+            "admission belongs to another run or binding")
+    record = saved.get("observation")
+    require(isinstance(record, dict) and record.get("auth") == "signed" and record.get("method") == "POST"
+            and record.get("endpoint") == probe.endpoint_name and record.get("httpStatus") == 200
+            and record.get("path") == "/rustfs/admin/v5/healJobs", "expected a signed V5 job admission")
+    _, expected = heal_job_request(probe.binding, target, [], b"")
+    bucket, prefix, _ = expected
+    request_body = json.loads(record["requestBody"])
+    require(isinstance(request_body, dict) and request_body.get("requireNew") is True
+            and (request_body.get("bucket", ""), request_body.get("prefix", "")) == (bucket, prefix),
+            "expected a new job for the same target")
+    result = heal_job_response({**record, "response": record["wireResponse"]}, expected)["response"]
+    require(record.get("response") == result and result.get("progress", {}).get("state") == "ACCEPTED",
+            "saved Heal admission does not match its receipt")
+    return result["jobId"]
+
+
 class Probe:
     def __init__(self, binding: dict, endpoint: str | None = None, *, credential_pair=None):
         validate_binding(binding)
@@ -850,6 +872,7 @@ def main() -> int:
     admin.add_argument("--query", action="append", default=[])
     admin.add_argument("--body", default="")
     admin.add_argument("--body-file", type=Path)
+    admin.add_argument("--admission", type=Path, help="Saved successful V5 start evidence for status or cancellation")
     admin.add_argument("--auth", choices=("signed", "anonymous", "bad-signature", "expired-signature"), default="signed")
     admin.add_argument("--expect-http", type=int, default=200)
     s3 = subs.add_parser("s3")
@@ -882,6 +905,12 @@ def main() -> int:
                 require("=" in item, "query must be name=value; repeats are preserved")
                 query.append(tuple(item.split("=", 1)))
             body = args.body_file.read_bytes() if args.body_file else args.body.encode()
+            if args.admission:
+                require(args.auth == "signed" and args.method == "POST" and not body,
+                        "saved jobs require signed controls without a request body")
+                require(args.admission.stat().st_size <= ADMIN_RESPONSE_LIMIT, "admission file exceeds budget")
+                handle = saved_admission(probe, args.path, evidence, json.loads(args.admission.read_bytes()))
+                query.insert(0, ("jobId", handle))
             evidence["observation"] = probe.admin(args.path, query, body, args.method, args.auth)
             require(evidence["observation"]["httpStatus"] == args.expect_http, "unexpected Admin HTTP status")
         elif args.command == "s3":
