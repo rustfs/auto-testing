@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Resolve a nightly candidate from a dispatch payload or its GitHub artifact.
+"""Resolve a nightly or formal-release candidate from a dispatch payload.
 
 Upstream rustfs Nightly dispatches repository_dispatch type
 nightly-candidate-ready only after the immutable R2 object and the
@@ -8,6 +8,9 @@ most 10 top-level client_payload properties, so the unchanged schema 2
 candidate is nested under ``client_payload.candidate``. ``package_url`` is
 that immutable object. ``latest_alias_url`` is the rolling alias and is never
 installed.
+
+A formal x.y.z GitHub Release dispatches repository_dispatch type
+formal-release-ready. That payload is validated before any suite starts.
 """
 from __future__ import annotations
 
@@ -18,7 +21,13 @@ import os
 from pathlib import Path
 import re
 import subprocess
+import tempfile
 import zipfile
+
+if __package__:
+    from .test_report_delivery import formal_release_version
+else:
+    from test_report_delivery import formal_release_version
 
 # Candidate artifacts are published by rustfs/rustfs. Chain runs, runners and
 # retained evidence live in this repository.
@@ -29,9 +38,18 @@ ROOT = Path(__file__).resolve().parents[1]
 MAX_ARCHIVE = 1024 * 1024
 VALIDATION_BUILD_WORKFLOWS = {".github/workflows/rustfs-validation-package.yml", ".github/workflows/rustfs-functional-chain.yml"}
 DISPATCH_TYPE = "nightly-candidate-ready"
+FORMAL_DISPATCH_TYPE = "formal-release-ready"
 DISPATCH_FIELDS = {
     "event_type", "source_repo", "candidate", "latest_alias_url",
     "auto_testing_release", "channel", "deb_date", "nightly_workflow",
+}
+FORMAL_DISPATCH_FIELDS = {
+    "event_type", "source_repo", "version", "source_sha", "package_url", "package_sha256",
+}
+FORMAL_SCHEMA = 4
+FORMAL_CHANNEL = "formal-release"
+FORMAL_MANIFEST_FIELDS = {
+    "schema", "channel", "version", "source_sha", "package_url", "package_sha256",
 }
 SCHEMA2_FIELDS = {
     "schema", "workflow_sha", "source_ref", "source_sha",
@@ -193,6 +211,101 @@ def schema2_manifest(manifest):
     return validated
 
 
+def formal_package_url(version):
+    return (
+        f"https://github.com/rustfs/rustfs/releases/download/{version}/"
+        f"rustfs-linux-x86_64-gnu-v{version}.deb"
+    )
+
+
+def formal_manifest(payload):
+    """Validate a formal-release-ready client_payload and return a schema 4 manifest."""
+    require(isinstance(payload, dict) and set(payload) == FORMAL_DISPATCH_FIELDS,
+            "formal-release-ready client_payload must use its exact fields")
+    require(payload.get("event_type") == FORMAL_DISPATCH_TYPE, "unexpected dispatch event_type")
+    require(payload.get("source_repo") == UPSTREAM_REPOSITORY, "dispatch source_repo must be rustfs/rustfs")
+    version = formal_release_version(payload.get("version"))
+    require(version is not None and payload.get("version") == version,
+            "formal release version must be exactly x.y.z")
+    require(sha(payload.get("source_sha")), "formal release source_sha must be a commit")
+    require(sha(payload.get("package_sha256"), 64), "formal release package_sha256 must be a SHA-256 digest")
+    require(payload.get("package_url") == formal_package_url(version),
+            "formal release package_url must be the GitHub release Debian package")
+    return {
+        "schema": FORMAL_SCHEMA,
+        "channel": FORMAL_CHANNEL,
+        "version": version,
+        "source_sha": payload["source_sha"],
+        "package_url": payload["package_url"],
+        "package_sha256": payload["package_sha256"],
+    }
+
+
+def validate_formal_manifest(manifest):
+    require(isinstance(manifest, dict) and set(manifest) == FORMAL_MANIFEST_FIELDS,
+            "formal release candidate must use its exact fields")
+    require(manifest.get("schema") == FORMAL_SCHEMA and manifest.get("channel") == FORMAL_CHANNEL,
+            "formal release candidate must be schema 4")
+    version = formal_release_version(manifest.get("version"))
+    require(version is not None and manifest.get("version") == version,
+            "formal release version must be exactly x.y.z")
+    require(sha(manifest.get("source_sha")), "formal release source_sha must be a commit")
+    require(sha(manifest.get("package_sha256"), 64), "formal release package_sha256 must be a SHA-256 digest")
+    require(manifest.get("package_url") == formal_package_url(version),
+            "formal release package_url must be the GitHub release Debian package")
+    return manifest
+
+
+def verify_formal_release(manifest):
+    """Bind the payload to the published GitHub Release, tag commit, and package bytes."""
+    release = api(f"repos/{UPSTREAM_REPOSITORY}/releases/tags/{manifest['version']}")
+    require(release.get("tag_name") == manifest["version"], "published release tag is not the formal version")
+    require(release.get("draft") is False and release.get("prerelease") is False,
+            "formal release must be a published non-prerelease")
+    commit = api(f"repos/{UPSTREAM_REPOSITORY}/commits/{manifest['version']}")
+    require(commit.get("sha") == manifest["source_sha"], "formal release source_sha does not match the release tag")
+    assets = release.get("assets") or []
+    matched = [asset for asset in assets if asset.get("browser_download_url") == manifest["package_url"]]
+    require(len(matched) == 1, "formal release package asset is missing or ambiguous")
+    require(positive(matched[0].get("id")), "formal release package asset id is invalid")
+    with tempfile.TemporaryDirectory(prefix="rustfs-formal-release-") as temporary:
+        package = Path(temporary) / "rustfs.deb"
+        subprocess.run(
+            ["curl", "--fail", "--show-error", "--silent", "--location", "--retry", "3",
+             "--max-time", "180", "--output", str(package), manifest["package_url"]],
+            check=True,
+        )
+        digest = hashlib.sha256(package.read_bytes()).hexdigest()
+    require(digest == manifest["package_sha256"], "formal release package SHA256 mismatch")
+    return {
+        "manifest": manifest,
+        "artifact_id": matched[0]["id"],
+        "artifact_digest": "sha256:" + digest,
+        "workflow_sha": manifest["source_sha"],
+        "workflow_ref": manifest["version"],
+        "build_started_at": release.get("published_at") or "unverified",
+    }
+
+
+def unverified_formal_candidate(manifest):
+    return {
+        "manifest": manifest,
+        "artifact_id": 0,
+        "artifact_digest": "unverified",
+        "workflow_sha": manifest["source_sha"],
+        "workflow_ref": manifest["version"],
+        "build_started_at": "unverified",
+    }
+
+
+def formal_candidate_from_manifest(manifest, *, verify):
+    manifest = validate_formal_manifest(manifest)
+    if not verify:
+        print("PF_TESTING_GH_TOKEN unset; trusting formal-release payload without GitHub re-verify")
+        return unverified_formal_candidate(manifest)
+    return verify_formal_release(manifest)
+
+
 def dispatch_manifest(payload):
     """Validate client_payload and return the nested schema 2 candidate.
 
@@ -284,10 +397,18 @@ def prepare():
     name = os.environ["GITHUB_EVENT_NAME"]
     verify = bool(upstream_token())
     if name == "repository_dispatch":
-        require(event.get("action") == DISPATCH_TYPE, "unexpected repository_dispatch type")
-        manifest = dispatch_manifest(event.get("client_payload"))
-        require(event["client_payload"].get("event_type") == event.get("action"), "dispatch action does not match client_payload.event_type")
-        candidate = candidate_from_manifest(manifest, verify=verify)
+        action = event.get("action")
+        payload = event.get("client_payload")
+        require(isinstance(payload, dict), "repository_dispatch client_payload must be an object")
+        require(payload.get("event_type") == action, "dispatch action does not match client_payload.event_type")
+        if action == DISPATCH_TYPE:
+            manifest = dispatch_manifest(payload)
+            candidate = candidate_from_manifest(manifest, verify=verify)
+        elif action == FORMAL_DISPATCH_TYPE:
+            manifest = formal_manifest(payload)
+            candidate = formal_candidate_from_manifest(manifest, verify=verify)
+        else:
+            raise ValueError("unexpected repository_dispatch type")
     elif name == "workflow_dispatch":
         manifest = manual_manifest()
         if manifest is None:

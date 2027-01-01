@@ -35,6 +35,10 @@ class FakeS3:
 
     admin = cc.Client.admin
 
+    @property
+    def management(self):
+        return self
+
     def __init__(self, master_key=False, kms=False, mutations=()):
         self.master_key, self.kms = master_key, kms
         self.mutations = set(mutations)
@@ -262,13 +266,13 @@ class FakeS3:
     def _admin(self, method, subpath, body):
         if not self.kms:
             return 503, {}, json.dumps({"success": False, "message": "kms service is not running"}).encode()
-        if subpath == "kms/status":
-            return 200, {}, json.dumps({"backend_status": "healthy", "default_key_id": DEFAULT_KEY}).encode()
-        if subpath == "kms/keys" and method == "POST":
-            self.keys.add(json.loads(body)["tags"]["name"])
+        if subpath == "kms":
+            return 200, {}, json.dumps({"healthy": True, "defaultKey": DEFAULT_KEY}).encode()
+        if subpath == "kmsKeys" and method == "POST":
+            self.keys.add(dict((tag["key"], tag["value"]) for tag in json.loads(body)["tags"])["name"])
             return 200, {}, json.dumps({"success": True}).encode()
-        name = urllib.parse.unquote(subpath[len("kms/keys/"):])
-        return (200 if name in self.keys else 404), {}, b"{}"
+        name = urllib.parse.unquote(subpath[len("kmsKeys/"):])
+        return (200 if name in self.keys else 404), {}, json.dumps({"name": subpath, "etag": "revision"}).encode()
 
 
 def run(case_id, **server):

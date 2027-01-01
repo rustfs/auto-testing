@@ -47,6 +47,7 @@ from scripts.lib.s3_sigv4 import (
     require_status,
     resolve_endpoints,
     sha256_hex,
+    put_bucket_versioning_enabled,
     unique_bucket,
     xml_find_all,
     xml_find_text,
@@ -509,12 +510,8 @@ def run_degraded_delete_marker_heal(
 
     bucket = unique_bucket("dm-heal")
     require_status(writer.request("PUT", f"/{bucket}"), (200, 204), f"CreateBucket {bucket}")
-    ver_xml = (
-        b'<VersioningConfiguration xmlns="http://s3.amazonaws.com/doc/2006-03-01/">'
-        b"<Status>Enabled</Status></VersioningConfiguration>"
-    )
     require_status(
-        writer.request("PUT", f"/{bucket}", query={"versioning": ""}, headers={"Content-Type": "application/xml"}, body=ver_xml),
+        put_bucket_versioning_enabled(writer, bucket),
         (200, 204),
         "PutBucketVersioning Enabled",
     )

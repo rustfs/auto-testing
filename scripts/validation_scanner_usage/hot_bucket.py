@@ -17,8 +17,8 @@ from scripts.local_rustfs import local_rustfs
 from .client import Client, ProbeError, bucket_view, integer, sha256, utc_now
 from .hot_bucket_s3 import HotBucketStore
 
-USAGE = "/rustfs/admin/v3/datausageinfo?view=snapshot"
-ACCOUNT = "/rustfs/admin/v3/accountinfo?view=snapshot"
+USAGE = "/rustfs/admin/v5/dataUsage?view=DETAIL"
+ACCOUNT = "/rustfs/admin/v5/account/usage?view=DETAIL"
 LOST_OBSERVATION = "AccountInfo lost or changed the completed observation for an unmeasured bucket"
 
 

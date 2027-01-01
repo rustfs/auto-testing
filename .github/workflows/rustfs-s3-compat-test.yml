@@ -38,6 +38,33 @@ env:
   PF_TESTING_GH_TOKEN: ${{ secrets.PF_TESTING_GH_TOKEN }}
 
 jobs:
+  codec-integrity:
+    if: ${{ inputs.chain_manifest != '' && fromJSON(inputs.chain_manifest).candidate.artifact_id > 0 }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    env:
+      RUSTFS_ACCESS_KEY: ''
+      RUSTFS_SECRET_KEY: ''
+      RUSTFS_NODES: ''
+      RUSTFS_SSH_USER: ''
+      PF_TESTING_GH_TOKEN: ''
+    steps:
+      - uses: actions/checkout@f548e57e544e1ff5a4c46bf1e1b8685f8e4a348a # v7
+        with:
+          persist-credentials: false
+      - name: Bind functional candidate
+        env:
+          CHAIN_MANIFEST: ${{ inputs.chain_manifest }}
+        run: python3 scripts/functional_chain_evidence.py consume
+      - name: Check partial reads on disposable local drives
+        run: |
+          set -euo pipefail
+          pkg="$RUNNER_TEMP/rustfs.deb"
+          curl --fail --silent --show-error --location --max-time 180 "$RUSTFS_NIGHTLY_PACKAGE_URL" -o "$pkg"
+          printf '%s  %s\n' "$PACKAGE_SHA256" "$pkg" | sha256sum --check -
+          dpkg-deb -x "$pkg" "$RUNNER_TEMP/codec"
+          scripts/codec_streaming_integrity.sh "$RUNNER_TEMP/codec/usr/bin/rustfs"
+
   s3-compat-test:
     runs-on: pf-testing
     timeout-minutes: 60
@@ -216,6 +243,12 @@ jobs:
           REPORT_FILE: ${{ runner.temp }}/rustfs-s3-compat-${{ github.run_id }}-${{ github.run_attempt }}/report.md
           SUITE_OUTCOME: ${{ steps.test.outcome == 'failure' && 'failure' || job.status }}
           SUITE: s3
+          TEST_REPORT_EMAIL_RECIPIENTS: ${{ vars.TEST_REPORT_EMAIL_RECIPIENTS }}
+          TEST_REPORT_SMTP_HOST: ${{ secrets.TEST_REPORT_SMTP_HOST }}
+          TEST_REPORT_SMTP_PORT: ${{ secrets.TEST_REPORT_SMTP_PORT }}
+          TEST_REPORT_SMTP_USERNAME: ${{ secrets.TEST_REPORT_SMTP_USERNAME }}
+          TEST_REPORT_SMTP_PASSWORD: ${{ secrets.TEST_REPORT_SMTP_PASSWORD }}
+          TEST_REPORT_EMAIL_FROM: ${{ secrets.TEST_REPORT_EMAIL_FROM }}
         run: python3 scripts/publish_daily_report.py --category ft --suite "$SUITE" --report-file "${REPORT_FILE:-}"
       - name: Manage backlog issues (dedup / label / auto-close)
         timeout-minutes: 2

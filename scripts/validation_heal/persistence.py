@@ -285,7 +285,7 @@ def successful_stale_replay(fleet, probe, binding, expected, baseline, original,
     admissions = []
     rescanned = run_task(probe, fleet, {"bucket": bucket, "key": ""}, 2, active,
         option_overrides={"recursive": True}, admissions=admissions)
-    require(len(admissions) == 1 and admissions[0]["clientToken"] != token,
+    require(len(admissions) == 1 and admissions[0]["jobId"] != token,
             "independent stale-record rescan reused the original responsibility")
     rescan = rescan_outcome(rescanned, bucket, expected, set(), frozen["bucketIncarnationId"])
     repeated = recovery_status(probe, fleet, token)
@@ -416,7 +416,7 @@ def recover_write_before_rescan(fleet, probe, binding, expected, baseline, origi
     admissions = []
     rescanned = run_task(probe, fleet, {"bucket": bucket, "key": ""}, 2, active,
         option_overrides={"recursive": True}, admissions=admissions)
-    require(len(admissions) == 1 and admissions[0]["clientToken"] != token,
+    require(len(admissions) == 1 and admissions[0]["jobId"] != token,
             "write recovery rescan reused or relabelled the original responsibility")
     rescan = rescan_outcome(rescanned, bucket, expected, set(), frozen["bucketIncarnationId"])
     repeated = recovery_status(probe, fleet, token)
@@ -518,7 +518,7 @@ def journal_write_failure(fleet, probe, binding, expected, baseline, original, t
     admissions = []
     rescanned = run_task(probe, fleet, {"bucket": bucket, "key": ""}, 2, active,
         option_overrides={"recursive": True}, admissions=admissions)
-    require(len(admissions) == 1 and admissions[0]["clientToken"] != token,
+    require(len(admissions) == 1 and admissions[0]["jobId"] != token,
             "journal release rescan reused the failed original responsibility")
     rescan = rescan_outcome(rescanned, bucket, expected, {version_identity(target) for target in remaining}, frozen["bucketIncarnationId"])
     repeated = recovery_status(probe, fleet, token)
@@ -689,7 +689,7 @@ def run_checkpoint_fault(args, topology, nodes, fixture, branch, candidate):
         admissions = []
         rescanned = run_task(probe, fleet, {"bucket": bucket, "key": ""}, 2, active,
             option_overrides={"recursive": True}, admissions=admissions)
-        require(len(admissions) == 1 and admissions[0]["clientToken"] != token, "safe rescan reused or relabelled the failed original token")
+        require(len(admissions) == 1 and admissions[0]["jobId"] != token, "safe rescan reused or relabelled the failed original token")
         result["separateRescan"] = rescan_outcome(rescanned, bucket, expected,
             {version_identity(target) for target in remaining}, frozen["bucketIncarnationId"])
         # Complete independent manifests cover the bounded public diagnostics.
@@ -697,7 +697,7 @@ def run_checkpoint_fault(args, topology, nodes, fixture, branch, candidate):
         for endpoint in tuple(binding["endpoints"])[1:]:
             deadline = time.monotonic() + 30
             while True:
-                peer = status(Probe(binding, endpoint), fleet, admissions[0]["path"], admissions[0]["clientToken"], "same-rescan-peer")
+                peer = status(Probe(binding, endpoint), fleet, admissions[0]["path"], admissions[0]["jobId"], "same-rescan-peer")
                 if all(canonical(peer.get(name)) == canonical(rescanned.get(name))
                        for name in ("summary", "settings", "outcome", "truncated")): break
                 require(time.monotonic() < deadline, "same original rescan token did not converge on an actual peer")

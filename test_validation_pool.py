@@ -472,7 +472,8 @@ class RebalanceWindowTests(unittest.TestCase):
         harness = PoolHarness.__new__(PoolHarness)
         harness.args = SimpleNamespace(endpoint="http://test.invalid", active_timeout=1, timeout=1, fixture_bytes=1024,
                                        fixture_objects=128, active_rebalance_fixture_bytes=128 * 1024**2)
-        harness.signed_request = Mock(return_value=(200, {}, json.dumps(document).encode()))
+        view = {"name": "rebalance", "operation": "operations/rebalance-" + document["id"], "detail": document}
+        harness.signed_request = Mock(return_value=(200, {}, json.dumps(view).encode()))
         harness.save_json = Mock()
         harness.rebalance_status = Mock(return_value=document)
         harness.rebalance_fixture_size = Mock(return_value=128 * 1024**2)
@@ -565,16 +566,24 @@ class HotReloadPoolCaseTests(unittest.TestCase):
         harness.wait_decommission = Mock()
         return harness
 
+    @staticmethod
+    def control(harness, volumes, *, pid=4242, generation=2):
+        harness.args.timeout = 60
+        control = Mock()
+        harness.pool_control = Mock(return_value=control)
+        control.enter.return_value = {"maintenanceId": "window", "configLocked": True, "active": True}
+        report = {"valid": True, "issues": [], "etag": "t", "candidateVolumes": volumes}
+        control.validate.side_effect = [report, dict(report, planId="plan")]
+        control.reload.return_value = {"active": False, "processPid": pid, "topologyGeneration": str(generation),
+                                       "activeVolumes": volumes}
+        return control
+
     def test_hot_reload_expand_asserts_pid_preservation_and_generation_advance(self) -> None:
         harness = self.make_harness()
-        harness.admin_json = Mock(return_value={"processPid": 4242, "topologyGeneration": 1})
-        harness.admin_post_json = Mock(side_effect=[
-            (200, {"active": True, "configLocked": True}),
-            (200, {"valid": True, "canExitMaintenance": True}),
-            (200, {"ready": False, "readyForHotReload": False}),
-            (200, {"ready": True, "readyForHotReload": True}),
-            (200, {"reloaded": True, "zeroDowntime": True, "processPid": 4242, "newGeneration": 2, "previousPoolCount": 1, "newPoolCount": 2}),
-        ])
+        harness.admin_json = Mock(return_value={"processPid": 4242, "topologyGeneration": "1", "activeVolumes": ["a"]})
+        control = self.control(harness, ["a", "b"])
+        checked, ready = control.validate.side_effect
+        control.validate.side_effect = [checked, {"valid": False, "issues": [{"reason": "DISKS_OFFLINE"}]}, ready]
         harness.case_hot_reload_expand("pool.hot-reload-expand")
         self.assertEqual(harness.assert_inventory.call_count, 2)
         harness.client.create_bucket.assert_called_once_with(Bucket="hot-reload-bucket")
@@ -588,12 +597,9 @@ class HotReloadPoolCaseTests(unittest.TestCase):
 
 
         # PID change must fail the zero-downtime contract.
-        harness.admin_post_json = Mock(side_effect=[
-            (200, {"active": True, "configLocked": True}),
-            (200, {"valid": True, "canExitMaintenance": True}),
-            (200, {"ready": True, "readyForHotReload": True}),
-            (200, {"reloaded": True, "zeroDowntime": True, "processPid": 9999, "newGeneration": 2, "previousPoolCount": 1, "newPoolCount": 2}),
-        ])
+        self.assertEqual(control.validate.call_count, 3)
+        self.assertEqual(control.reload.call_args.args[1]["planId"], "plan")
+        self.control(harness, ["a", "b"], pid=9999)
         with self.assertRaisesRegex(AssertionError, "changed process PID"):
             harness.case_hot_reload_expand("pool.hot-reload-expand")
 
@@ -606,71 +612,55 @@ class HotReloadPoolCaseTests(unittest.TestCase):
         harness.s3_client = Mock(side_effect=harness.node_clients.__getitem__)
         harness.rc_configured = False
         pools = ["https://node{1...2}:9000/data{1...4}", "https://node{3...4}:9000/data{1...4}"]
-        harness.admin_json = Mock(side_effect=[
-            {"processPid": 4242, "topologyGeneration": 2, "activeVolumes": pools},
-            {"processPid": 4242, "active": False, "topologyGeneration": 3, "activeVolumes": pools[1:]},
-        ])
-        harness.admin_post_json = Mock(side_effect=[
-            (200, {"active": True, "configLocked": True}),
-            (200, {"valid": True, "canExitMaintenance": True}),
-            (200, {"ready": True, "readyForHotReload": True}),
-            (200, {"reloaded": True, "zeroDowntime": True, "processPid": 4242, "newGeneration": 3, "previousPoolCount": 2, "newPoolCount": 1}),
-        ])
+        harness.admin_json = Mock(return_value={"processPid": 4242, "topologyGeneration": "2", "activeVolumes": pools})
+        control = self.control(harness, pools[1:], generation=3)
         harness.case_hot_reload_decommission("pool.hot-reload-decommission")
         self.assertEqual(harness.args.endpoint, endpoints[2])
         self.assertIs(harness.assert_inventory.call_args.args[1], harness.node_clients[endpoints[2]])
         self.assertTrue(all(c.kwargs.get("endpoint") == endpoints[2] for c in harness.admin_json.call_args_list))
-        self.assertTrue(all(c.kwargs.get("endpoint") == endpoints[2] for c in harness.admin_post_json.call_args_list))
-        self.assertEqual(harness.admin_json.call_count, 2)
+        harness.pool_control.assert_called_once_with("pool.hot-reload-decommission", endpoints[2])
+        control.config.assert_called_once_with(pools[1:])
+        control.reload.assert_called_once()
+        self.assertEqual(harness.admin_json.call_count, 1)
         self.assertEqual(harness.pool_snapshot.call_args.args[-1], 1)
 
     def test_negative_guards_exercise_the_rejections_before_and_after_apply(self) -> None:
         case_id = "pool.hot-reload-negative-guards"
         pools = ["https://node{1...2}:9000/d{1...4}", "https://node{3...4}:9000/d{1...4}"]
-        status = {"processPid": 4242, "topologyGeneration": 2, "activeVolumes": pools}
-        candidates = {
-            "bad-syntax": ({"mode": "expand", "volumesSpec": '"unterminated-quote'}, "unclosed quote"),
-            "duplicate-endpoint": ({"mode": "expand", "volumes": [*pools, pools[-1]]}, "duplicate endpoint"),
-            "undrained-remove": ({"mode": "decommission", "volumes": pools[:-1]}, "pool has not been decommissioned"),
-        }
+        status = {"processPid": 4242, "topologyGeneration": "2", "activeVolumes": pools}
+        candidates = [(['"unterminated-quote'], "INVALID_REQUEST"), ([*pools, pools[-1]], "ENDPOINT_SYNTAX"),
+                      (pools[:-1], "TOPOLOGY_TRANSITION")]
 
-        def execute(wrong_reason: bool) -> None:
+        def execute(allow_undrained):
             harness = self.make_harness()
-            harness.admin_json = Mock(side_effect=[
-                {**status, "active": False, "configLocked": False},
-                {**status, "active": True, "configLocked": True},
-                {**status, "active": False, "configLocked": False},
-            ])
-            checked = set()
+            harness.admin_json = Mock(side_effect=[status, dict(status, active=True, configLocked=True),
+                                                   dict(status, active=False, configLocked=False)])
+            control = self.control(harness, pools)
+            control.config.side_effect = lambda volumes: volumes
+            control.window.return_value = control.enter.return_value
+            control.inventory.return_value = ("t", [])
+            checked = []
 
-            def reply(case, name, path, payload, *, expected_status=200):
-                if path in ("pools/config/check", "pools/preflight"):
-                    prefix = "config-check-" if path.endswith("check") else "preflight-"
-                    key = name.removeprefix(prefix)
-                    candidate, reason = candidates[key]
-                    self.assertEqual(payload, candidate)
-                    checked.add((key, path))
-                    if wrong_reason and key == "undrained-remove":
-                        reason = "no local storage endpoints"
-                    if path.endswith("check"):
-                        return 200, {"valid": False, "canExitMaintenance": False, "errors": [reason]}
-                    return 200, {"ready": False, "readyForHotReload": False, "errors": [reason]}
-                if path == "pools/maintenance/enter":
-                    return 200, {"active": True, "configLocked": True}
-                if path == "rebalance/start":
-                    return 409, {"raw": "<Error><Code>OperationAborted</Code><Message>maintenance active</Message></Error>"}
-                self.assertEqual(path, "pools/maintenance/exit")
-                if payload.get("apply"):
-                    self.assertEqual(payload, {**candidates["duplicate-endpoint"][0], "apply": True})
-                    self.assertEqual(expected_status, 412)
-                    checked.add(("apply", path))
-                    return 412, {"raw": "<Error><Code>PreconditionFailed</Code></Error>"}
-                self.assertEqual(payload, {"apply": False})
-                return 200, {"aborted": True, "reloaded": False, "newGeneration": 2}
+            def validate(window, volumes, *, preflight, expected):
+                self.assertEqual(window["maintenanceId"], "window")
+                reason = next(reason for candidate, reason in candidates if candidate == volumes)
+                checked.append((reason, preflight))
+                if reason == "INVALID_REQUEST":
+                    self.assertEqual(expected, (400,))
+                    return {"error": {"details": [{"reason": reason}]}}
+                self.assertEqual(expected, (200,))
+                if allow_undrained and volumes == pools[:-1]:
+                    return {"valid": True, "issues": []}
+                return {"valid": False, "issues": [{"reason": reason}]}
 
-            harness.admin_post_json = Mock(side_effect=reply)
+            control.validate.side_effect = validate
+            control.request.side_effect = [{"error": {"details": [{"reason": "OPERATION_ABORTED"}]}},
+                                           {"error": {"details": [{"reason": "INVALID_REQUEST"}]}}]
             harness.case_hot_reload_negative_guards(case_id)
-            self.assertEqual(checked, {(k, p) for k in candidates for p in ("pools/config/check", "pools/preflight")} | {("apply", "pools/maintenance/exit")})
+            self.assertEqual(checked, [(reason, preflight) for _, reason in candidates for preflight in (False, True)])
+            self.assertEqual([c.args[1] for c in control.request.call_args_list], ["cluster:startRebalance", "pools:reload"])
+            self.assertEqual(control.request.call_args.args[2]["planId"], "invalid-plan")
+            control.abort.assert_called_once_with(control.enter.return_value)
             self.assertEqual(harness.admin_json.call_count, 3)
             harness.assert_inventory.assert_called_once()
 

@@ -1,5 +1,6 @@
 """Replay TierAdd recovery from stopped source media supplied by an isolated lab."""
 
+from urllib.parse import urlencode
 from collections import Counter
 from dataclasses import dataclass
 import hashlib
@@ -228,9 +229,21 @@ def matches_etag(observed, expected):
 def visible_tier_nodes(cluster, tier_name):
     visible = []
     for node in SOURCE_NODES:
-        code, result = cluster.admin(node, "GET", "/tier")
-        pool.require(code == 200 and isinstance(result, list), f"node{node}: could not list configured tiers")
-        if any(row.get("rustfs", {}).get("name") == tier_name for row in result):
+        names, tokens = set(), set()
+        query = {"view": "BASIC"}
+        while True:
+            code, result = cluster.v5(node, "GET", "tiers", None, urlencode(query))
+            pool.require(code == 200 and isinstance(result.get("tiers"), list), f"node{node}: could not list configured tiers")
+            for row in result["tiers"]:
+                pool.require(row.get("name") and row["name"] not in names and row.get("etag"), "Invalid tier identity")
+                names.add(row["name"])
+            token = result.get("nextPageToken")
+            if not token:
+                break
+            pool.require(token not in tokens, "Repeated tier page token")
+            tokens.add(token)
+            query["pageToken"] = token
+        if tier_name in names:
             visible.append(node)
     return visible
 

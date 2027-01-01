@@ -277,7 +277,7 @@ def run_topology(args, topology, nodes):
                         validate_unrecoverable_get(denied, contract)
                         require(physical_content(prior) == physical_content(fleet.snapshot("physical-after-below-r-get")),
                                 "below-R GET changed good shards or repaired without authority")
-                        previous_token = admissions[-1]["clientToken"] if admissions else None
+                        previous_token = admissions[-1]["jobId"] if admissions else None
                         fleet.stop()
                         stopped = fleet.snapshot("physical-before-restore", quiescent=True)
                         require(physical_content(prior) == physical_content(stopped), "below-R read window changed original authority")
@@ -298,9 +298,9 @@ def run_topology(args, topology, nodes):
                         source_witness(witness, plan, remaining)
                     status = run_task(probe, fleet, plan["scope"], 2, active, admissions=admissions)
                     if branch == "restored-w":
-                        require(previous_token is None or admissions[-1]["clientToken"] != previous_token,
+                        require(previous_token is None or admissions[-1]["jobId"] != previous_token,
                                 "restored-W Heal reused another branch's manual token")
-                        proof["previousIndependentToken"], proof["restoredToken"] = previous_token, admissions[-1]["clientToken"]
+                        proof["previousIndependentToken"], proof["restoredToken"] = previous_token, admissions[-1]["jobId"]
                     fleet.stop()
                     repaired = fleet.snapshot("physical-after-manual-" + branch, quiescent=True)
                     proof["responsibility"] = validate_version_receipts(status, bucket, plan["expected"], 2,
@@ -328,7 +328,7 @@ def run_topology(args, topology, nodes):
     finally:
         for path, token in active:
             try:
-                fleet.record("stop-unresolved", probe.admin(path, [("clientToken", token), ("forceStop", "true")], b""))
+                fleet.record("stop-unresolved", probe.admin(path, [("jobId", token), ("cancel", "true")], b""))
             except Exception as exc:
                 fleet.record("stop-error", {"error": str(exc)})
         result["cleanup"] = "PASS" if fleet.cleanup() else "FAIL"

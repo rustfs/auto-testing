@@ -1146,12 +1146,12 @@ class PoolExpansionRSIRegressionTests(unittest.TestCase):
 
     def test_bug17_console_preflight_retries_mid_format_init_and_fails_fast_on_fatal(self):
         page = MagicMock(url="http://127.0.0.1:9001/rustfs/console/pool-expand")
-        candidate = {"mode": "expand", "volumesSpec": "pool0 pool1"}
+        candidate = {"volumesSpec": "pool0 pool1"}
 
         def make_response(status: int, payload: dict):
             resp = MagicMock(
-                url="http://127.0.0.1:9001/rustfs/admin/v3/pools/preflight",
-                request=SimpleNamespace(method="POST", post_data_json=candidate),
+                url="http://127.0.0.1:9001/rustfs/admin/v5/pools:preflightReload",
+                request=SimpleNamespace(method="POST", post_data_json={"config": {"source": "INLINE", "pools": [{"endpoints": [v]} for v in ("pool0", "pool1")]}, "etag": "rev", "maintenanceId": "owned"}),
                 ok=(200 <= status < 300),
                 status=status,
             )
@@ -1161,7 +1161,7 @@ class PoolExpansionRSIRegressionTests(unittest.TestCase):
         responses = iter([
             make_response(503, {"message": "standby candidate pool format.json initializing"}),
             make_response(200, {"readyForHotReload": False, "retryable": True, "errors": ["peer not ready"]}),
-            make_response(200, {"readyForHotReload": True}),
+            make_response(200, {"valid": True, "issues": [], "planId": "approved", "etag": "rev", "maintenanceActive": True, "candidateVolumes": ["pool0", "pool1"]}),
         ])
         page.expect_response.return_value.__enter__.side_effect = lambda: SimpleNamespace(value=next(responses))
         result = console._wait_for_console_preflight(page, candidate, deadline_seconds=5.0, poll_interval=0.001)

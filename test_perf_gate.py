@@ -998,7 +998,7 @@ class PerfGateReceiptAndCliTests(unittest.TestCase):
 
             def admin(self, path: str, **_kwargs: object) -> dict:
                 self.step += 1
-                if path.endswith("/scanner/status"):
+                if path.endswith("/scanner?view=DETAIL"):
                     st = _scanner_status_fixture(
                         multiplier=self.step,
                         sleep_events=15 * self.step,
@@ -1399,7 +1399,7 @@ class ChaosDegradedForegroundPerfGateTests(unittest.TestCase):
 
             def admin(self, path: str, **_kwargs: object) -> dict:
                 self.step += 1
-                if path.endswith("/scanner/status"):
+                if path.endswith("/scanner?view=DETAIL"):
                     return _scanner_status_fixture(multiplier=self.step)
                 return {"usage_snapshot_complete": True}
 
@@ -1595,7 +1595,7 @@ class ChaosDegradedForegroundPerfGateTests(unittest.TestCase):
 
                 def admin(self, path: str, **_kwargs: object) -> dict:
                     self.step += 1
-                    if path.endswith("/scanner/status"):
+                    if path.endswith("/scanner?view=DETAIL"):
                         return _scanner_status_fixture(multiplier=self.step)
                     return {"usage_snapshot_complete": True}
 
@@ -2153,7 +2153,7 @@ class ChaosDegradedForegroundPerfGateTests(unittest.TestCase):
                 self.step = 0
 
             def admin(self, path: str, **_kwargs: object) -> dict:
-                if path.endswith("/datausageinfo"):
+                if path.endswith("/dataUsage?view=DETAIL"):
                     entered.set()
                     release.wait(timeout=5.0)
                     return {"usage_snapshot_complete": True}

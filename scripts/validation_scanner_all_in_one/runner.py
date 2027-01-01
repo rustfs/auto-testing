@@ -20,6 +20,8 @@ import sys
 import tempfile
 import threading
 import time
+from types import SimpleNamespace
+from uuid import uuid4
 from typing import Any, Callable, Mapping
 from urllib import error, parse, request
 
@@ -29,6 +31,7 @@ if str(ROOT) not in sys.path:
 
 from scripts.validation_catalog import catalog_modules
 from scripts.validation_replication.oracles import classify_site_group_state
+from scripts.validation_replication.site_v5 import SiteReplication, assert_status
 from scripts.validation_scanner_usage.client import (
     Client,
     Evidence,
@@ -235,6 +238,8 @@ class LiveAllInOneDriver:
         payload: Any | None = None,
         endpoint_index: int = 0,
     ) -> Any:
+        if not path.startswith("/rustfs/admin/v5/"):
+            raise ProbeError("expected a V5 resource")
         verb = method.upper()
         if hasattr(client, "admin_request"):
             try:
@@ -275,6 +280,8 @@ class LiveAllInOneDriver:
                 for k, v in sorted(pairs)
             )
         base_url = client.admin_endpoints[endpoint_index]
+        if base_url in client.endpoints:
+            raise ProbeError("management and S3 listeners must be distinct")
         url = base_url + path + (f"?{canonical_query}" if canonical_query else "")
         now = datetime.now(timezone.utc)
         stamp, day = now.strftime("%Y%m%dT%H%M%SZ"), now.strftime("%Y%m%d")
@@ -356,6 +363,8 @@ class LiveAllInOneDriver:
                 "response": json.loads(client._redact(json.dumps(decoded))),
             },
         )
+        if status == 404 and verb == "GET" and path == "/rustfs/admin/v5/siteReplication/adminEndpoint":
+            return decoded
         if status in (401, 403):
             raise ProbeError(f"Admin {verb} {path} credentials rejected", "BLOCKED")
         if status not in (200, 201, 204):
@@ -393,24 +402,15 @@ class LiveAllInOneDriver:
 
     def _configure_warm_tier(self, site_a: Any, tier_name: str, tier_bucket: str) -> None:
         ak, sk = self._credentials_for(site_a)
-        self._admin_request(
-            site_a,
-            "PUT",
-            "/rustfs/admin/v3/tier",
-            payload={
-                "type": "rustfs",
-                "rustfs": {
-                    "name": tier_name,
-                    "endpoint": self.topology.warm_tier.endpoints[0],
-                    "accessKey": ak,
-                    "secretKey": sk,
-                    "bucket": tier_bucket,
-                    "prefix": "",
-                    "region": self.region,
-                    "storageClass": "",
-                },
-            },
+        doc = self._admin_request(
+            site_a, "POST", "/rustfs/admin/v5/tiers",
+            query=parse.urlencode({"tierId": tier_name, "requestId": str(uuid4())}),
+            payload={"source": {"provider": "rustfs", "endpoint": self.topology.warm_tier.endpoints[0],
+                                "bucket": tier_bucket, "prefix": ""},
+                     "credentials": {"accessKey": ak, "secretKey": sk}},
         )
+        if doc.get("name") != "tiers/" + tier_name or doc.get("state") != "ACTIVE" or not doc.get("etag"):
+            raise ProbeError("unexpected tier receipt")
         self._configured_tier_name = tier_name
 
     def _seed_existing_bucket_replica(self, site_a: Any, site_b: Any, src_bucket: str, dst_bucket: str) -> dict[str, Any]:
@@ -446,29 +446,15 @@ class LiveAllInOneDriver:
 
     def _configure_bucket_replication(self, site_a: Any, src_bucket: str, dst_bucket: str) -> str:
         ak, sk = self._credentials_for(site_a)
-        parsed_b = parse.urlsplit(self.topology.site_b.endpoints[0])
-        arn_resp = self._admin_request(
-            site_a,
-            "PUT",
-            "/rustfs/admin/v3/set-remote-target",
-            query=f"bucket={src_bucket}",
-            payload={
-                "endpoint": parsed_b.netloc,
-                "credentials": {"accessKey": ak, "secretKey": sk},
-                "targetbucket": dst_bucket,
-                "secure": parsed_b.scheme == "https",
-                "skipTlsVerify": False,
-                "type": "replication",
-            },
+        collection = f"buckets/{src_bucket}/replicationTargets"
+        target = self._admin_request(
+            site_a, "POST", "/rustfs/admin/v5/" + collection, query=f"requestId={uuid4()}",
+            payload={"source": {"provider": "S3", "endpoint": self.topology.site_b.endpoints[0], "bucket": dst_bucket},
+                     "credentials": {"accessKey": ak, "secretKey": sk}},
         )
-        if isinstance(arn_resp, str) and arn_resp.strip():
-            arn = arn_resp.strip()
-        elif isinstance(arn_resp, Mapping) and isinstance(arn_resp.get("arn"), str):
-            arn = arn_resp["arn"].strip()
-        else:
-            arn = ""
-        if not arn.startswith("arn:"):
-            raise ProbeError(f"set-remote-target returned no ARN for {src_bucket}")
+        arn = target.get("arn")
+        if not isinstance(arn, str) or not arn.startswith("arn:") or target.get("name") != f"{collection}/{arn}":
+            raise ProbeError(f"unconfirmed replication target for {src_bucket}")
         self._configured_remote_targets.append((src_bucket, arn))
         repl_cfg = json.dumps(
             {
@@ -495,14 +481,28 @@ class LiveAllInOneDriver:
         )
         return arn
 
-    def _site_group_state(self, site_a: Any) -> tuple[str, str]:
+    def _site_api(self, site_a: Any) -> SiteReplication:
+        def member(name, spec, client):
+            key, secret = self._credentials_for(client)
+            return SimpleNamespace(id=name, endpoint=spec.endpoints[0], admin_endpoint=spec.admin_endpoints[0],
+                                   access_key=key, secret_key=secret, client=client)
+
+        def send(site, method, resource, *, query="", payload=None):
+            data = self._admin_request(site.client, method, "/rustfs/admin/v5/" + resource, query=query, payload=payload)
+            status = 404 if isinstance(data, dict) and data.get("error", {}).get("code") == 404 else 200
+            return status, {}, json.dumps(data).encode()
+
         peer = self.topology.site_b
-        site_b = self._make_client(peer.endpoints, peer.admin_endpoints)
-        info = {
-            role: self._admin_request(client, "GET", "/rustfs/admin/v3/site-replication/info")
-            for role, client in (("site-a", site_a), ("site-b", site_b))
-        }
-        return classify_site_group_state(info, (self.topology.site_a.endpoints[0], peer.endpoints[0]))
+        return SiteReplication(send, member("site-a", self.topology.site_a, site_a),
+                               member("site-b", peer, self._make_client(peer.endpoints, peer.admin_endpoints)))
+
+    def _site_group_state(self, site_a: Any) -> tuple[str, str]:
+        sites = self._site_api(site_a)
+        try:
+            info = {site.id: sites.info(site) for site in (sites.primary, sites.secondary)}
+        except (KeyError, ValueError, AssertionError) as exc:
+            raise ProbeError("malformed site replication snapshot") from exc
+        return classify_site_group_state(info, (sites.primary.endpoint, sites.secondary.endpoint))
 
     def _configure_site_replication(self, site_a: Any) -> None:
         state, reason = self._site_group_state(site_a)
@@ -510,31 +510,57 @@ class LiveAllInOneDriver:
             raise ProbeError(f"Cannot claim the scanner site group ({state}): {reason}", "BLOCKED")
         # A lost response can follow a committed add on these two previously unconfigured sites.
         self._site_replication_cleanup_required = True
-        ak, sk = self._credentials_for(site_a)
-        self._admin_request(
-            site_a,
-            "PUT",
-            "/rustfs/admin/v3/site-replication/add",
-            query="replicateILMExpiry=false",
-            payload=[
-                {
-                    "name": "site-a",
-                    "endpoints": self.topology.site_a.endpoints[0],
-                    "accessKey": ak,
-                    "secretKey": sk,
-                    "skipTlsVerify": False,
-                    "caCertPem": "",
-                },
-                {
-                    "name": "site-b",
-                    "endpoints": self.topology.site_b.endpoints[0],
-                    "accessKey": ak,
-                    "secretKey": sk,
-                    "skipTlsVerify": False,
-                    "caCertPem": "",
-                },
-            ],
-        )
+        try:
+            self._site_api(site_a).add()
+        except (KeyError, ValueError, AssertionError) as exc:
+            raise ProbeError("unconfirmed site addition") from exc
+
+    def _resources(self, client, resource, field):
+        token = ""
+        seen = set()
+        while True:
+            query = parse.urlencode({"pageToken": token}) if token else ""
+            page = self._admin_request(client, "GET", "/rustfs/admin/v5/" + resource, query=query)
+            if not isinstance(page, dict) or not isinstance(page.get(field), list):
+                raise ProbeError(f"malformed {field} page")
+            for row in page[field]:
+                if not isinstance(row, dict) or not row.get("name") or not row.get("etag"):
+                    raise ProbeError(f"missing {field} identity or revision")
+                yield row
+            token = page.get("nextPageToken")
+            if not token:
+                return
+            if token in seen:
+                raise ProbeError(f"repeated {field} continuation")
+            seen.add(token)
+
+    def _target(self, client, bucket, arn):
+        collection = f"buckets/{bucket}/replicationTargets"
+        result = None
+        for row in self._resources(client, collection, "replicationTargets"):
+            if not row.get("arn") or row["name"] != f"{collection}/{row['arn']}":
+                raise ProbeError("invalid target identity")
+            if row["arn"] == arn:
+                if result is not None:
+                    raise ProbeError("duplicate replication target")
+                result = row
+        return result
+
+    def _remove_tier(self, client, name):
+        matches = [row for row in self._resources(client, "tiers", "tiers") if row["name"] == name]
+        if len(matches) != 1:
+            raise ProbeError("could not confirm owned tier")
+        request_id = str(uuid4())
+        operation = "operations/tier-change-" + request_id
+        receipt = self._admin_request(client, "DELETE", "/rustfs/admin/v5/tiers/" + parse.quote(name, safe=""),
+                                      query=parse.urlencode({"force": "true", "etag": matches[0]["etag"], "requestId": request_id}))
+        deadline = time.monotonic() + 90
+        while receipt.get("name") == operation and receipt.get("done") is False and time.monotonic() < deadline:
+            time.sleep(0.5)
+            receipt = self._admin_request(client, "GET", "/rustfs/admin/v5/" + operation)
+        if (receipt.get("name") != operation or receipt.get("done") is not True or receipt.get("response") != {}
+                or receipt.get("metadata", {}).get("state") != "SUCCEEDED" or "error" in receipt):
+            raise ProbeError("unconfirmed tier deletion")
 
     def _teardown_control_plane(self, site_a: Any) -> list[str]:
         errors: list[str] = []
@@ -544,8 +570,8 @@ class LiveAllInOneDriver:
                 if state != "active":
                     raise ProbeError(f"Cannot identify the scanner site group ({state}): {reason}")
                 try:
-                    self._admin_request(site_a, "PUT", "/rustfs/admin/v3/site-replication/remove", payload={"all": True})
-                except ProbeError:
+                    self._site_api(site_a).remove()
+                except (ProbeError, ValueError, KeyError, AssertionError):
                     # A remove can also commit before its response reaches the runner.
                     pass
                 state, reason = self._site_group_state(site_a)
@@ -561,28 +587,19 @@ class LiveAllInOneDriver:
             except Exception:  # noqa: BLE001
                 pass
             try:
-                self._admin_request(
-                    site_a,
-                    "DELETE",
-                    "/rustfs/admin/v3/remove-remote-target",
-                    query=f"bucket={src_bucket}&arn={arn}",
-                )
+                target = self._target(site_a, src_bucket, arn)
+                if target is not None:
+                    try:
+                        self._admin_request(site_a, "DELETE", "/rustfs/admin/v5/" + target["name"],
+                                            query=parse.urlencode({"etag": target["etag"]}))
+                    except ProbeError:
+                        # A lost response must still be followed by a complete absence check.
+                        pass
+                    if self._target(site_a, src_bucket, arn) is not None:
+                        raise ProbeError("target still present")
             except ProbeError as exc:
-                # Deleting the replication configuration can also unregister
-                # the target. Confirm absence rather than trusting the error.
-                try:
-                    targets = self._admin_request(
-                        site_a, "GET", "/rustfs/admin/v3/list-remote-targets", query=f"bucket={src_bucket}"
-                    )
-                except ProbeError as list_error:
-                    errors.append(f"list-remote-targets ({src_bucket}) failed: {list_error}")
-                    continue
-                if not isinstance(targets, list) or any(
-                    not isinstance(target, Mapping) or not isinstance(target.get("arn"), str)
-                    or not target["arn"] or target["arn"] == arn for target in targets
-                ):
-                    errors.append(f"remove-remote-target ({src_bucket}) failed: {exc}")
-                    continue
+                errors.append(f"remove replication target ({src_bucket}) failed: {exc}")
+                continue
             self._configured_remote_targets.remove((src_bucket, arn))
 
         if self._configured_tier_name:
@@ -796,7 +813,7 @@ class LiveAllInOneDriver:
         last_err: Exception | None = None
         while True:
             try:
-                self._admin_request(site_a, "GET", "/rustfs/admin/v3/scanner/status", endpoint_index=endpoint_index)
+                self._admin_request(site_a, "GET", "/rustfs/admin/v5/scanner?view=DETAIL", endpoint_index=endpoint_index)
                 return
             except Exception as exc:  # noqa: BLE001
                 last_err = exc
@@ -928,7 +945,7 @@ class LiveAllInOneDriver:
                 remaining.extend(sorted(owned))
         if self._configured_tier_name and not remaining and not errors:
             try:
-                self._admin_request(site_a, "DELETE", f"/rustfs/admin/v3/tier/{self._configured_tier_name}", query="force=true")
+                self._remove_tier(site_a, self._configured_tier_name)
                 self._configured_tier_name = None
             except ProbeError as exc:
                 errors.append(f"tier remove ({self._configured_tier_name}) failed: {exc}")
@@ -1005,7 +1022,7 @@ class LiveAllInOneDriver:
         reason = "no time remained to collect a paired usage sample"
         while self._clock_fn() < deadline:
             _, before, truth = self._site_a_inventory(site_a)
-            snap = self._admin_request(site_a, "GET", "/rustfs/admin/v3/datausageinfo")
+            snap = self._admin_request(site_a, "GET", "/rustfs/admin/v5/dataUsage?view=DETAIL")
             sample = {"endpoint_index": 0, "snapshot": snap}
             snapshots.append(sample)
             check = verify_inv5_certified_usage_ground_truth({"usage_convergence": {
@@ -1033,7 +1050,7 @@ class LiveAllInOneDriver:
         if count < 2 or count != len(self.topology.site_a.admin_endpoints):
             raise ProbeError("Rolling restart requires distinct leader and follower endpoints", "BLOCKED")
         while self._clock_fn() < deadline:
-            states = [self._admin_request(site_a, "GET", "/rustfs/admin/v3/scanner/status", endpoint_index=i)
+            states = [self._admin_request(site_a, "GET", "/rustfs/admin/v5/scanner?view=DETAIL", endpoint_index=i)
                       for i in range(count)]
             metrics = [state.get("metrics") or {} for state in states]
             roles = [m.get("leader_lock_held_by_this_process") for m in metrics]
@@ -1063,7 +1080,7 @@ class LiveAllInOneDriver:
 
     def _wait_for_published_usage(self, site_a: Any, deadline: float) -> dict[str, Any]:
         while True:
-            snapshot = self._admin_request(site_a, "GET", "/rustfs/admin/v3/datausageinfo")
+            snapshot = self._admin_request(site_a, "GET", "/rustfs/admin/v5/dataUsage?view=DETAIL")
             root = self._published_usage_identity(snapshot)
             if all(type(value) is int and value > 0 for value in (root.get("scanner_epoch"), root.get("scanner_cycle"))):
                 return snapshot
@@ -1078,7 +1095,7 @@ class LiveAllInOneDriver:
         if not all(type(value) is int and value > 0 for value in (old_epoch, old_cycle)):
             raise ProbeError("Missing published scanner epoch and cycle before the rolling restart", "FAIL")
         while self._clock_fn() < deadline:
-            snapshot = self._admin_request(site_a, "GET", "/rustfs/admin/v3/datausageinfo")
+            snapshot = self._admin_request(site_a, "GET", "/rustfs/admin/v5/dataUsage?view=DETAIL")
             published = self._published_usage_identity(snapshot)
             epoch, cycle = published.get("scanner_epoch"), published.get("scanner_cycle")
             if type(epoch) is int and type(cycle) is int:
@@ -1092,7 +1109,7 @@ class LiveAllInOneDriver:
         raise ProbeError("No publication from a new scanner epoch after the rolling restart", "FAIL")
 
     def _fleet_scanner_status(self, site_a: Any) -> dict[str, Any]:
-        path = "/rustfs/admin/v3/scanner/status"
+        path = "/rustfs/admin/v5/scanner?view=DETAIL"
         first = self._admin_request(site_a, "GET", path)
         if not isinstance(first.get("metrics"), Mapping):
             return first
@@ -1475,7 +1492,7 @@ class LiveAllInOneDriver:
             # 8. Establish post-mutation / post-recovery usage fence and poll until fenced cycle & peer convergence complete.
             deadline = self._clock_fn() + self.convergence_timeout
             usage_fence = (self._restart_usage_fence(site_a, pre_restart_usage, deadline) if pre_restart_usage is not None
-                           else self._admin_request(site_a, "GET", "/rustfs/admin/v3/datausageinfo"))
+                           else self._admin_request(site_a, "GET", "/rustfs/admin/v5/dataUsage?view=DETAIL"))
             publication = self._published_usage_identity(usage_fence) if pre_restart_usage is not None else usage_fence
             raw_fence_cycle = publication.get("scanner_cycle")
             fence_cycle = raw_fence_cycle if isinstance(raw_fence_cycle, int) and not isinstance(raw_fence_cycle, bool) else 0
@@ -1485,7 +1502,7 @@ class LiveAllInOneDriver:
             work_before = normalize_scanner_source_counters(status_before)
             while self._clock_fn() < deadline:
                 try:
-                    snap = self._admin_request(site_a, "GET", "/rustfs/admin/v3/datausageinfo")
+                    snap = self._admin_request(site_a, "GET", "/rustfs/admin/v5/dataUsage?view=DETAIL")
                     usage_snapshots.append({"endpoint_index": 0, "snapshot": snap})
                     obs_cycle = snap.get("scanner_cycle")
                     cycle_done = isinstance(obs_cycle, int) and not isinstance(obs_cycle, bool) and obs_cycle >= target_cycle
@@ -1527,18 +1544,11 @@ class LiveAllInOneDriver:
             if destination_sha != existing_replica["sha256"]:
                 raise ProbeError("Bucket replication did not copy the version written before its rule was enabled", "FAIL")
 
-            site_repl_status: Mapping[str, Any] = {}
+            site_repl_status = self._admin_request(site_a, "GET", "/rustfs/admin/v5/siteReplication/status")
             try:
-                sr_resp = self._admin_request(
-                    site_a,
-                    "GET",
-                    "/rustfs/admin/v3/site-replication/status",
-                    query="buckets=true&metrics=true&peer-state=true",
-                )
-                if isinstance(sr_resp, Mapping):
-                    site_repl_status = sr_resp
-            except ProbeError:
-                site_repl_status = {}
+                assert_status(site_repl_status)
+            except (AssertionError, KeyError, ValueError) as exc:
+                raise ProbeError("site replication status unavailable", "FAIL") from exc
 
             journal_events = self._read_fleet_journal(started_at)
 
@@ -1664,8 +1674,7 @@ class LiveAllInOneDriver:
             ) + max(
                 0, after_sources["site_replication"]["failed"] - before_sources["site_replication"]["failed"]
             )
-            sr_metrics = site_repl_status.get("Metrics") if isinstance(site_repl_status.get("Metrics"), Mapping) else {}
-            sr_failed = int(sr_metrics.get("failedCount") or sr_metrics.get("failed") or 0)
+            sr_failed = sum(int(peer["queue"]["failedCount"]) for peer in site_repl_status["peers"])
             failed_queue_count_after = (
                 int(queues_after.get("replication_failed", 0)) + repl_failed_delta + max(0, sr_failed)
             )
@@ -2010,6 +2019,8 @@ def main(argv: list[str] | None = None) -> int:
             nodes=node_list,
             site_a_endpoints=site_a_eps,
             site_a_admin_endpoints=site_a_admin,
+            site_b_admin_endpoint=os.environ.get("RUSTFS_SITE_B_ADMIN_ENDPOINT"),
+            tier_admin_endpoint=os.environ.get("RUSTFS_WARM_TIER_ADMIN_ENDPOINT"),
             site_b_endpoint=args.site_b_endpoint or os.environ.get("RUSTFS_SITE_B_ENDPOINT"),
             warm_tier_endpoint=args.tier_endpoint or os.environ.get("RUSTFS_WARM_TIER_ENDPOINT"),
             ssh_user=args.ssh_user,

@@ -49,7 +49,7 @@ PACKAGES_DIR="/home/rustfs/packages"
 PACKAGE_FILE="rustfs.deb"
 PACKAGE_SHA256="${PACKAGE_SHA256:-}"
 
-API_ENDPOINT="${RUSTFS_API_ENDPOINT:-${RUSTFS_RC_ENDPOINT:-http://rustfs-node1:9000}}"
+ADMIN_ENDPOINT="${RUSTFS_ADMIN_ENDPOINT:-http://rustfs-node1:9001}"
 ACCESS_KEY="${RUSTFS_ACCESS_KEY:-rustfs@test}"
 SECRET_KEY="${RUSTFS_SECRET_KEY:-rustfs@test}"
 REGION="us-east-1"
@@ -192,6 +192,7 @@ RUSTFS_COMPRESS_ENABLE=true
 RUSTFS_ADDRESS="${RUSTFS_ADDRESS}"
 RUSTFS_CONSOLE_ADDRESS="${RUSTFS_CONSOLE_ADDRESS}"
 RUSTFS_CONSOLE_ENABLE=${RUSTFS_CONSOLE_ENABLE}
+RUSTFS_ADMIN_LEGACY_ON_S3=false
 RUSTFS_OBS_LOGGER_LEVEL=${RUSTFS_OBS_LOGGER_LEVEL}
 RUSTFS_OBS_LOG_DIRECTORY="${RUSTFS_OBS_LOG_DIRECTORY}"
 EOF
@@ -394,7 +395,7 @@ EOF
     # credential initialization window (5xx Service error).
     local rc_attempts="${RC_ALIAS_RETRIES:-24}" rc_delay="${RC_ALIAS_RETRY_DELAY:-5}" rc_try=1
     while :; do
-      if rc alias set local "${ENDPOINT}" "${ACCESS_KEY}" "${SECRET_KEY}" >/dev/null 2>&1; then
+      if rc alias set local "${ENDPOINT}" "${ACCESS_KEY}" "${SECRET_KEY}" --admin-endpoint "${ADMIN_ENDPOINT}" >/dev/null 2>&1; then
         break
       fi
       if [ "${rc_try}" -ge "${rc_attempts}" ]; then
@@ -475,23 +476,24 @@ admin_api() {
   local amz_date date_stamp host_port
   local canonical_headers signed_headers canonical_request string_to_sign
   local scope k_date k_region k_service k_signing signature auth
-  local url tmp code
+  local url tmp code payload_hash
 
   if [ "${DRY_RUN}" -eq 1 ]; then
-    log "DRY-RUN: admin API ${method} ${API_ENDPOINT}${path}${query:+?${query}}"
+    log "DRY-RUN: admin API ${method} ${ADMIN_ENDPOINT}${path}${query:+?${query}}"
     printf '200' > "${ADMIN_API_CODE_FILE}"
     return 0
   fi
 
-  host_port="${API_ENDPOINT#*://}"
+  host_port="${ADMIN_ENDPOINT#*://}"
   host_port="${host_port%%/*}"
 
   amz_date="$(date -u +%Y%m%dT%H%M%SZ)"
   date_stamp="${amz_date:0:8}"
   query="$(canonical_query "${query}")"
 
+  payload_hash="$(sha256_hex "${body}")"
   canonical_headers="host:${host_port}
-x-amz-content-sha256:UNSIGNED-PAYLOAD
+x-amz-content-sha256:${payload_hash}
 x-amz-date:${amz_date}
 "
   signed_headers="host;x-amz-content-sha256;x-amz-date"
@@ -500,7 +502,7 @@ ${path}
 ${query}
 ${canonical_headers}
 ${signed_headers}
-UNSIGNED-PAYLOAD"
+${payload_hash}"
 
   scope="${date_stamp}/${SIGV4_REGION}/${SIGV4_SERVICE}/aws4_request"
   string_to_sign="AWS4-HMAC-SHA256
@@ -515,7 +517,7 @@ $(sha256_hex "${canonical_request}")"
   signature="$(hmac_sha256_hex "${k_signing}" "${string_to_sign}")"
   auth="AWS4-HMAC-SHA256 Credential=${ACCESS_KEY}/${scope}, SignedHeaders=${signed_headers}, Signature=${signature}"
 
-  url="http://${host_port}${path}${query:+?${query}}"
+  url="${ADMIN_ENDPOINT%/}${path}${query:+?${query}}"
   tmp="$(mktemp)"
   local curl_args=(-X "${method}")
   if [ -n "${body}" ]; then
@@ -525,7 +527,7 @@ $(sha256_hex "${canonical_request}")"
   [ "${discard}" = "discard" ] && out_file="/dev/null"
   code="$(curl -sS --max-time "${API_REQUEST_TIMEOUT}" -o "${out_file}" -w '%{http_code}' \
     -H "Host: ${host_port}" \
-    -H "x-amz-content-sha256: UNSIGNED-PAYLOAD" \
+    -H "x-amz-content-sha256: ${payload_hash}" \
     -H "x-amz-date: ${amz_date}" \
     -H "Authorization: ${auth}" \
     "${curl_args[@]}" "${url}")" || code="000"
@@ -815,12 +817,28 @@ quota_v1_put() {
   printf '%s' "${status}" > "${output}.status"
 }
 
+quota_v1_update() {
+  local name="buckets/$1/quota" limit="${2:-}" config payload response request_id
+  config="$(admin_api GET "/rustfs/admin/v5/${name}" "view=CONFIG")" || return 1
+  [ "$(admin_api_code)" = 200 ] && jq -e --arg name "$name" '
+    .name == $name and (.etag | type == "string" and length > 0)' <<<"$config" >/dev/null || return 1
+  request_id="$(python3 -c 'import uuid; print(uuid.uuid4())')" || return 1
+  if [ -n "$limit" ]; then
+    payload="$(jq -c --arg limit "$limit" '{name,etag,limitBytes:$limit,reservationProtocol:1}' <<<"$config")" || return 1
+    response="$(admin_api PATCH "/rustfs/admin/v5/${name}" "updateMask=limitBytes,reservationProtocol&requestId=$request_id" "$payload")" || return 1
+    [ "$(admin_api_code)" = 200 ] && jq -e --arg limit "$limit" '
+      .mode == "HARD" and .reservationProtocol == 1 and .limitBytes == $limit' <<<"$response" >/dev/null       || { echo "setting the v1 hard quota failed"; return 1; }
+  else
+    payload="$(jq -c --arg id "$request_id" '{etag,requestId:$id}' <<<"$config")" || return 1
+    response="$(admin_api POST "/rustfs/admin/v5/${name}:clear" "" "$payload")" || return 1
+    [ "$(admin_api_code)" = 200 ] && jq -e '.mode == "UNLIMITED"' <<<"$response" >/dev/null       || { echo "clearing the v1 hard quota failed"; return 1; }
+  fi
+}
+
 quota_v1_seed() {
   local bucket="$1" limit="$2" body="$3" sha="$4" output="$5" deadline
   new_bucket "${bucket}" || return 1
-  API_ENDPOINT="${ENDPOINT}" admin_api PUT "/rustfs/admin/v3/quota/${bucket}" "" \
-    "{\"quota\":${limit},\"quota_type\":\"HARD\",\"reservation_protocol\":1}" >/dev/null || return 1
-  [ "$(admin_api_code)" = 200 ] || { echo "setting the v1 hard quota failed"; return 1; }
+  quota_v1_update "${bucket}" "${limit}" || return 1
   deadline=$((SECONDS + 90))
   while [ "${SECONDS}" -lt "${deadline}" ]; do
     quota_v1_put "${bucket}" seed "${body}" "${sha}" "${output}" || return 1
@@ -1040,11 +1058,7 @@ test_stor141() {
   quota_v1_seed "${bucket}" 17179869184 "${fixture}/seed" "${seed_sha}" "${fixture}/warm" || return 1
   for mode in hard unlimited; do
     if [ "${mode}" = unlimited ]; then
-      API_ENDPOINT="${ENDPOINT}" admin_api DELETE "/rustfs/admin/v3/quota/${bucket}" "" "" > /dev/null || return 1
-      case "$(admin_api_code)" in
-        200|204) ;;
-        *) echo "clearing the v1 hard quota failed"; return 1 ;;
-      esac
+      quota_v1_update "${bucket}" || return 1
     fi
     workers=()
     for worker in {1..4}; do
@@ -1082,7 +1096,7 @@ test_stor134() { # admin usage APIs must respond promptly and converge to actual
 
   # The API must answer within 30s; a multi-minute hang is the #1858 signature.
   body_file="${TEST_TMP}/stor134-usage.json"
-  admin_api GET "/rustfs/admin/v3/datausageinfo" "" "" > "${body_file}" 2>&1 &
+  admin_api GET "/rustfs/admin/v5/dataUsage" "view=DETAIL" "" > "${body_file}" 2>&1 &
   apid=$!
   waited=0
   while kill -0 "${apid}" 2>/dev/null && [ "${waited}" -lt 30 ]; do
@@ -1112,7 +1126,7 @@ test_stor134() { # admin usage APIs must respond promptly and converge to actual
     fi
     sleep 15
     waited=$((waited + 15))
-    admin_api GET "/rustfs/admin/v3/datausageinfo" "" "" > "${body_file}" 2>&1 || true
+    admin_api GET "/rustfs/admin/v5/dataUsage" "view=DETAIL" "" > "${body_file}" 2>&1 || true
   done
   echo "STOR-134 observed datausageinfo (first 600 bytes):"
   head -c 600 "${body_file}" 2>/dev/null || true
@@ -1192,7 +1206,7 @@ test_validation_scanner_usage_convergence() {
   : > "${fixture_tsv}"
   new_bucket "${bucket}" || return 1
   (
-    admin_api GET "/rustfs/admin/v3/datausageinfo" "" "" > "${TEST_TMP}/validation-baseline-usage.json"
+    admin_api GET "/rustfs/admin/v5/dataUsage" "view=DETAIL" "" > "${TEST_TMP}/validation-baseline-usage.json"
     [ "$(admin_api_code)" = 200 ] || { echo "baseline usage API failed"; exit 1; }
     baseline_cycle="$(jq -er '.scanner_cycle // 0 | numbers' "${TEST_TMP}/validation-baseline-usage.json")" || exit 1
     for i in $(seq 1 20); do
@@ -1217,10 +1231,10 @@ test_validation_scanner_usage_convergence() {
 
     deadline=$((SECONDS + 300))
     while [ "${SECONDS}" -lt "${deadline}" ]; do
-      admin_api GET "/rustfs/admin/v3/scanner/status" "" "" > "${TEST_TMP}/validation-scanner.json"
+      admin_api GET "/rustfs/admin/v5/scanner" "view=DETAIL" "" > "${TEST_TMP}/validation-scanner.json"
       local scanner_code usage_code
       scanner_code="$(admin_api_code)"
-      admin_api GET "/rustfs/admin/v3/datausageinfo" "" "" > "${TEST_TMP}/validation-usage.json"
+      admin_api GET "/rustfs/admin/v5/dataUsage" "view=DETAIL" "" > "${TEST_TMP}/validation-usage.json"
       usage_code="$(admin_api_code)"
       if [ "${scanner_code}" = 200 ] && [ "${usage_code}" = 200 ] && \
         validation_scanner_usage_matches "${TEST_TMP}/validation-scanner.json" "${TEST_TMP}/validation-usage.json" \
@@ -1272,8 +1286,8 @@ test_validation_scanner_status_readiness() {
     status_code=0
     for index in 1 2; do
       node="${NODES[index-1]}"
-      endpoint="http://rustfs-node${index}:9000"
-      (API_ENDPOINT="${endpoint}"; admin_api GET /rustfs/admin/v3/scanner/status "" "" > "${TEST_TMP}/validation-scanner-node${index}.json"
+      endpoint="http://rustfs-node${index}:9001"
+      (ADMIN_ENDPOINT="${endpoint}"; admin_api GET "/rustfs/admin/v5/scanner" "view=DETAIL" "" > "${TEST_TMP}/validation-scanner-node${index}.json"
         [ "$(admin_api_code)" = 200 ]) || status_code=1
       [ "${status_code}" -eq 0 ] || { echo "scanner status unavailable on ${node}"; break; }
     done
@@ -1655,24 +1669,30 @@ test_stor115() {
   rm_bucket "stor115-b1"
 }
 
+flush_object_cache() {
+  local request_id
+  request_id="$(python3 -c 'import uuid; print(uuid.uuid4())')" || return 1
+  admin_api POST "/rustfs/admin/v5/objectDataCache:flush" "" "{\"scope\":\"ALL\",\"requestId\":\"$request_id\"}"
+}
+
 test_stor117() {
   local body code
-  body="$(admin_api GET "/rustfs/admin/v3/object-data-cache/stats" "")"
+  body="$(admin_api GET "/rustfs/admin/v5/objectDataCache" "view=DETAIL")"
   code="$(admin_api_code)"
   [ "${code}" = "200" ] || { echo "cache stats returned HTTP ${code}: ${body}"; return 1; }
-  printf '%s' "${body}" | jq -e '.mode != null and .disabled == false and (.entries | type == "number") and (.lookups | type == "number") and (.hits | type == "number")' >/dev/null \
+  printf '%s' "${body}" | jq -e '.mode != null and .disabled == false and ([.entries,.lookups,.hits] | all(type == "string" and test("^(0|[1-9][0-9]*)$")))' >/dev/null \
     || { echo "cache stats fields wrong: ${body}"; return 1; }
 }
 
 test_stor118() {
   local body code
-  body="$(admin_api POST "/rustfs/admin/v3/object-data-cache/flush" "")"
+  body="$(flush_object_cache)"
   code="$(admin_api_code)"
   [ "${code}" = "200" ] || { echo "cache flush returned HTTP ${code}: ${body}"; return 1; }
-  body="$(admin_api GET "/rustfs/admin/v3/object-data-cache/stats" "")"
+  body="$(admin_api GET "/rustfs/admin/v5/objectDataCache" "view=DETAIL")"
   code="$(admin_api_code)"
   [ "${code}" = "200" ] || { echo "cache stats after flush returned HTTP ${code}: ${body}"; return 1; }
-  printf '%s' "${body}" | jq -e '.entries == 0' >/dev/null || { echo "cache entries not reset: ${body}"; return 1; }
+  printf '%s' "${body}" | jq -e '.entries == "0"' >/dev/null || { echo "cache entries not reset: ${body}"; return 1; }
 }
 
 test_stor119() {
@@ -1718,7 +1738,7 @@ test_stor125() {
 
 test_stor129() {
   local body code
-  body="$(admin_api GET "/rustfs/admin/v3/info" "")"
+  body="$(admin_api GET "/rustfs/admin/v5/cluster" "view=DETAIL")"
   code="$(admin_api_code)"
   [ "${code}" = "200" ] || { echo "server info returned HTTP ${code}: ${body}"; return 1; }
   printf '%s' "${body}" | jq -e '(.bitrotSelftest // .bitrot_selftest) == "passed"' >/dev/null \
@@ -1739,7 +1759,7 @@ test_stor129() {
     assert_aws_ok || { rm_bucket "stor129-b1"; return 1; }
     # Flush cache before and after corrupting a single physical shard so GET
     # must read from disk and reconstruct from healthy EC shards.
-    admin_api POST "/rustfs/admin/v3/object-data-cache/flush" "" >/dev/null
+    flush_object_cache >/dev/null
     code="$(admin_api_code)"
     [ "${code}" = "200" ] || { echo "object cache flush returned HTTP ${code}"; rm_bucket "stor129-b1"; return 1; }
     shard_corrupted="$(ssh "${SSH_OPTS[@]}" "${SSH_USER}@${NODES[0]}" '
@@ -1766,7 +1786,7 @@ PY
     ')" || { echo "failed to corrupt single EC shard on ${NODES[0]}: ${shard_corrupted}"; rm_bucket "stor129-b1"; return 1; }
     [ -n "${shard_corrupted}" ] && [ "${shard_corrupted}" != "NO_SHARD" ] \
       || { echo "no non-inline part.* shard found for stor129-b1/bitrot.bin on ${NODES[0]}"; rm_bucket "stor129-b1"; return 1; }
-    admin_api POST "/rustfs/admin/v3/object-data-cache/flush" "" >/dev/null
+    flush_object_cache >/dev/null
     code="$(admin_api_code)"
     [ "${code}" = "200" ] || { echo "object cache flush returned HTTP ${code}"; rm_bucket "stor129-b1"; return 1; }
     aws_run s3api get-object --bucket "stor129-b1" --key bitrot.bin "${TEST_TMP}/stor129-dl"
@@ -1789,7 +1809,7 @@ PY
 
 test_stor130() {
   local body code
-  body="$(admin_api GET "/rustfs/admin/v3/storageinfo" "")"
+  body="$(admin_api GET "/rustfs/admin/v5/storage" "view=DETAIL")"
   code="$(admin_api_code)"
   [ "${code}" = "200" ] || { echo "storageinfo returned HTTP ${code}: ${body}"; return 1; }
   printf '%s' "${body}" | jq -e '(.info.disks // .disks) | length > 0' >/dev/null || { echo "no disks in storageinfo: ${body}"; return 1; }
@@ -1801,7 +1821,7 @@ test_stor130() {
 
 test_stor131() {
   local body code rc_out used_api used_rc tolerance
-  body="$(admin_api GET "/rustfs/admin/v3/storageinfo" "")"
+  body="$(admin_api GET "/rustfs/admin/v5/storage" "view=DETAIL")"
   code="$(admin_api_code)"
   [ "${code}" = "200" ] || { echo "storageinfo returned HTTP ${code}"; return 1; }
   used_api="$(printf '%s' "${body}" | jq '[((.info.disks // .disks)[] | (.usedspace // .used_space))] | add')"

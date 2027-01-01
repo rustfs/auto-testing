@@ -21,7 +21,6 @@ network="mrf-held-${evidence##*.}"
 bucket=mrf-held-deletion
 key=churn/held-then-deleted
 control=churn/held-and-live
-route=/rustfs/admin/v4/heal/mrf/cluster
 access=mrf-fixture
 secret=$(openssl rand -hex 24)
 network_id=
@@ -83,7 +82,7 @@ wait_for() {
 }
 
 summary_matches() {
-  signed -f "$coordinator$route" > "$evidence/summary.json" &&
+  signed -f "$admin/healResponsibilities?view=SUMMARY" > "$evidence/summary.json" &&
     jq -e "$1" "$evidence/summary.json" > /dev/null
 }
 
@@ -92,12 +91,13 @@ network_id=$(docker network create "$network")
 for index in 1 2 3; do
   node="$network-node$index"
   docker run --pull never -d --name "$node" --hostname "node$index" \
-    --network "$network" --network-alias "node$index" -p 127.0.0.1::9000 \
+    --network "$network" --network-alias "node$index" -p 127.0.0.1::9000 -p 127.0.0.1::9001 \
     "${mounts[@]}" \
     -e 'NO_PROXY=*' -e 'no_proxy=*' -e HTTP_PROXY= -e HTTPS_PROXY= -e ALL_PROXY= \
     -e http_proxy= -e https_proxy= -e all_proxy= \
     -e RUSTFS_VOLUMES="$volumes" \
     -e RUSTFS_ADDRESS=0.0.0.0:9000 -e RUSTFS_CONSOLE_ENABLE=false \
+    -e RUSTFS_CONSOLE_ADDRESS=0.0.0.0:9001 -e RUSTFS_ADMIN_LEGACY_ON_S3=false \
     -e RUSTFS_ACCESS_KEY="$access" -e RUSTFS_SECRET_KEY="$secret" \
     -e RUSTFS_STORAGE_CLASS_STANDARD="EC:$drives_per_node" -e RUSTFS_UNSAFE_BYPASS_DISK_CHECK=true \
     -e RUSTFS_HEAL_MRF_ENABLE=true -e RUSTFS_SHARD_INTEGRITY_WRITE=false \
@@ -106,6 +106,7 @@ for index in 1 2 3; do
   endpoints+=("$(endpoint_for "$node")")
 done
 coordinator=${endpoints[0]}
+admin="http://$(docker port "${containers[0]}" 9001/tcp)/rustfs/admin/v5"
 wait_for 'all three nodes to become ready' 180 all_ready
 expect_status 200 -X PUT "$coordinator/$bucket"
 dd if=/dev/zero of="$evidence/payload" bs=1048576 count=2 2>/dev/null
@@ -125,7 +126,7 @@ wait_for 'two held responsibilities' 120 summary_matches \
   '.pageComplete and ([.nodes[].reply.summary.heldCount] | add == 2) and all(.nodes[]; .reply.summary.activeResponsibilityCount == 0)'
 
 capture_held() {
-  signed -f "$coordinator$route/responsibilities" |
+  signed -f "$admin/healResponsibilities?view=DETAIL" |
     jq -e --arg bucket "$bucket" --arg key "$key" --arg control "$control" '
       select(.pageComplete and .nextCursor == null and (.nodes | length) == 3 and all(.nodes[]; .state == "ok")) |
       [.nodes[] | .nodeId as $node |
@@ -170,6 +171,7 @@ cp "$evidence/summary.json" "$evidence/after-automatic-discharge.json"
 docker restart -t 3 "${containers[0]}" >/dev/null
 endpoints[0]=$(endpoint_for "${containers[0]}")
 coordinator=${endpoints[0]}
+admin="http://$(docker port "${containers[0]}" 9001/tcp)/rustfs/admin/v5"
 wait_for 'the restarted coordinator to become ready' 120 all_ready
 wait_for 'the same live responsibility to remain held after restart' 45 only_control_held
 for endpoint in "${endpoints[@]}"; do

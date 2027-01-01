@@ -7,7 +7,7 @@
 # Bucket replication cases pair two deployments already running on the test
 # node: the shared cluster (single-multi topology, :9000) as the SOURCE and a
 # dedicated second instance (rustfs-rep2, :19000) as the TARGET. They drive
-# the SigV4-signed admin plane (set/list/remove-remote-target,
+# the SigV4-signed admin plane (set/list/replicationTargets,
 # replication-check, replication-reset) plus the S3 data plane via the aws
 # CLI, and assert PUT/delete-marker/existing-object-resync/multipart
 # convergence on the target.
@@ -251,6 +251,7 @@ RUSTFS_VOLUMES="${volumes}"
 RUSTFS_ADDRESS="${RUSTFS_ADDRESS}"
 RUSTFS_CONSOLE_ADDRESS="${RUSTFS_CONSOLE_ADDRESS}"
 RUSTFS_CONSOLE_ENABLE=${RUSTFS_CONSOLE_ENABLE}
+RUSTFS_ADMIN_LEGACY_ON_S3=false
 RUSTFS_OBS_LOGGER_LEVEL=${RUSTFS_OBS_LOGGER_LEVEL}
 RUSTFS_OBS_LOG_DIRECTORY="${RUSTFS_OBS_LOG_DIRECTORY}"
 RUSTFS_OBS_LOG_STDOUT_ENABLED=true
@@ -268,6 +269,7 @@ RUSTFS_VOLUMES="${SITE2_VOLUMES}"
 RUSTFS_ADDRESS="${SITE2_ADDRESS}"
 RUSTFS_CONSOLE_ADDRESS="${SITE2_CONSOLE_ADDRESS}"
 RUSTFS_CONSOLE_ENABLE=${RUSTFS_CONSOLE_ENABLE}
+RUSTFS_ADMIN_LEGACY_ON_S3=false
 RUSTFS_OBS_LOGGER_LEVEL=${RUSTFS_OBS_LOGGER_LEVEL}
 RUSTFS_OBS_LOG_DIRECTORY="/var/log/rustfs-rep2/"
 RUSTFS_REPLICATION_ALLOW_LOOPBACK_TARGET=true
@@ -482,12 +484,15 @@ signed_request() {
   # The server requires every header actually sent to be signed (it rejects
   # with "missing signed header: content-type"). Always sign content-type and
   # always send it explicitly so the signed and sent sets match exactly.
-  canonical_headers="content-type:${content_type}
+  local content_md5
+  content_md5="$(printf '%s' "${body}" | openssl dgst -md5 -binary | openssl base64 -A)" || return 1
+  canonical_headers="content-md5:${content_md5}
+content-type:${content_type}
 host:${host_port}
 x-amz-content-sha256:UNSIGNED-PAYLOAD
 x-amz-date:${amz_date}
 "
-  signed_headers="content-type;host;x-amz-content-sha256;x-amz-date"
+  signed_headers="content-md5;content-type;host;x-amz-content-sha256;x-amz-date"
   canonical_request="${method}
 ${path}
 ${query}
@@ -522,6 +527,7 @@ $(sha256_hex "${canonical_request}")"
   # to 000 would fail cases that actually succeeded.
   code="$(printf '%s' "${body}" | curl -sS --max-time "${API_REQUEST_TIMEOUT}" -o "${tmp}" -w '%{http_code}' \
     -H "Host: ${host_port}" \
+    -H "Content-MD5: ${content_md5}" \
     -H "Content-Type: ${content_type}" \
     -H "x-amz-content-sha256: UNSIGNED-PAYLOAD" \
     -H "x-amz-date: ${amz_date}" \
@@ -638,24 +644,35 @@ node1_endpoint() {
   printf 'http://%s1:9000' "$(endpoint_host_prefix)"
 }
 
-# admin_api <method> <path> [query] [body] — signed_request on the main site.
+# Keep S3 and management signatures on their respective listeners.
+v5_replication_api() {
+  local data="$1" port="$2" method="$3" resource="$4" query="${5:-}" payload="${6:-}"
+  printf '000' > "${SIGNED_CODE_FILE}"
+  if [ "${DRY_RUN}" -eq 1 ]; then
+    log "DRY-RUN: V5 ${method} ${resource}"
+    printf '200' > "${SIGNED_CODE_FILE}"
+    printf '{}'
+    return 0
+  fi
+  printf '%s' "${payload}" | RUSTFS_V5_ENDPOINT="${data%:*}:${port}" \
+    RUSTFS_ACCESS_KEY="${ACCESS_KEY}" RUSTFS_SECRET_KEY="${SECRET_KEY}" RUSTFS_REGION="${SIGV4_REGION}" \
+    RUSTFS_V5_TIMEOUT="${API_REQUEST_TIMEOUT}" PRIMARY_ENDPOINT="$(node1_endpoint)" \
+    PRIMARY_PORT="${RUSTFS_CONSOLE_ADDRESS##*:}" SECONDARY_ENDPOINT="${SITE2_ENDPOINT}" \
+    SECONDARY_PORT="${SITE2_CONSOLE_ADDRESS##*:}" PRIMARY_NAME="${SITE1_NAME}" SECONDARY_NAME="${SITE2_NAME}" \
+    python3 "${SCRIPT_DIR}/scripts/validation_replication_driver.py" \
+      "${method}" "${resource}" "${query}" "${SIGNED_CODE_FILE}"
+}
+
 admin_api() {
-  signed_request "${API_ENDPOINT}" "$1" "$2" "${3:-}" "${4:-}" "application/json"
+  node1_admin_api "$@"
 }
 
-# node1_admin_api <method> <path> [query] [body] — signed_request straight to
-# the first node. set-remote-target persists the bucket-targets metadata and
-# updates only the handling node's in-memory target map; peers converge via
-# the 15-minute bucket-metadata refresh loop and get no push notification, so
-# target admin calls and replication-rule writes must stick to one node or
-# they race that refresh window ("replication config has a stale target").
 node1_admin_api() {
-  signed_request "$(node1_endpoint)" "$1" "$2" "${3:-}" "${4:-}" "application/json"
+  v5_replication_api "$(node1_endpoint)" "${RUSTFS_CONSOLE_ADDRESS##*:}" "$@"
 }
 
-# site2_admin_api <method> <path> [query] [body] — signed_request on site2.
 site2_admin_api() {
-  signed_request "${SITE2_ENDPOINT}" "$1" "$2" "${3:-}" "${4:-}" "application/json"
+  v5_replication_api "${SITE2_ENDPOINT}" "${SITE2_CONSOLE_ADDRESS##*:}" "$@"
 }
 
 # ==================== Test harness ====================
@@ -702,7 +719,7 @@ aws_run_node1() {
 # the 15-minute bucket-metadata refresh loop. REP-109 asserts the fixed
 # read-your-writes contract instead of pinning calls to node 1.
 node2_admin_api() {
-  signed_request "http://$(endpoint_host_prefix)2:9000" "$1" "$2" "${3:-}" "${4:-}" "application/json"
+  v5_replication_api "http://$(endpoint_host_prefix)2:9000" "${RUSTFS_CONSOLE_ADDRESS##*:}" "$@"
 }
 
 # aws_run_node2 <aws args...> — same as aws_run but straight at the second
@@ -815,13 +832,12 @@ register_replication_target() {
   body="$(jq -nc --arg ep "${SITE2_HOSTPORT}" \
     --arg ak "${ak}" --arg sk "${sk}" --arg tb "${dst}" \
     '{endpoint:$ep, credentials:{accessKey:$ak, secretKey:$sk}, targetbucket:$tb, secure:false, skipTlsVerify:false, type:"replication"}')"
-  arn="$(node1_admin_api PUT "/rustfs/admin/v3/set-remote-target" "bucket=${src}" "${body}")"
+  arn="$(node1_admin_api POST replicationTargets "bucket=${src}" "${body}")"
   if [ "$(signed_code)" != "200" ]; then
     echo "set-remote-target HTTP $(signed_code): ${arn}" >&2
     return 1
   fi
-  # 200 response body is the JSON-encoded ARN string.
-  printf '%s' "${arn}" | jq -r 'if type == "string" then . else (.arn // .[0].arn // empty) end'
+  printf '%s' "${arn}" | jq -er '.arn | strings | select(startswith("arn:"))'
 }
 
 # put_replication_rule <src_bucket> <arn> [delete_marker_status]
@@ -877,21 +893,6 @@ rm_locked_bucket_force() {
   rm_bucket_force "${ep}" "${b}"
 }
 
-# ==================== Site replication helpers ====================
-
-site_add_payload() {
-  # Peers must reach each other by a routable address: the site1 endpoint as
-  # seen from site2 (running on NODES[0]), not the runner-local API endpoint.
-  local site1_peer
-  site1_peer="http://$(endpoint_host_prefix)1:9000"
-  jq -nc \
-    --arg n1 "${SITE1_NAME}" --arg e1 "${site1_peer}" \
-    --arg n2 "${SITE2_NAME}" --arg e2 "${SITE2_ENDPOINT}" \
-    --arg ak "${ACCESS_KEY}" --arg sk "${SECRET_KEY}" \
-    '[{name:$n1, endpoints:$e1, accessKey:$ak, secretKey:$sk, skipTlsVerify:false, caCertPem:""},
-      {name:$n2, endpoints:$e2, accessKey:$ak, secretKey:$sk, skipTlsVerify:false, caCertPem:""}]'
-}
-
 # ==================== Bucket replication test cases ====================
 
 run_all_bucket_tests() {
@@ -909,7 +910,7 @@ run_all_bucket_tests() {
   run_test REP-113 "ExistingObjectResyncReportsRefusedVersion" test_rep113
   run_test REP-115 "RejectedDeleteMarkerResync"         test_rep115
   run_test REP-116 "ExpiredRetentionStopsAutomaticRetry" test_rep116
-  run_test REP-124 "DeletedTargetStatusStopsPinning"   test_rep124
+  run_test REP-124 "TargetStatusFollowsRules"          test_rep124
   run_test REP-114 "ReplicaDeleteMarkerRedelivery"      test_rep114
   run_test REP-117 "DeleteMarkerPurgeReplicates"        test_rep117
   run_test REP-118 "AndPrefixNextToEmptyFilterPrefix"   test_rep118
@@ -927,31 +928,29 @@ test_rep101() {
   arn="$(register_replication_target rep101-src rep101-dst)" \
     || { rm_bucket_force main rep101-src; rm_bucket_force site2 rep101-dst; return 1; }
   case "${arn}" in arn:*) : ;; *) echo "ARN has unexpected shape: ${arn}"; return 1 ;; esac
-  list="$(node1_admin_api GET "/rustfs/admin/v3/list-remote-targets" "bucket=rep101-src")"
-  [ "$(signed_code)" = "200" ] || { echo "list-remote-targets HTTP $(signed_code): ${list}"; return 1; }
+  list="$(node1_admin_api GET replicationTargets "bucket=rep101-src")"
+  [ "$(signed_code)" = "200" ] || { echo "replicationTargets HTTP $(signed_code): ${list}"; return 1; }
   printf '%s' "${list}" | jq -e --arg arn "${arn}" '.[0].arn == $arn' >/dev/null 2>&1 \
     || { echo "listing does not contain the ARN: ${list}"; return 1; }
-  # `mc replicate update --healthcheck-seconds 37` sends the listed target back
-  # with `update=true&healthcheck=true` and the interval in Go nanoseconds. The
-  # update must apply and the listing must report the new interval.
+  # The V5 representation carries the nanosecond duration as a decimal string.
   local update_body updated
-  update_body="$(printf '%s' "${list}" | jq -c --arg arn "${arn}" '.[] | select(.arn == $arn) | .healthCheckDuration = 37000000000')"
-  updated="$(node1_admin_api PUT "/rustfs/admin/v3/set-remote-target" "bucket=rep101-src&update=true&healthcheck=true" "${update_body}")"
+  update_body="$(printf '%s' "${list}" | jq -c --arg arn "${arn}" '.[] | select(.arn == $arn) | .options.healthCheckDuration = "37000000000"')"
+  updated="$(node1_admin_api PATCH replicationTargets "bucket=rep101-src&update=true&healthcheck=true" "${update_body}")"
   if [ "$(signed_code)" != "200" ]; then
     echo "healthcheck update HTTP $(signed_code): ${updated}"
-    node1_admin_api DELETE "/rustfs/admin/v3/remove-remote-target" "bucket=rep101-src&arn=${arn}" >/dev/null 2>&1 || true
+    node1_admin_api DELETE replicationTargets "bucket=rep101-src&arn=${arn}" >/dev/null 2>&1 || true
     rm_bucket_force main rep101-src; rm_bucket_force site2 rep101-dst; return 1
   fi
-  list="$(node1_admin_api GET "/rustfs/admin/v3/list-remote-targets" "bucket=rep101-src")"
-  if ! printf '%s' "${list}" | jq -e --arg arn "${arn}" '[.[] | select(.arn == $arn) | .healthCheckDuration] == [37000000000]' >/dev/null 2>&1; then
+  list="$(node1_admin_api GET replicationTargets "bucket=rep101-src")"
+  if ! printf '%s' "${list}" | jq -e --arg arn "${arn}" '[.[] | select(.arn == $arn) | .options.healthCheckDuration] == ["37000000000"]' >/dev/null 2>&1; then
     echo "listing does not report the updated health-check interval: ${list}"
-    node1_admin_api DELETE "/rustfs/admin/v3/remove-remote-target" "bucket=rep101-src&arn=${arn}" >/dev/null 2>&1 || true
+    node1_admin_api DELETE replicationTargets "bucket=rep101-src&arn=${arn}" >/dev/null 2>&1 || true
     rm_bucket_force main rep101-src; rm_bucket_force site2 rep101-dst; return 1
   fi
-  node1_admin_api DELETE "/rustfs/admin/v3/remove-remote-target" "bucket=rep101-src&arn=${arn}" >/dev/null
-  # The handler replies 204 No Content on success.
-  [ "$(signed_code)" = "200" ] || [ "$(signed_code)" = "204" ] || { echo "remove-remote-target HTTP $(signed_code)"; return 1; }
-  list="$(node1_admin_api GET "/rustfs/admin/v3/list-remote-targets" "bucket=rep101-src")"
+  node1_admin_api DELETE replicationTargets "bucket=rep101-src&arn=${arn}" >/dev/null
+
+  [ "$(signed_code)" = "200" ] || [ "$(signed_code)" = "204" ] || { echo "replicationTargets HTTP $(signed_code)"; return 1; }
+  list="$(node1_admin_api GET replicationTargets "bucket=rep101-src")"
   if [ "$(signed_code)" = "200" ]; then
     printf '%s' "${list}" | jq -e --arg arn "${arn}" '([.[].arn] | index($arn)) == null' >/dev/null 2>&1 \
       || { echo "ARN still listed after removal: ${list}"; return 1; }
@@ -974,8 +973,8 @@ test_rep109() {
     || { rm_bucket_force main rep109-src; rm_bucket_force site2 rep109-dst; return 1; }
   case "${arn}" in arn:*) : ;; *) echo "ARN has unexpected shape: ${arn}"; return 1 ;; esac
   # (a) the peer node must list the target immediately after registration.
-  peer_list="$(node2_admin_api GET "/rustfs/admin/v3/list-remote-targets" "bucket=rep109-src")"
-  [ "$(signed_code)" = "200" ] || { echo "peer list-remote-targets HTTP $(signed_code): ${peer_list}"; rm_bucket_force main rep109-src; rm_bucket_force site2 rep109-dst; return 1; }
+  peer_list="$(node2_admin_api GET replicationTargets "bucket=rep109-src")"
+  [ "$(signed_code)" = "200" ] || { echo "peer replicationTargets HTTP $(signed_code): ${peer_list}"; rm_bucket_force main rep109-src; rm_bucket_force site2 rep109-dst; return 1; }
   printf '%s' "${peer_list}" | jq -e --arg arn "${arn}" '([.[].arn] | index($arn)) != null' >/dev/null 2>&1 \
     || { echo "peer node 2 does not see the target right after set-remote-target (backlog#2194): ${peer_list}"; rm_bucket_force main rep109-src; rm_bucket_force site2 rep109-dst; return 1; }
   # (b) a replication-rule write handled by the peer must validate the ARN.
@@ -991,7 +990,7 @@ test_rep109() {
   assert_aws_ok "cross-node put-bucket-replication (backlog#2194)" \
     || { rm_bucket_force main rep109-src; rm_bucket_force site2 rep109-dst; return 1; }
   aws_run s3api delete-bucket-replication --bucket rep109-src
-  node1_admin_api DELETE "/rustfs/admin/v3/remove-remote-target" "bucket=rep109-src&arn=${arn}" >/dev/null 2>&1 || true
+  node1_admin_api DELETE replicationTargets "bucket=rep109-src&arn=${arn}" >/dev/null 2>&1 || true
   rm_bucket_force main rep109-src
   rm_bucket_force site2 rep109-dst
 }
@@ -1086,8 +1085,8 @@ test_rep104() {
 # replication requests as this user. Setup, verification and cleanup use the
 # site administrator except for the explicit permission probe.
 marker_iam_request() {
-  local method="$1" path="$2" query="$3" payload="${4:-}"
-  site2_admin_api "${method}" "/rustfs/admin/v3/${path}" "${query}" "${payload}" >/dev/null || return 1
+  local method="$1" path="$2" query="${3:-}" payload="${4:-}"
+  site2_admin_api "${method}" "${path}" "${query}" "${payload}" >/dev/null || return 1
   case "$(signed_code)" in
     200|204) return 0 ;;
     *) echo "${path} HTTP $(signed_code)" >&2; return 1 ;;
@@ -1113,7 +1112,7 @@ with_marker_target() (
     # Once the assertions have finished, allow cleanup of pending copies in
     # this disposable bucket before removing its target and credentials.
     if [ "${configured}" = 1 ]; then
-      marker_iam_request PUT add-canned-policy "name=${policy}" \
+      marker_iam_request PATCH "policies/${policy}" "" \
         "$(jq -c 'del(.Statement[1])' <<<"${document}")" || result=1
     fi
     rm_bucket_force main "${src}"
@@ -1123,24 +1122,24 @@ with_marker_target() (
       result=1
     fi
     if [ "${attached}" = 1 ]; then
-      marker_iam_request POST idp/builtin/policy/detach "" "${binding}" || result=1
+      marker_iam_request POST policyBindings:detach "" "${binding}" || result=1
     fi
     if [ "${created}" = 1 ]; then
-      marker_iam_request DELETE remove-user "accessKey=${user}" || result=1
+      marker_iam_request DELETE "users/${user}" || result=1
     fi
     if [ "${added}" = 1 ]; then
-      marker_iam_request DELETE remove-canned-policy "name=${policy}" || result=1
+      marker_iam_request DELETE "policies/${policy}" || result=1
     fi
     exit "${result}"
   }
   trap cleanup_marker_target EXIT
   new_versioned_bucket main "${src}" || return 1
   new_versioned_bucket site2 "${dst}" || return 1
-  marker_iam_request PUT add-canned-policy "name=${policy}" "${document}" || return 1
+  marker_iam_request POST policies "policyId=${policy}" "${document}" || return 1
   added=1
-  marker_iam_request PUT add-user "accessKey=${user}" "{\"secretKey\":\"${secret}\",\"status\":\"enabled\"}" || return 1
+  marker_iam_request POST users "userId=${user}" "{\"secretKey\":\"${secret}\"}" || return 1
   created=1
-  marker_iam_request POST idp/builtin/policy/attach "" "${binding}" || return 1
+  marker_iam_request POST policyBindings:attach "" "${binding}" || return 1
   attached=1
   arn="$(register_replication_target "${src}" "${dst}" "${user}" "${secret}")" || return 1
   put_replication_rule "${src}" "${arn}" Enabled || return 1
@@ -1227,9 +1226,10 @@ check_rejected_marker_resync() {
 # it does not. Fails only when the report itself cannot be read.
 rep106_marker_state() {
   local src="$1" key="$2" body
-  body="$(node1_admin_api POST "/rustfs/admin/v3/replication/diff" "bucket=${src}&prefix=${key}")"
+  body="$(node1_admin_api POST replicationDiffs "bucket=${src}&prefix=${key}")"
   [ "$(signed_code)" = "200" ] || { echo "replication diff HTTP $(signed_code): ${body}" >&2; return 1; }
-  if jq -es --arg key "${key}" 'any(.[]; .object == $key and .deletemarker == true)' <<<"${body}" >/dev/null; then
+  jq -e '.truncated == false and (.entries | type == "array")' <<<"${body}" >/dev/null || return 1
+  if jq -e --arg key "${key}" 'any(.entries[]; .object == $key and .deleteMarker == true)' <<<"${body}" >/dev/null; then
     printf 'unreplicated\n'
   else
     printf 'settled\n'
@@ -1246,13 +1246,11 @@ test_rep106() (
   new_versioned_bucket site2 "${new_dst}" || return 1
   old_arn="$(register_replication_target "${src}" "${old_dst}")" || return 1
   put_replication_rule "${src}" "${old_arn}" Enabled || return 1
-  # Removing a target still referenced by a replication rule must be rejected
-  # with 400 "removal disallowed".
-  body="$(node1_admin_api DELETE "/rustfs/admin/v3/remove-remote-target" "bucket=${src}&arn=${old_arn}")"
-  [ "$(signed_code)" = "400" ] \
-    || { echo "expected 400 removing an in-use target, got $(signed_code): ${body}"; return 1; }
-  printf '%s' "${body}" | grep -qi "disallowed" \
-    || { echo "error missing 'disallowed': ${body}"; return 1; }
+  # Deletion must identify the rule reference that still owns the target.
+  body="$(node1_admin_api DELETE replicationTargets "bucket=${src}&arn=${old_arn}")"
+  [ "$(signed_code)" = "409" ] && jq -e '.error.status == "ABORTED" and
+      any(.error.details[]; .reason == "REPLICATION_TARGET_IN_USE")' <<<"${body}" >/dev/null \
+    || { echo "in-use target deletion returned HTTP $(signed_code): ${body}"; return 1; }
 
   # The supported way to retire that target is to move the rule to another one
   # first. A delete marker the old target never accepted must then reach the
@@ -1273,10 +1271,10 @@ test_rep106() (
 
   new_arn="$(register_replication_target "${src}" "${new_dst}")" || return 1
   put_replication_rule "${src}" "${new_arn}" Enabled || return 1
-  node1_admin_api DELETE "/rustfs/admin/v3/remove-remote-target" "bucket=${src}&arn=${old_arn}" >/dev/null
+  node1_admin_api DELETE replicationTargets "bucket=${src}&arn=${old_arn}" >/dev/null
   case "$(signed_code)" in
     200|204) ;;
-    *) echo "remove-remote-target HTTP $(signed_code) after the rule moved"; return 1 ;;
+    *) echo "replicationTargets HTTP $(signed_code) after the rule moved"; return 1 ;;
   esac
 
   # No replication-reset here: a resync names its target itself and would
@@ -1311,8 +1309,8 @@ rep107_cleanup() {
   local user="$1" policy="$2"
   rm_bucket_force main rep107-src
   rm_bucket_force site2 rep107-dst
-  site2_admin_api DELETE "/rustfs/admin/v3/remove-user" "accessKey=${user}" >/dev/null 2>&1 || true
-  site2_admin_api DELETE "/rustfs/admin/v3/remove-canned-policy" "name=${policy}" >/dev/null 2>&1 || true
+  site2_admin_api DELETE "users/${user}" >/dev/null 2>&1 || true
+  site2_admin_api DELETE "policies/${policy}" >/dev/null 2>&1 || true
 }
 
 test_rep107() {
@@ -1328,7 +1326,7 @@ test_rep107() {
   # the state the resync verification must report instead of counting the
   # marker as delivered (rustfs#10298). Omitting both delete actions keeps the
   # refusal independent of how marker creation is authorized.
-  body="$(site2_admin_api PUT "/rustfs/admin/v3/add-user" "accessKey=${user}" "{\"secretKey\":\"${secret}\",\"status\":\"enabled\"}")"
+  body="$(site2_admin_api POST users "userId=${user}" "{\"secretKey\":\"${secret}\"}")"
   [ "$(signed_code)" = "200" ] \
     || { echo "add-user on site2 HTTP $(signed_code): ${body}"; rep107_cleanup "${user}" "${policy}"; return 1; }
   policy_json="$(jq -nc --arg b "rep107-dst" '{
@@ -1339,10 +1337,10 @@ test_rep107() {
       Resource: ["arn:aws:s3:::" + $b, "arn:aws:s3:::" + $b + "/*"]
     }]
   }')"
-  body="$(site2_admin_api PUT "/rustfs/admin/v3/add-canned-policy" "name=${policy}" "${policy_json}")"
+  body="$(site2_admin_api POST policies "policyId=${policy}" "${policy_json}")"
   [ "$(signed_code)" = "200" ] \
     || { echo "add-canned-policy on site2 HTTP $(signed_code): ${body}"; rep107_cleanup "${user}" "${policy}"; return 1; }
-  body="$(site2_admin_api POST "/rustfs/admin/v3/idp/builtin/policy/attach" "" "{\"policies\":[\"${policy}\"],\"user\":\"${user}\"}")"
+  body="$(site2_admin_api POST policyBindings:attach "" "{\"policies\":[\"${policy}\"],\"user\":\"${user}\"}")"
   [ "$(signed_code)" = "200" ] \
     || { echo "policy attach on site2 HTTP $(signed_code): ${body}"; rep107_cleanup "${user}" "${policy}"; return 1; }
 
@@ -1615,14 +1613,14 @@ test_rep113() (
   assert_aws_ok "deny replication of refused.bin" || return 1
   put_replication_rule "${src}" "${arn}" || return 1
 
-  body="$(node1_admin_api PUT "/${src}" "replication-reset")"
+  body="$(signed_request "$(node1_endpoint)" PUT "/${src}" "replication-reset")"
   [ "$(signed_code)" = "200" ] || { echo "replication-reset HTTP $(signed_code): ${body}"; return 1; }
   reset_id="$(jq -er --arg arn "${arn}" '.target[] | select(.arn == $arn) | .resetid | select(type == "string" and length > 0)' <<< "${body}")" \
     || { echo "replication-reset omitted the target reset ID: ${body}"; return 1; }
 
   deadline=$((SECONDS + CONVERGE_TIMEOUT))
   while [ "${SECONDS}" -lt "${deadline}" ]; do
-    body="$(node1_admin_api GET "/${src}" "replication-reset-status")"
+    body="$(signed_request "$(node1_endpoint)" GET "/${src}" "replication-reset-status")"
     [ "$(signed_code)" = "200" ] || { echo "replication-reset-status HTTP $(signed_code): ${body}"; return 1; }
     entry="$(jq -c --arg arn "${arn}" --arg id "${reset_id}" '.target[] | select(.arn == $arn and .resetid == $id)' <<< "${body}")" || return 1
     case "$(jq -r '.resyncStatus' <<< "${entry}")" in
@@ -1642,13 +1640,32 @@ test_rep113() (
 
 )
 
-# A version keeps one replication status per target. After its target is
-# deleted, that target's last FAILED must stop deciding the version's status
-# once the version is on the current target; otherwise HEAD reports FAILED
-# forever and the scanner requeues the version every cycle (rustfs#10476).
-test_rep124() (
-  local src="rep124-src-$$" old_dst="rep124-old-$$" new_dst="rep124-new-$$" old_arn new_arn body
+# REP-124: a version keeps one replication status per target, and only the
+# targets its rules still replicate to may decide that status
+# (rustfs#10476). Three ways a rule leaves a target behind:
+#
+#   removed  the rule moves to a new target and the old target is deleted;
+#   kept     the rule moves to a new target and the old target stays
+#            defined;
+#   later    a second rule adds a target while a delete marker is still held
+#            for the first.
+test_rep124() {
+  rep124_moved_rule_stops_pinning removed || return 1
+  rep124_moved_rule_stops_pinning kept || return 1
+  rep124_held_marker_reaches_a_later_target
+}
+
+# rep124_moved_rule_stops_pinning <removed|kept> — a version FAILED against
+# its first target is copied to the target its rule now names. The old
+# target's last FAILED must then stop deciding the version's status;
+# otherwise HEAD reports FAILED forever and the scanner requeues the version
+# every cycle. Removing the old target is not required: a target no rule
+# names is given up whether or not it is still defined.
+rep124_moved_rule_stops_pinning() (
+  local mode="$1" src old_dst new_dst old_arn new_arn body
+  src="rep124${mode:0:1}-src-$$" old_dst="rep124${mode:0:1}-old-$$" new_dst="rep124${mode:0:1}-new-$$"
   trap 'rm_bucket_force main "${src}"; rm_bucket_force site2 "${old_dst}"; rm_bucket_force site2 "${new_dst}"' EXIT
+  echo "[${mode}] old target ${mode} after the rule moves"
 
   new_versioned_bucket main "${src}" || return 1
   new_versioned_bucket site2 "${old_dst}" || return 1
@@ -1661,26 +1678,133 @@ test_rep124() (
   printf 'rep124\n' > "${TEST_TMP}/rep124-v"
   aws_run s3api put-object --bucket "${src}" --key pinned.bin --body "${TEST_TMP}/rep124-v"
   assert_aws_ok "put pinned.bin" || return 1
-  aws_wait_ep "${API_ENDPOINT}" "pinned.bin FAILED against the old target" --expect-true \
+  aws_wait_ep "${API_ENDPOINT}" "[${mode}] pinned.bin FAILED against the old target" --expect-true \
     s3api head-object --bucket "${src}" --key pinned.bin --query 'ReplicationStatus == `"FAILED"`' --output text \
     || return 1
 
-  # Move the rule to a new target, delete the old target, and copy the
-  # existing version to the new one.
+  # Move the rule to a new target and copy the existing version to it. The
+  # resync names the new target: with the old one still defined, the bucket
+  # has two targets.
   new_arn="$(register_replication_target "${src}" "${new_dst}")" || return 1
   put_replication_rule "${src}" "${new_arn}" || return 1
-  node1_admin_api DELETE "/rustfs/admin/v3/remove-remote-target" "bucket=${src}&arn=${old_arn}" >/dev/null
-  case "$(signed_code)" in
-    200|204) ;;
-    *) echo "remove-remote-target HTTP $(signed_code)"; return 1 ;;
-  esac
-  body="$(node1_admin_api PUT "/${src}" "replication-reset")"
-  [ "$(signed_code)" = "200" ] || { echo "replication-reset HTTP $(signed_code): ${body}"; return 1; }
-  aws_wait_ep "${SITE2_ENDPOINT}" "pinned.bin replicated to the new target" \
+  if [ "${mode}" = removed ]; then
+    node1_admin_api DELETE replicationTargets "bucket=${src}&arn=${old_arn}" >/dev/null
+    case "$(signed_code)" in
+      200|204) ;;
+      *) echo "replicationTargets HTTP $(signed_code)"; return 1 ;;
+    esac
+  fi
+  body="$(signed_request "$(node1_endpoint)" PUT "/${src}" "replication-reset&arn=${new_arn}")"
+  [ "$(signed_code)" = "200" ] || { echo "[${mode}] replication-reset HTTP $(signed_code): ${body}"; return 1; }
+  aws_wait_ep "${SITE2_ENDPOINT}" "[${mode}] pinned.bin replicated to the new target" \
     s3api head-object --bucket "${new_dst}" --key pinned.bin || return 1
 
-  aws_wait_ep "${API_ENDPOINT}" "pinned.bin reports COMPLETED once the deleted target no longer counts" --expect-true \
+  aws_wait_ep "${API_ENDPOINT}" "[${mode}] pinned.bin reports COMPLETED once the old target no longer counts" --expect-true \
     s3api head-object --bucket "${src}" --key pinned.bin --query 'ReplicationStatus == `"COMPLETED"`' --output text
+)
+
+# rep124_marker_status <src> <key> — prints the replication status the source
+# reports for the key's delete marker (PENDING or FAILED), or "settled" once
+# the marker is no longer reported as unreplicated.
+rep124_marker_status() {
+  local src="$1" key="$2" body
+  body="$(node1_admin_api POST replicationDiffs "bucket=${src}&prefix=${key}")"
+  [ "$(signed_code)" = "200" ] || { echo "replication diff HTTP $(signed_code): ${body}" >&2; return 1; }
+  jq -e '.truncated == false and (.entries | type == "array")' <<<"${body}" >/dev/null \
+    || { echo "incomplete replication diff: ${body}" >&2; return 1; }
+  jq -r --arg key "${key}" \
+    'first(.entries[] | select(.object == $key and .deleteMarker == true) | .replicationStatus) // "settled"' <<<"${body}"
+}
+
+# rep124_put_rules <src> <arn>... — one enabled rule per target, each
+# replicating delete markers and version deletes. Version deletes make the
+# source hold a marker its target refused in the delete retry journal. The
+# AWS CLI has no field for DeleteReplication, so the configuration is sent
+# as XML.
+rep124_put_rules() {
+  local src="$1" arn rules="" i=0 body
+  shift
+  for arn in "$@"; do
+    i=$((i + 1))
+    rules+="<Rule><ID>rule${i}</ID><Priority>${i}</Priority><Status>Enabled</Status>"
+    rules+="<DeleteMarkerReplication><Status>Enabled</Status></DeleteMarkerReplication>"
+    rules+="<DeleteReplication><Status>Enabled</Status></DeleteReplication>"
+    rules+="<ExistingObjectReplication><Status>Enabled</Status></ExistingObjectReplication>"
+    rules+="<Destination><Bucket>${arn}</Bucket></Destination></Rule>"
+  done
+  body="$(put_replication_xml "${src}" \
+    "<ReplicationConfiguration xmlns=\"http://s3.amazonaws.com/doc/2006-03-01/\"><Role></Role>${rules}</ReplicationConfiguration>")"
+  [ "$(signed_code)" = "200" ] || { echo "put replication (${i} rules) HTTP $(signed_code): ${body}"; return 1; }
+}
+
+# A delete marker its first target refuses is held for that target in the
+# delete retry journal. A target a second rule adds afterwards must still get
+# the marker from the scanner: the journal retries only the targets it
+# recorded, so a source that leaves the whole marker to the journal never
+# sends it to the new target. The marker must stay unreplicated while the
+# first target keeps refusing it.
+rep124_held_marker_reaches_a_later_target() (
+  local src="rep124l-src-$$" first_dst="rep124l-first-$$" later_dst="rep124l-later-$$" key="held.bin"
+  local first_arn later_arn marker state deadline
+  trap 'rm_bucket_force main "${src}"; rm_bucket_force site2 "${first_dst}"; rm_bucket_force site2 "${later_dst}"' EXIT
+  echo "[later] delete marker held for its first target"
+
+  new_versioned_bucket main "${src}" || return 1
+  new_versioned_bucket site2 "${first_dst}" || return 1
+  new_versioned_bucket site2 "${later_dst}" || return 1
+  first_arn="$(register_replication_target "${src}" "${first_dst}")" || return 1
+  rep124_put_rules "${src}" "${first_arn}" || return 1
+  printf 'rep124 held\n' > "${TEST_TMP}/rep124-held"
+  aws_run s3api put-object --bucket "${src}" --key "${key}" --body "${TEST_TMP}/rep124-held"
+  assert_aws_ok "put ${key}" || return 1
+  aws_wait_ep "${API_ENDPOINT}" "[later] ${key} COMPLETED on the first target" --expect-true \
+    s3api head-object --bucket "${src}" --key "${key}" --query 'ReplicationStatus == `"COMPLETED"`' --output text \
+    || return 1
+
+  # Without its bucket the first target refuses the marker.
+  rm_bucket_force site2 "${first_dst}"
+  if bucket_exists site2 "${first_dst}"; then echo "could not delete ${first_dst} on site2"; return 1; fi
+  aws_run_node1 s3api delete-object --bucket "${src}" --key "${key}"
+  assert_aws_ok "create source delete marker" || return 1
+  marker="$(jq -er 'select(.DeleteMarker == true) | .VersionId | select(. and . != "null")' <<<"${AWS_OUT}")" \
+    || { echo "delete did not return a marker version: ${AWS_OUT}"; return 1; }
+  # Add the second target only after the first refused the marker, so the
+  # marker is already held for the first target alone.
+  deadline=$((SECONDS + CONVERGE_TIMEOUT))
+  while :; do
+    state="$(rep124_marker_status "${src}" "${key}")" || return 1
+    [ "${state}" = "FAILED" ] && break
+    if [ "${SECONDS}" -ge "${deadline}" ]; then
+      echo "timeout (${CONVERGE_TIMEOUT}s): the marker never read FAILED against the first target; last: ${state}"
+      return 1
+    fi
+    sleep "${CONVERGE_INTERVAL}"
+  done
+
+  # The first rule stays; a second rule adds the later target.
+  later_arn="$(register_replication_target "${src}" "${later_dst}")" || return 1
+  rep124_put_rules "${src}" "${first_arn}" "${later_arn}" || return 1
+
+  # No replication-reset here: a resync names its target itself and would
+  # deliver the marker whether or not the scanner's heal can.
+  wait_for_delete_marker "${SITE2_ENDPOINT}" "[later] delete marker on the later target" "${later_dst}" "${key}" || return 1
+  aws_run_site2 s3api list-object-versions --bucket "${later_dst}" --prefix "${key}"
+  assert_aws_ok "list later target versions" || return 1
+  jq -e --arg key "${key}" --arg id "${marker}" \
+    '[.DeleteMarkers[]? | select(.Key == $key and .IsLatest)] | map(.VersionId) == [$id]' <<<"${AWS_OUT}" >/dev/null \
+    || { echo "unexpected marker on the later target: ${AWS_OUT}"; return 1; }
+
+  # The first target still refuses the marker, so the source must not report
+  # it replicated.
+  state="$(rep124_marker_status "${src}" "${key}")" || return 1
+  [ "${state}" = "settled" ] \
+    && { echo "the source reports the marker replicated while its first target still refuses it"; return 1; }
+  # Delivering the marker must not remove it from the source.
+  aws_run_node1 s3api list-object-versions --bucket "${src}" --prefix "${key}"
+  assert_aws_ok "list source versions" || return 1
+  jq -e --arg key "${key}" --arg id "${marker}" \
+    '[.DeleteMarkers[]? | select(.Key == $key and .IsLatest)] | map(.VersionId) == [$id]' <<<"${AWS_OUT}" >/dev/null \
+    || { echo "the source delete marker did not survive: ${AWS_OUT}"; return 1; }
 )
 
 test_rep114() {
@@ -1786,7 +1910,7 @@ test_rep119() (
 # locked buckets pair as before.
 test_rep120() (
   local src="rep120-src-$$" plain="rep120-plain-$$" locked="rep120-locked-$$" body arn list
-  trap 'node1_admin_api DELETE "/rustfs/admin/v3/remove-remote-target" "bucket=${src}&arn=${arn:-}" >/dev/null 2>&1; rm_bucket_force main "${src}"; rm_bucket_force site2 "${plain}"; rm_bucket_force site2 "${locked}"' EXIT
+  trap 'node1_admin_api DELETE replicationTargets "bucket=${src}&arn=${arn:-}" >/dev/null 2>&1; rm_bucket_force main "${src}"; rm_bucket_force site2 "${plain}"; rm_bucket_force site2 "${locked}"' EXIT
   aws_run s3api create-bucket --bucket "${src}" --object-lock-enabled-for-bucket
   assert_aws_ok "create Object Lock source" || return 1
   new_versioned_bucket site2 "${plain}" || return 1
@@ -1794,13 +1918,13 @@ test_rep120() (
   assert_aws_ok "create Object Lock target" || return 1
   body="$(jq -nc --arg ep "${SITE2_HOSTPORT}" --arg ak "${ACCESS_KEY}" --arg sk "${SECRET_KEY}" --arg tb "${plain}" \
     '{endpoint:$ep, credentials:{accessKey:$ak, secretKey:$sk}, targetbucket:$tb, secure:false, skipTlsVerify:false, type:"replication"}')"
-  body="$(node1_admin_api PUT "/rustfs/admin/v3/set-remote-target" "bucket=${src}" "${body}")"
-  [ "$(signed_code)" = "400" ] && [[ "${body}" == *ReplicationDestinationMissingLockError* ]] \
+  body="$(node1_admin_api POST replicationTargets "bucket=${src}" "${body}")"
+  [ "$(signed_code)" = "400" ] && jq -e '.error.status == "INVALID_ARGUMENT" and any(.error.details[]; .reason == "REPLICATION_DESTINATION_MISSING_LOCK")' <<<"${body}" >/dev/null \
     || { echo "target without Object Lock: expected 400 ReplicationDestinationMissingLockError, got HTTP $(signed_code): ${body}"; return 1; }
   arn="$(register_replication_target "${src}" "${locked}")" || return 1
-  list="$(node1_admin_api GET "/rustfs/admin/v3/list-remote-targets" "bucket=${src}")"
-  [ "$(signed_code)" = "200" ] || { echo "list-remote-targets HTTP $(signed_code): ${list}"; return 1; }
-  jq -e --arg arn "${arn}" --arg locked "${locked}" '[.[] | {arn, targetbucket}] == [{arn: $arn, targetbucket: $locked}]' <<<"${list}" >/dev/null \
+  list="$(node1_admin_api GET replicationTargets "bucket=${src}")"
+  [ "$(signed_code)" = "200" ] || { echo "replicationTargets HTTP $(signed_code): ${list}"; return 1; }
+  jq -e --arg arn "${arn}" --arg locked "${locked}" '[.[] | {arn, targetbucket: .source.bucket}] == [{arn: $arn, targetbucket: $locked}]' <<<"${list}" >/dev/null \
     || { echo "unexpected targets after the refusal: ${list}"; return 1; }
 )
 
@@ -1816,15 +1940,15 @@ test_rep121() (
   src="rep121-src-$$" dst="rep121-dst-$$"
   binding="$(jq -nc --arg p "${policy}" --arg u "${user}" '{policies:[$p], user:$u}')" || return 1
   trap 'rm_bucket_force main "${src}"; rm_bucket_force site2 "${dst}";
-    site2_admin_api POST "/rustfs/admin/v3/idp/builtin/policy/detach" "" "${binding}" >/dev/null 2>&1;
-    site2_admin_api DELETE "/rustfs/admin/v3/remove-user" "accessKey=${user}" >/dev/null 2>&1;
-    site2_admin_api DELETE "/rustfs/admin/v3/remove-canned-policy" "name=${policy}" >/dev/null 2>&1' EXIT
+    site2_admin_api POST policyBindings:detach "" "${binding}" >/dev/null 2>&1;
+    site2_admin_api DELETE "users/${user}" >/dev/null 2>&1;
+    site2_admin_api DELETE "policies/${policy}" >/dev/null 2>&1' EXIT
   document='{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Action":["s3:GetReplicationConfiguration","s3:ListBucket","s3:ListBucketMultipartUploads","s3:GetBucketLocation","s3:GetBucketVersioning","s3:GetBucketObjectLockConfiguration","s3:GetEncryptionConfiguration"],"Resource":["arn:aws:s3:::*"]},{"Effect":"Allow","Action":["s3:GetReplicationConfiguration","s3:ReplicateTags","s3:AbortMultipartUpload","s3:GetObject","s3:GetObjectVersion","s3:GetObjectVersionTagging","s3:PutObject","s3:PutObjectRetention","s3:PutBucketObjectLockConfiguration","s3:PutObjectLegalHold","s3:DeleteObject","s3:DeleteObjectVersion","s3:ReplicateObject","s3:ReplicateDelete"],"Resource":["arn:aws:s3:::*"]}]}'
-  body="$(site2_admin_api PUT "/rustfs/admin/v3/add-canned-policy" "name=${policy}" "${document}")"
+  body="$(site2_admin_api POST policies "policyId=${policy}" "${document}")"
   [ "$(signed_code)" = "200" ] || { echo "documented target policy refused, HTTP $(signed_code): ${body}"; return 1; }
-  body="$(site2_admin_api PUT "/rustfs/admin/v3/add-user" "accessKey=${user}" "{\"secretKey\":\"${secret}\",\"status\":\"enabled\"}")"
+  body="$(site2_admin_api POST users "userId=${user}" "{\"secretKey\":\"${secret}\"}")"
   [ "$(signed_code)" = "200" ] || { echo "add-user HTTP $(signed_code): ${body}"; return 1; }
-  body="$(site2_admin_api POST "/rustfs/admin/v3/idp/builtin/policy/attach" "" "${binding}")"
+  body="$(site2_admin_api POST policyBindings:attach "" "${binding}")"
   [ "$(signed_code)" = "200" ] || { echo "policy attach HTTP $(signed_code): ${body}"; return 1; }
 
   new_versioned_bucket main "${src}" || return 1
@@ -1861,7 +1985,7 @@ test_rep121() (
 # Each shape must reach the diff handler and return its JSON stream.
 test_rep122() (
   local src="rep122-src-$$" dst="rep122-dst-$$" arn body path framing
-  trap 'node1_admin_api DELETE "/rustfs/admin/v3/remove-remote-target" "bucket=${src}&arn=${arn:-}" >/dev/null 2>&1; rm_bucket_force main "${src}"; rm_bucket_force site2 "${dst}"' EXIT
+  trap 'node1_admin_api DELETE replicationTargets "bucket=${src}&arn=${arn:-}" >/dev/null 2>&1; rm_bucket_force main "${src}"; rm_bucket_force site2 "${dst}"' EXIT
   new_versioned_bucket main "${src}" || return 1
   new_versioned_bucket site2 "${dst}" || return 1
   arn="$(register_replication_target "${src}" "${dst}")" || return 1
@@ -1980,25 +2104,18 @@ test_site101() {
   # inferred from its endpoint host, so the configured name addressed nothing.
   local named_sites='.name == $own and ([.sites[].name] | sort) == ([$n1, $n2] | sort)'
   [ "${API_ENDPOINT%/}" != "${SITE2_ENDPOINT%/}" ] || { echo "site replication requires different endpoints"; return 1; }
-  # The add request must reach a node directly (not the LB): the server
-  # derives the local site's endpoint from the request Host header, and with
-  # the LB host it no longer matches the payload's site1 endpoint — the local
-  # site is then probed as a remote peer and its own deploymentID comes back
-  # twice ("duplicate deploymentID" InvalidRequest).
-  local add_endpoint
-  add_endpoint="http://$(endpoint_host_prefix)1:9000"
-  body="$(signed_request "${add_endpoint}" PUT "/rustfs/admin/v3/site-replication/add" "replicateILMExpiry=false" "$(site_add_payload)")"
+  body="$(node1_admin_api POST siteReplication:addSites)"
   [ "$(signed_code)" = "200" ] || { echo "site-replication/add HTTP $(signed_code): ${body}"; return 1; }
-  printf '%s' "${body}" | jq -e '.success == true' >/dev/null 2>&1 \
+  printf '%s' "${body}" | jq -e '.done == true and .metadata.state == "SUCCEEDED"' >/dev/null 2>&1 \
     || { echo "site add not successful: ${body}"; return 1; }
-  body="$(admin_api GET "/rustfs/admin/v3/site-replication/info")"
+  body="$(admin_api GET siteReplication)"
   [ "$(signed_code)" = "200" ] || { echo "site-replication/info HTTP $(signed_code): ${body}"; return 1; }
   printf '%s' "${body}" | jq -e "${valid_sites}" >/dev/null 2>&1 \
     || { echo "site info does not show 2 distinct enabled deployments: ${body}"; return 1; }
   printf '%s' "${body}" | jq -e --arg own "${SITE1_NAME}" --arg n1 "${SITE1_NAME}" --arg n2 "${SITE2_NAME}" "${named_sites}" >/dev/null 2>&1 \
     || { echo "site info does not name the sites ${SITE1_NAME} and ${SITE2_NAME} as the add request did: ${body}"; return 1; }
   # The peer entry must be visible from site2 as well.
-  body="$(site2_admin_api GET "/rustfs/admin/v3/site-replication/info")"
+  body="$(site2_admin_api GET siteReplication)"
   [ "$(signed_code)" = "200" ] || { echo "site2 info HTTP $(signed_code): ${body}"; return 1; }
   printf '%s' "${body}" | jq -e "${valid_sites}" >/dev/null 2>&1 \
     || { echo "site2 does not show 2 distinct enabled deployments: ${body}"; return 1; }
@@ -2006,17 +2123,14 @@ test_site101() {
     || { echo "site2 info does not name the sites ${SITE1_NAME} and ${SITE2_NAME} as the add request did: ${body}"; return 1; }
 }
 
-# admin_wait_user <admin_api_fn> <desc> <access_key> — poll the admin
-# list-users endpoint until the user is present. RustFS does not serve the
-# AWS IAM query protocol (`aws iam ...` fails with "unknown service 'iam' in
-# credential scope"), so use the admin API to observe convergence.
+# Poll the named user on each management listener until it has converged.
 admin_wait_user() {
   local api_fn="$1" desc="$2" user="$3"
   local waited=0 body
   while [ "${waited}" -lt "${CONVERGE_TIMEOUT}" ]; do
-    body="$("${api_fn}" GET "/rustfs/admin/v3/list-users")"
+    body="$("${api_fn}" GET "users/${user}")"
     if [ "$(signed_code)" = "200" ] \
-      && printf '%s' "${body}" | jq -e --arg u "${user}" 'type == "object" and has($u)' >/dev/null 2>&1; then
+      && printf '%s' "${body}" | jq -e --arg u "${user}" '.name == ("users/" + $u)' >/dev/null 2>&1; then
       return 0
     fi
     sleep "${CONVERGE_INTERVAL}"; waited=$((waited+CONVERGE_INTERVAL))
@@ -2028,7 +2142,7 @@ admin_wait_user() {
 test_site102() {
   # IAM user created on site1 must converge to site2.
   local body
-  body="$(admin_api PUT "/rustfs/admin/v3/add-user" "accessKey=siteuser102" "{\"secretKey\":\"${SECRET_KEY}\",\"status\":\"enabled\"}")"
+  body="$(admin_api POST users "userId=siteuser102" "{\"secretKey\":\"${SECRET_KEY}\"}")"
   [ "$(signed_code)" = "200" ] || { echo "add-user HTTP $(signed_code): ${body}"; return 1; }
   admin_wait_user site2_admin_api "user visible on site2" siteuser102 || return 1
   admin_wait_user admin_api "user visible on site1" siteuser102 || return 1
@@ -2042,24 +2156,24 @@ check_combined_target_update() (
   local dst="$1" src ordinary peer_id body arn response query list
   src="site103-update-$(openssl rand -hex 6)" || return 1
   ordinary="$(endpoint_host_prefix)2:9000"
-  response="$(node1_admin_api GET /rustfs/admin/v3/site-replication/info)" || return 1
+  response="$(node1_admin_api GET siteReplication)" || return 1
   [ "$(signed_code)" = 200 ] || return 1
   peer_id="$(jq -er --arg ep "${SITE2_ENDPOINT}" '.sites[] | select(.endpoint == $ep)
       | .deploymentID | strings | select(length > 0)' <<<"${response}")" || return 1
   trap 'rm_bucket_force main "${src}"' EXIT
   new_versioned_bucket main "${src}" || return 1
   body="$(printf '%s' "${SECRET_KEY}" | jq -Rsc --arg ak "${ACCESS_KEY}" --arg ep "${ordinary}" --arg dst "${dst}" \
-      '{type:"replication",endpoint:$ep,targetbucket:$dst,secure:false,insecureTLS:false,
+      '{type:"replication",endpoint:$ep,targetbucket:$dst,secure:false,skipTlsVerify:false,
         credentials:{accessKey:$ak,secretKey:.}}')" || return 1
-  response="$(node1_admin_api PUT /rustfs/admin/v3/set-remote-target "bucket=${src}" "${body}")" || return 1
+  response="$(node1_admin_api POST replicationTargets "bucket=${src}" "${body}")" || return 1
   [ "$(signed_code)" = 200 ] || { echo "ordinary target setup failed, HTTP $(signed_code)"; return 1; }
-  arn="$(jq -er 'strings | select(startswith("arn:"))' <<<"${response}")" || return 1
+  arn="$(jq -er '.arn | strings | select(startswith("arn:"))' <<<"${response}")" || return 1
   query="bucket=${src}&update=true&creds=true&tls=true"
   body="$(jq -c --arg arn "${arn}" '.arn = $arn' <<<"${body}")" || return 1
   local replacement
-  replacement="$(jq -c --arg ep "${SITE2_HOSTPORT}" '.endpoint = $ep' <<<"${body}")" || return 1
-  response="$(node1_admin_api PUT /rustfs/admin/v3/set-remote-target "${query}" "${replacement}")" || return 1
-  if [ "$(signed_code)" != 200 ] || ! jq -e --arg arn "${arn}" '. == $arn' <<<"${response}" >/dev/null; then
+  replacement="$(jq -c --arg ep "${SITE2_HOSTPORT}" --arg id "${peer_id}" '.endpoint = $ep | .bindSite = ("replicationSites/" + $id)' <<<"${body}")" || return 1
+  response="$(node1_admin_api PATCH replicationTargets "${query}" "${replacement}")" || return 1
+  if [ "$(signed_code)" != 200 ] || ! jq -e --arg arn "${arn}" '.arn == $arn' <<<"${response}" >/dev/null; then
     echo "combined credentials and TLS update failed, HTTP $(signed_code)"
     return 1
   fi
@@ -2068,18 +2182,20 @@ check_combined_target_update() (
   local stage
   for stage in updated rejected; do
     if [ "${stage}" = rejected ]; then
-      response="$(node1_admin_api PUT /rustfs/admin/v3/set-remote-target "${query}" "${body}")" || return 1
-      if [[ "$(signed_code)" != 400 || "${response}" != *InvalidRequest* || "${response}" != *site-replication* ]]; then
+      response="$(node1_admin_api PATCH replicationTargets "${query}" "${body}")" || return 1
+      if [ "$(signed_code)" != 400 ] || ! jq -e '.error.status == "INVALID_ARGUMENT" and any(.error.details[]; .reason == "SITE_MANAGED_REPLICATION_TARGET")' <<<"${response}" >/dev/null; then
         echo "expected a site peer connection refusal, HTTP $(signed_code)"
         return 1
       fi
     fi
-    list="$(node1_admin_api GET /rustfs/admin/v3/list-remote-targets "bucket=${src}")" || return 1
+    list="$(node1_admin_api GET replicationTargets "bucket=${src}")" || return 1
     if [ "$(signed_code)" != 200 ] || ! jq -e --arg arn "${arn}" --arg ep "${SITE2_HOSTPORT}" \
-        --arg dst "${dst}" --arg id "${peer_id}" --arg ak "${ACCESS_KEY}" '[.[] | select(.arn == $arn)] | length == 1
-          and .[0].endpoint == $ep and .[0].targetbucket == $dst and .[0].deploymentID == $id
-          and .[0].credentials.accessKey == $ak and (.[0].credentials.secretKey // "") == ""
-          and .[0].secure == false and .[0].skipTlsVerify == false' <<<"${list}" >/dev/null; then
+        --arg dst "${dst}" --arg id "${peer_id}" \
+        --arg fingerprint "$(printf '%s' "${ACCESS_KEY}" | openssl dgst -sha256 -r | awk '{print $1}')" \
+        '[.[] | select(.arn == $arn)] | length == 1 and (.[0] |
+          .source.endpoint == ("http://" + $ep) and .source.bucket == $dst and .options.deploymentId == $id
+          and .options.accessKeyFingerprint == $fingerprint and .options.hasCredentials == true
+          and (has("credentials") | not) and .options.skipTlsVerify == false)' <<<"${list}" >/dev/null; then
       echo "peer binding changed or missing after ${stage} request"
       return 1
     fi
@@ -2130,10 +2246,10 @@ test_site105() {
   # without replicating anything, which hides delete-marker resync failures
   # (rustfs/backlog#2479 found "target service error" exactly there).
   local body peer entry
-  body="$(admin_api GET "/rustfs/admin/v3/site-replication/status")"
+  body="$(admin_api GET siteReplication/status)"
   [ "$(signed_code)" = "200" ] || { echo "site-replication/status HTTP $(signed_code): ${body}"; return 1; }
-  # Pull the remote peer's PeerInfo from /info for the resync body.
-  body="$(admin_api GET "/rustfs/admin/v3/site-replication/info")"
+  # Submit the peer resource name and poll the returned operation.
+  body="$(admin_api GET siteReplication)"
   [ "$(signed_code)" = "200" ] || { echo "site-replication/info HTTP $(signed_code): ${body}"; return 1; }
   peer="$(printf '%s' "${body}" | jq -c --arg ep "${SITE2_ENDPOINT}" '.sites[] | select(.endpoint == $ep)')"
   [ -n "${peer}" ] || { echo "site2 peer missing from info: ${body}"; return 1; }
@@ -2155,9 +2271,10 @@ test_site105() {
   wait_for_delete_marker "${SITE2_ENDPOINT}" "delete marker on site2" site105-b1 gone.txt \
     || { rm_bucket_force main site105-b1; return 1; }
 
-  body="$(admin_api PUT "/rustfs/admin/v3/site-replication/resync/op" "operation=start" "${peer}")"
+  body="$(admin_api POST siteResyncs "" "${peer}")"
   [ "$(signed_code)" = "200" ] || { echo "resync start HTTP $(signed_code): ${body}"; rm_bucket_force main site105-b1; return 1; }
-  printf '%s' "${body}" | jq -e '.status == "success" and (.id | length > 0)' >/dev/null 2>&1 \
+  printf '%s' "${body}" | jq -e --argjson peer "${peer}" \
+    '(.name | startswith("siteResyncs/")) and .site == $peer.resource' >/dev/null 2>&1 \
     || { echo "resync start not successful: ${body}"; rm_bucket_force main site105-b1; return 1; }
 
   # Poll the op until this case's bucket reaches a terminal status, then
@@ -2166,21 +2283,21 @@ test_site105() {
   local waited=0
   while :; do
     entry="$(site_resync_bucket_status "${body}" site105-b1)"
-    case "$(printf '%s' "${entry}" | jq -r '.status // ""')" in
-      completed|success|failed|conflict|canceled) break ;;
+    case "$(printf '%s' "${entry}" | jq -r '.state // ""')" in
+      COMPLETED|FAILED|CONFLICT|CANCELED|CANCELLED) break ;;
     esac
     if [ "${waited}" -ge "${CONVERGE_TIMEOUT}" ]; then
       echo "timeout (${CONVERGE_TIMEOUT}s) waiting for resync of site105-b1: ${body}"
       rm_bucket_force main site105-b1; return 1
     fi
     sleep "${CONVERGE_INTERVAL}"; waited=$((waited+CONVERGE_INTERVAL))
-    body="$(admin_api PUT "/rustfs/admin/v3/site-replication/resync/op" "operation=status" "${peer}")"
+    body="$(admin_api GET siteResyncs "" "${body}")"
     [ "$(signed_code)" = "200" ] || { echo "resync status HTTP $(signed_code): ${body}"; rm_bucket_force main site105-b1; return 1; }
   done
   printf '%s' "${entry}" | jq -e '
-    (.status == "completed" or .status == "success") and
-    ((.failedObjects // 0) == 0) and (.errorDetail // "" | length == 0) and
-    (.replicatedObjects | type == "number" and . >= 2)
+    .state == "COMPLETED" and
+    ((.failedObjects | tonumber) == 0) and (.reason // "" | length == 0) and
+    ((.replicatedObjects | tonumber) >= 2)
   ' >/dev/null 2>&1 \
     || { echo "resync of site105-b1 did not complete cleanly: ${entry}"; rm_bucket_force main site105-b1; return 1; }
   aws_run_site2 s3api get-object --bucket site105-b1 --key live.bin "${TEST_TMP}/site105-after-resync"
@@ -2198,7 +2315,7 @@ test_site105() {
 # as a bucket without Object Lock, so nothing in the bucket would replicate.
 site_replicator_reads_object_lock() {
   local api_fn="$1" site="$2" body
-  body="$("${api_fn}" GET "/rustfs/admin/v3/info-service-account" "accessKey=site-replicator-0")"
+  body="$("${api_fn}" GET "serviceAccounts/site-replicator-0")"
   [ "$(signed_code)" = "200" ] || { echo "${site}: info-service-account HTTP $(signed_code): ${body}"; return 1; }
   jq -e '
     (.policy | if type == "string" then fromjson else . end) as $policy
@@ -2235,13 +2352,13 @@ test_site110() {
 
 test_site106() {
   local body
-  body="$(admin_api GET "/rustfs/admin/v3/site-replication/info")"
+  body="$(admin_api GET siteReplication)"
   [ "$(signed_code)" = "200" ] || { echo "no site replication configured; SITE-101 must run first: ${body}"; return 1; }
-  body="$(admin_api PUT "/rustfs/admin/v3/site-replication/remove" "" '{"all":true}')"
+  body="$(admin_api POST siteReplication:removeSites)"
   [ "$(signed_code)" = "200" ] || { echo "site-replication/remove HTTP $(signed_code): ${body}"; return 1; }
-  printf '%s' "${body}" | jq -e '(.errorDetail // "") == "" and .status != ""' >/dev/null 2>&1 \
+  printf '%s' "${body}" | jq -e '.done == true and .metadata.state == "SUCCEEDED"' >/dev/null 2>&1 \
     || { echo "site remove reported an error: ${body}"; return 1; }
-  body="$(admin_api GET "/rustfs/admin/v3/site-replication/info")"
+  body="$(admin_api GET siteReplication)"
   if [ "$(signed_code)" = "200" ]; then
     printf '%s' "${body}" | jq -e '.enabled == false and ((.sites // []) | length == 0)' >/dev/null 2>&1 \
       || { echo "sites still present after remove: ${body}"; return 1; }
@@ -2372,7 +2489,7 @@ main() {
           env_setup_site2
         else
           # Clean slate between suites: drop SR state left by bucket cases.
-          admin_api PUT "/rustfs/admin/v3/site-replication/remove" "" '{"all":true}' >/dev/null 2>&1 || true
+          admin_api POST siteReplication:removeSites >/dev/null 2>&1 || true
         fi
         PASS=0; FAIL=0; UNSUPPORTED=0; FAILED_TESTS=()
         run_all_site_tests
@@ -2389,7 +2506,7 @@ main() {
         results_summary
         record_suite_result "bucket"
         [ "${FAIL}" -gt 0 ] && overall_fail=1
-        admin_api PUT "/rustfs/admin/v3/site-replication/remove" "" '{"all":true}' >/dev/null 2>&1 || true
+        admin_api POST siteReplication:removeSites >/dev/null 2>&1 || true
         PASS=0; FAIL=0; UNSUPPORTED=0; FAILED_TESTS=()
         run_all_site_tests
         results_summary

@@ -64,7 +64,7 @@ class OptionsTests(unittest.TestCase):
         self.assertTrue(baseline['recursive'])
         self.assertTrue(selected['recursive'])
         self.assertEqual(options.request_path('remove-true', self.bucket),
-                         '/rustfs/admin/v3/heal/' + self.bucket)
+                         'heal/' + self.bucket)
         self.assertEqual(options.source_phases('remove-true'), ('selected',))
         self.assertEqual(options.source_phases('remove-false'), ('baseline', 'selected'))
         with self.assertRaisesRegex(ValueError, 'source procedure'):
@@ -214,7 +214,7 @@ class OptionsTests(unittest.TestCase):
                 self.assertEqual(fleet.a10_orphan_restored, failure != 'failed-authority-restore')
                 if failure in ('leftover-metadata', 'lost-install-ack'): peer.s3.assert_not_called()
                 if failure == 'lost-install-ack': task.assert_not_called()
-                else: self.assertEqual(task.call_args.args[2], '/rustfs/admin/v3/heal/' + self.bucket)
+                else: self.assertEqual(task.call_args.args[2], 'heal/' + self.bucket)
                 self.assertEqual(recorder.call.call_args.args, ('delete_object', {
                     'Bucket': self.bucket, 'Key': options.orphan.KEY, 'VersionId': version}))
 
@@ -239,6 +239,25 @@ class OptionsTests(unittest.TestCase):
                                  'orphan-preserve' if branch == 'remove-true' else 'manual')
                 self.assertEqual(orphan.call_count, int(branch == 'remove-true'))
                 self.assertEqual(scope.call_count, int(branch == 'remove-false'))
+
+    def test_v5_slash_candidate_never_counts_as_child_work_or_repair(self):
+        request, _ = options.paired_options("recursive-true")
+        row = dict(identity=dict(bucket=self.bucket, object="scope/", kind="object", versionId=None,
+                                 poolIndex=None, setIndex=None, bucketIncarnationId="07f31f74-e80e-442b-be74-a21b531c11a1"),
+                   disposition={"state": "unknown"})
+        counters = dict(processed=1, healed=0, unchanged=0, skipped=1, failed=0,
+                        unknown=1, attemptFailures=0, overflowed=False)
+        status = dict(name="healJobs/07f31f74-e80e-442b-be74-a21b531c11a1", bucket=self.bucket, prefix="scope/",
+                      settings=request, summary="finished", truncated=False, outcome=dict(
+                          objects=[row], objectsTruncated=False, execution={"state": "completed"},
+                          coverage="complete", counters=counters))
+        def check():
+            return options.validate_outcome(status, self.mapped(), set(), set(), request)
+        self.assertFalse(check()["repairPassClaimed"])
+        for field, change in ((row["identity"], {"object": "scope/one"}), (counters, {"healed": 1}),
+                              (counters, {"skipped": 0}), (status, {"summary": "stopped"}), (row["disposition"], {"state": "repaired"})):
+            with patch.dict(field, change), self.assertRaises(ValueError):
+                check()
 
     def test_prefix_exact_and_recursive_scopes_do_not_include_adjacent_control(self):
         mapped = self.mapped()
@@ -496,12 +515,12 @@ class OptionsTests(unittest.TestCase):
         with self.assertRaises(ValueError): options.complete_results([*rows, rows[0]])
 
     def test_rejected_successful_admission_is_retained_for_original_token_cancellation(self):
-        probe = types.SimpleNamespace(admin=lambda *args: {'httpStatus': 200, 'response': {'clientToken': 'wrong-admission'}})
+        probe = types.SimpleNamespace(admin=lambda *args: {'httpStatus': 200, 'response': {'jobId': 'wrong-admission'}})
         fleet = types.SimpleNamespace(record=lambda label, value: value)
         active = []
-        with self.assertRaises(ValueError): options.run_request(probe, fleet, '/rustfs/admin/v3/heal/',
+        with self.assertRaises(ValueError): options.run_request(probe, fleet, 'heal/',
             options.paired_options('read-repair')[1], active, rejected=True)
-        self.assertEqual(active, [('/rustfs/admin/v3/heal/', 'wrong-admission')])
+        self.assertEqual(active, [('heal/', 'wrong-admission')])
 
     def test_a10_orphan_and_scope_node_programs_compile_with_the_actual_adapter(self):
         def invoke(argv, **params):

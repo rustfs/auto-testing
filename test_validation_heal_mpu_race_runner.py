@@ -94,7 +94,7 @@ class MpuRunnerTests(unittest.TestCase):
             return fleet
         def probe_factory(binding,endpoint=None):
             probe.binding=binding;return probe
-        probe.admin=Mock(return_value={'httpStatus':200,'response':{'clientToken':transport_fixtures.TOKEN}})
+        probe.admin=Mock(return_value={'httpStatus':200,'response':{'jobId':transport_fixtures.TOKEN}})
         real_inventory=probe.inventory
         def inventory(bucket):
             trace.append('inventory');return real_inventory(bucket)
@@ -244,11 +244,11 @@ class MpuRunnerTests(unittest.TestCase):
                 fixture.recorder=Recorder(probe,root/'foreground')
                 entered,release=threading.Event(),threading.Event();probe.gate=(prepared['selectedOperation'],entered,release)
                 fleet=SimpleNamespace(nodes=['vm000'],evidence=root,record=Mock(side_effect=lambda label,value:value))
-                path='/rustfs/admin/v3/heal/'+probe.binding['bucketPrefix'];token=str(uuid.UUID(int=1))
+                path='heal/'+probe.binding['bucketPrefix'];token=str(uuid.UUID(int=1))
                 def observed(*args):
                     self.assertTrue(entered.wait(5));started=time.monotonic_ns();finished=time.monotonic_ns()
                     release.set()
-                    return {'path':path,'query':[('clientToken',token)],'httpStatus':200,'clockDomain':CLOCK_DOMAIN,
+                    return {'path':f'/rustfs/admin/v5/healJobs/{token}','query':[('view','EXECUTION')],'httpStatus':200,'clockDomain':CLOCK_DOMAIN,
                         'callStartedMonotonicNs':started,'callFinishedMonotonicNs':finished,
                         'statusObservation':{'sessionId':'component','sequence':1},
                         'response':{'summary':'running','settings':race.COPY_REFERENCE['effective'],

@@ -153,15 +153,15 @@ def refusal(observed):
 
 
 def bucket_heal(fleet, probe, bucket, active, *, negative=False):
-    path = "/rustfs/admin/v3/heal/" + quote(bucket, safe="")
+    path = "heal/" + quote(bucket, safe="")
     admitted = fleet.record("bucket-heal-admission", probe.admin(path, [], json.dumps({**BASE_OPTIONS, "recursive": True}).encode()))
     require(admitted.get("httpStatus") == 200 and isinstance(admitted.get("response"), dict), "bucket Heal was not admitted")
-    token = admitted["response"].get("clientToken")
+    token = admitted["response"].get("jobId")
     require(isinstance(token, str) and token, "bucket Heal omitted task identity")
     active.append((path, token))
     deadline = time.monotonic() + 180
     while True:
-        raw = fleet.record("bucket-heal-status", probe.admin(path, [("clientToken", token)], b""))
+        raw = fleet.record("bucket-heal-status", probe.admin(path, [("jobId", token)], b""))
         require(raw.get("httpStatus") == 200 and isinstance(raw.get("response"), dict), "bucket Heal lost its task")
         current = raw["response"]
         if current.get("summary") != "running":
@@ -286,7 +286,7 @@ def run_branch(args, topology, nodes, branch):
                 "final system records differ from same-run baseline")
         require(physical_content(original) == physical_content(fleet.snapshot("final-business-physical", quiescent=True)),
                 "business reads changed the proven result")
-        result.update(verdict="PASS", configAPIs=list(GETTERS), completeSystemBytes=True, taskId=task.get("clientToken"),
+        result.update(verdict="PASS", configAPIs=list(GETTERS), completeSystemBytes=True, taskId=task.get("jobId"),
             unknownSchemaRefused=negative, backupRescueExcludedFromRepair=negative, credentialsRead=False)
     except (Exception, KeyboardInterrupt) as exc:
         result.update(verdict="FAIL", failure={"type": type(exc).__name__, "message": str(exc)})
@@ -298,7 +298,7 @@ def run_branch(args, topology, nodes, branch):
     finally:
         for path, token in active:
             try:
-                fleet.record("stop-unresolved", probe.admin(path, [("clientToken", token), ("forceStop", "true")], b""))
+                fleet.record("stop-unresolved", probe.admin(path, [("jobId", token), ("cancel", "true")], b""))
             except Exception as exc:
                 fleet.record("stop-error", {"error": str(exc)})
         result["cleanup"] = "PASS" if fleet.cleanup() else "FAIL"

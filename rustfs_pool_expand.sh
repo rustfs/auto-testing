@@ -101,7 +101,7 @@ RUSTFS_SERVICE="rustfs"
 RUSTFS_PACKAGE_NAME="rustfs"
 RUSTFS_USER="rustfs"
 RUSTFS_ADDRESS=":9000"
-RUSTFS_CONSOLE_ADDRESS=":9001"
+RUSTFS_CONSOLE_ADDRESS=":${RUSTFS_POOL_MANAGEMENT_PORT:-9001}"
 RUSTFS_CONSOLE_ENABLE=true
 RUSTFS_OBS_LOGGER_LEVEL=error
 RUSTFS_OBS_LOG_DIRECTORY="/var/log/rustfs/"
@@ -260,6 +260,17 @@ normalize_http_endpoint() {
     [ "${port}" -le 65535 ] || die "invalid endpoint port: ${endpoint}"
   fi
   printf '%s' "${endpoint}"
+}
+
+pool_management_origin() {
+  local endpoint="$1" host scheme
+  scheme="${endpoint%%://*}"
+  host="${endpoint#*://}"
+  if [[ "${host}" =~ ^(\[[^]]+\]|[^:/]+)(:[0-9]+)?$ ]] && [[ "${scheme}" == http || "${scheme}" == https ]]; then
+    printf '%s://%s:%s' "${scheme}" "${BASH_REMATCH[1]}" "${RUSTFS_CONSOLE_ADDRESS##*:}"
+    return
+  fi
+  return 1
 }
 
 resolve_endpoints() {
@@ -659,11 +670,35 @@ $(sha256_hex "${canonical_request}")"
 }
 
 admin_api() {
-  api_request "${ADMIN_ENDPOINT}" "${ADMIN_API_CODE_FILE}" "${ADMIN_API_TIMING_FILE}" "$@"
+  local origin="${ADMIN_ENDPOINT}"
+  if [[ "$2" == /rustfs/admin/v5/* ]]; then
+    origin="${RUSTFS_POOL_MANAGEMENT_ENDPOINT:-$(pool_management_origin "${origin}")}"
+  fi
+  api_request "${origin}" "${ADMIN_API_CODE_FILE}" "${ADMIN_API_TIMING_FILE}" "$@"
+}
+
+pool_action() {
+  local action="$1" payload="$2" result origin
+  if [ "${DRY_RUN}" -eq 1 ]; then
+    log "DRY-RUN: V5 pool action ${action}"
+    printf '200' > "${ADMIN_API_CODE_FILE}"
+    printf '{}'
+    return
+  fi
+  origin="${RUSTFS_POOL_MANAGEMENT_ENDPOINT:-$(pool_management_origin "${ADMIN_ENDPOINT}")}"
+  result="$(printf '%s' "${payload}" | RUSTFS_V5_ENDPOINT="${origin}" RUSTFS_ACCESS_KEY="${ACCESS_KEY}" \
+    RUSTFS_SECRET_KEY="${SECRET_KEY}" RUSTFS_REGION="${SIGV4_REGION}" RUSTFS_V5_TIMEOUT="${API_REQUEST_TIMEOUT}" \
+    python3 "${POOL_SCRIPT_DIR}/scripts/validation_pool_driver.py" "${action}")" || return 1
+  jq -er '.code' <<<"${result}" > "${ADMIN_API_CODE_FILE}" || return 1
+  jq -ec '.body' <<<"${result}"
 }
 
 proxy_api() {
-  api_request "${PROXY_ENDPOINT}" "${PROXY_API_CODE_FILE}" "${PROXY_API_TIMING_FILE}" "$@"
+  local origin="${PROXY_ENDPOINT}"
+  if [[ "$2" == /rustfs/admin/v5/* ]]; then
+    origin="${RUSTFS_POOL_MANAGEMENT_PROXY_ENDPOINT:-$(pool_management_origin "${origin}")}"
+  fi
+  api_request "${origin}" "${PROXY_API_CODE_FILE}" "${PROXY_API_TIMING_FILE}" "$@"
 }
 
 # Read the HTTP status written by the last admin_api call
@@ -827,6 +862,7 @@ RUSTFS_VOLUMES="${volumes}"
 RUSTFS_ADDRESS="${RUSTFS_ADDRESS}"
 RUSTFS_CONSOLE_ADDRESS="${RUSTFS_CONSOLE_ADDRESS}"
 RUSTFS_CONSOLE_ENABLE=${RUSTFS_CONSOLE_ENABLE}
+RUSTFS_ADMIN_LEGACY_ON_S3=false
 RUSTFS_OBS_LOGGER_LEVEL=${RUSTFS_OBS_LOGGER_LEVEL}
 RUSTFS_OBS_LOG_DIRECTORY="${RUSTFS_OBS_LOG_DIRECTORY}"
 EOF
@@ -1067,7 +1103,7 @@ storageinfo_with_retry() {
   esac
 
   while [ "${attempt}" -le "${STORAGEINFO_PROBE_RETRIES}" ]; do
-    body="$(${request_fn} GET /rustfs/admin/v3/storageinfo "")"
+    body="$(${request_fn} GET /rustfs/admin/v5/storage "view=DETAIL")"
     code="$(${code_fn})"
     timing="$(${timing_fn})"
     if [ "${code}" = "200" ]; then
@@ -1127,7 +1163,7 @@ assert_no_endpoint_anomalies() {
 storage_capacity_sample() {
   local body sample_time
   if [ "${DRY_RUN}" -eq 1 ]; then
-    log "DRY-RUN: GET ${ADMIN_ENDPOINT}/rustfs/admin/v3/storageinfo (storage usage)"
+    log "DRY-RUN: GET ${ADMIN_ENDPOINT}/rustfs/admin/v5/storage?view=DETAIL (storage usage)"
     printf '{"usage_percent":0}\n'
     return 0
   fi
@@ -1215,15 +1251,16 @@ report_warp_errors() {
 verify_pools() {
   local expected="$1"
   local body code count nonactive
-  log "verifying pools via admin API (expect exactly ${expected} active): GET ${ADMIN_ENDPOINT}/rustfs/admin/v3/pools/list"
+  log "verifying pools via admin API (expect exactly ${expected} active): GET ${ADMIN_ENDPOINT}/rustfs/admin/v5/pools?view=DETAIL"
   if [ "${DRY_RUN}" -eq 1 ]; then return 0; fi
-  body="$(admin_api GET /rustfs/admin/v3/pools/list "")"
+  body="$(admin_api GET /rustfs/admin/v5/pools "view=DETAIL")"
   code="$(admin_api_code)"
   if [ "${code}" != "200" ]; then
     printf '\033[1;31m[ERROR]\033[0m pools/list returned HTTP %s\n' "${code}" >&2
     printf '%s\n' "${body}" >&2
     die "pools/list failed"
   fi
+  body="$(jq -ec '.pools | arrays' <<<"${body}")" || die "pool detail did not contain a pool list"
   if ! count="$(printf '%s' "${body}" | jq -e 'length' 2>/dev/null)"; then
     printf '\033[1;31m[ERROR]\033[0m pools/list returned an unexpected (non-JSON) body:\n%s\n' "${body}" >&2
     die "pools/list response could not be parsed as JSON"
@@ -1269,7 +1306,7 @@ wait_rebalance() {
       log "DRY-RUN: waiting for rebalance to complete"
       return 0
     fi
-    body="$(admin_api GET /rustfs/admin/v3/rebalance/status "")"
+    body="$(admin_api GET /rustfs/admin/v5/rebalance "view=DETAIL")"
     code="$(admin_api_code)"
     if [ "${code}" != "200" ]; then
       # 404 means rebalance metadata has not been persisted yet (e.g. right
@@ -1283,6 +1320,13 @@ wait_rebalance() {
       printf '%s\n' "${body}" >&2
       die "rebalance/status failed"
     fi
+    if jq -e '.state == "NOT_STARTED"' <<<"${body}" >/dev/null; then
+      sleep "${POLL_INTERVAL}"
+      waited=$((waited + POLL_INTERVAL))
+      continue
+    fi
+    body="$(jq -ec 'select(.operation == ("operations/rebalance-" + .detail.id)) | .detail' <<<"${body}")" \
+      || die "rebalance is missing a matching operation and detail"
     failed="$(printf '%s' "${body}" | jq '[.pools[] | select(.status == "Failed" or .status == "Stopped")] | length')"
     last_error="$(printf '%s' "${body}" | jq '[.pools[] | select(.lastError != null)] | length')"
     active="$(printf '%s' "${body}" | jq '[.pools[] | select(.status == "Started")] | length')"
@@ -1302,7 +1346,7 @@ wait_rebalance() {
     sleep "${POLL_INTERVAL}"
     waited=$((waited + POLL_INTERVAL))
   done
-  body="$(admin_api GET /rustfs/admin/v3/rebalance/status "")"
+  body="$(admin_api GET /rustfs/admin/v5/rebalance "view=DETAIL")"
   print_rebalance_failure "${body}" "timed out waiting for rebalance (${REBALANCE_TIMEOUT}s)"
   die "timed out waiting for rebalance (${REBALANCE_TIMEOUT}s)"
 }
@@ -1313,7 +1357,7 @@ wait_rebalance() {
 start_rebalance_with_retry() {
   local attempts="${REBALANCE_START_RETRIES}" delay="${REBALANCE_START_RETRY_DELAY}" attempt=1 body code id
   while :; do
-    body="$(admin_api POST /rustfs/admin/v3/rebalance/start "")"
+    body="$(pool_action rebalance '{}')"
     code="$(admin_api_code)"
     if [ "${code}" = "200" ]; then
       id="$(printf '%s' "${body}" | jq -r '.id // empty')"
@@ -1364,7 +1408,7 @@ wait_decommission() {
       log "DRY-RUN: waiting for decommission to complete"
       return 0
     fi
-    body="$(admin_api GET /rustfs/admin/v3/decommission/status "")"
+    body="$(admin_api GET /rustfs/admin/v5/decommissions "view=DETAIL")"
     code="$(admin_api_code)"
     if [ "${code}" != "200" ]; then
       printf '\033[1;31m[ERROR]\033[0m decommission/status returned HTTP %s\n' "${code}" >&2
@@ -1398,7 +1442,7 @@ wait_decommission() {
     sleep "${POLL_INTERVAL}"
     waited=$((waited + POLL_INTERVAL))
   done
-  body="$(admin_api GET /rustfs/admin/v3/decommission/status "")"
+  body="$(admin_api GET /rustfs/admin/v5/decommissions "view=DETAIL")"
   print_decommission_detail "${body}" "${pool_id}" "TIMED OUT"
   die "timed out waiting for pool ${pool_id} decommission (${DECOMMISSION_TIMEOUT}s)"
 }
@@ -1420,9 +1464,9 @@ preflight() {
         || die "cannot SSH to ${node}"
       log "${node}: SSH OK"
     done
-    log "direct admin API connectivity: GET ${ADMIN_ENDPOINT}/rustfs/admin/v3/pools/list"
+    log "direct admin API connectivity: GET ${ADMIN_ENDPOINT}/rustfs/admin/v5/pools?view=DETAIL"
     local body code
-    body="$(admin_api GET /rustfs/admin/v3/pools/list "")"
+    body="$(admin_api GET /rustfs/admin/v5/pools "view=DETAIL")"
     code="$(admin_api_code)"
     if [ "${code}" != "200" ]; then
       # In the automated workflow the cluster is stopped before preflight
@@ -1655,7 +1699,7 @@ Write data manually (or re-run with --with-warp to automate):
     --obj.size "100MiB" --concurrent ${WARP_CONCURRENT} --noprefix --duration 5m --noclear
 
 While writing, monitor storage usage:
-  GET ${ADMIN_ENDPOINT}/rustfs/admin/v3/storageinfo  (SigV4-signed)
+  GET ${ADMIN_ENDPOINT}/rustfs/admin/v5/storage?view=DETAIL  (SigV4-signed)
   e.g. Storage: 30.88 GiB / 1.56 TiB (1%)
 
 Stop writing once usage reaches 80%-85%, then continue.
@@ -1678,8 +1722,8 @@ node_service_main_pid() {
 abort_pool_maintenance_safe() {
   [ "${DRY_RUN}" -eq 0 ] || return 0
   local body
-  body="$(admin_api POST /rustfs/admin/v3/pools/maintenance/exit "" '{"apply":false}')" || true
-  log "maintenance abort response (HTTP $(admin_api_code)): ${body}"
+  body="$(pool_action abort "$(jq -nc --argjson window "$1" '{window:$window}')")" || return 1
+  [ "$(admin_api_code)" = 200 ] && jq -e '.active == false' <<<"${body}" >/dev/null
 }
 
 hot_reload_transition() {
@@ -1706,17 +1750,12 @@ hot_reload_transition() {
     fi
   done
 
-  payload="$(jq -nc --arg mode "${mode}" --arg cfg "${RUSTFS_CONFIG_FILE}" \
-    '{mode:$mode, configFilePath:$cfg, reason:"auto-testing zero-downtime hot-reload"}')"
-  log "hot-reload (${mode}): entering maintenance mode"
-  body="$(admin_api POST /rustfs/admin/v3/pools/maintenance/enter "" "${payload}")"
-  code="$(admin_api_code)"
-  [ "${code}" = "200" ] || die "maintenance/enter failed (HTTP ${code}): ${body}"
+  local window plan candidate
+  payload="$(jq -nc --arg mode "${mode}" '{mode:$mode}')"
+  window="$(pool_action enter "${payload}")" || die "could not enter maintenance"
+  [ "$(admin_api_code)" = 200 ] || die "maintenance entry was rejected"
   if [ "${DRY_RUN}" -eq 0 ]; then
-    [ "$(printf '%s' "${body}" | jq -r '.active // false')" = "true" ] \
-      || die "maintenance/enter did not activate maintenance mode: ${body}"
-    [ "$(printf '%s' "${body}" | jq -r '.configLocked // false')" = "true" ] \
-      || die "maintenance/enter did not lock active config in memory: ${body}"
+    jq -e '.active and .configLocked and .maintenanceId' <<<"${window}" >/dev/null || die "inactive maintenance window"
   fi
 
   for node in "${config_nodes[@]}"; do
@@ -1727,38 +1766,25 @@ hot_reload_transition() {
     start_and_wait_nodes "${joining_nodes[@]}"
   fi
 
-  payload="$(jq -nc --arg mode "${mode}" --arg volumesSpec "${target_volumes}" --arg cfg "${RUSTFS_CONFIG_FILE}" \
-    '{mode:$mode, volumesSpec:$volumesSpec, configFilePath:$cfg}')"
-
-  log "hot-reload (${mode}): running configuration check"
-  body="$(admin_api POST /rustfs/admin/v3/pools/config/check "" "${payload}")"
-  code="$(admin_api_code)"
-  if [ "${code}" != "200" ] || { [ "${DRY_RUN}" -eq 0 ] && [ "$(printf '%s' "${body}" | jq -r '.valid // false')" != "true" ]; }; then
-    abort_pool_maintenance_safe
-    die "pools/config/check failed (HTTP ${code}): ${body}"
+  candidate="$(jq -nc --argjson window "${window}" --arg volumes "${target_volumes}" '{window:$window,volumes:$volumes}')"
+  if ! body="$(pool_action check "${candidate}")" || [ "$(admin_api_code)" != 200 ] ||
+    { [ "${DRY_RUN}" -eq 0 ] && ! jq -e '.valid == true and .issues == []' <<<"${body}" >/dev/null; }; then
+    abort_pool_maintenance_safe "${window}" || warn "could not abort maintenance"
+    die "pool configuration check failed"
   fi
-
-  log "hot-reload (${mode}): running live preflight check"
-  body="$(admin_api POST /rustfs/admin/v3/pools/preflight "" "${payload}")"
-  code="$(admin_api_code)"
-  if [ "${code}" != "200" ] || { [ "${DRY_RUN}" -eq 0 ] && [ "$(printf '%s' "${body}" | jq -r '.readyForHotReload // false')" != "true" ]; }; then
-    abort_pool_maintenance_safe
-    die "pools/preflight failed (HTTP ${code}): ${body}"
+  if ! plan="$(pool_action preflight "${candidate}")" || [ "$(admin_api_code)" != 200 ] ||
+    { [ "${DRY_RUN}" -eq 0 ] && ! jq -e --argjson checked "${body}" \
+      '.valid and .planId and .etag == $checked.etag and .candidateVolumes == $checked.candidateVolumes' <<<"${plan}" >/dev/null; }; then
+    abort_pool_maintenance_safe "${window}" || warn "could not abort maintenance"
+    die "pool preflight did not confirm the checked topology"
   fi
-
-  payload="$(jq -nc --arg mode "${mode}" --arg volumesSpec "${target_volumes}" --arg cfg "${RUSTFS_CONFIG_FILE}" \
-    '{apply:true, mode:$mode, volumesSpec:$volumesSpec, configFilePath:$cfg}')"
-  log "hot-reload (${mode}): exiting maintenance mode and applying live topology cutover"
-  body="$(admin_api POST /rustfs/admin/v3/pools/maintenance/exit "" "${payload}")"
-  code="$(admin_api_code)"
-  [ "${code}" = "200" ] || die "pools/maintenance/exit failed (HTTP ${code}): ${body}"
+  payload="$(jq -nc --argjson window "${window}" --argjson plan "${plan}" --argjson timeout "${API_REQUEST_TIMEOUT}" \
+    '{window:$window,plan:$plan,timeout:$timeout}')"
+  body="$(pool_action reload "${payload}")" || die "could not confirm pool reload"
+  [ "$(admin_api_code)" = 200 ] || die "pool reload was rejected"
   if [ "${DRY_RUN}" -eq 0 ]; then
-    [ "$(printf '%s' "${body}" | jq -r '.reloaded // false')" = "true" ] \
-      || die "pools/maintenance/exit did not report reloaded=true: ${body}"
-    [ "$(printf '%s' "${body}" | jq -r '.zeroDowntime // false')" = "true" ] \
-      || die "pools/maintenance/exit did not report zeroDowntime=true: ${body}"
-    [ "$(printf '%s' "${body}" | jq -r '.newPoolCount // 0')" = "${expected_pools}" ] \
-      || die "pools/maintenance/exit reported unexpected pool count (expected ${expected_pools}): ${body}"
+    jq -e --argjson expected "${expected_pools}" '.active == false and (.activeVolumes | length) == $expected' \
+      <<<"${body}" >/dev/null || die "unexpected serving topology"
   fi
 
   for ((i=0; i<${#existing_nodes[@]}; i++)); do
@@ -1792,7 +1818,7 @@ step5_expand_pool2() {
 
 step6_rebalance() {
   log "step 6: start data rebalance (admin API)"
-  confirm "About to start rebalance (POST ${ADMIN_ENDPOINT}/rustfs/admin/v3/rebalance/start). Continue?"
+  confirm "About to start rebalance (POST ${ADMIN_ENDPOINT}/rustfs/admin/v5/cluster:startRebalance). Continue?"
   if [ "${DRY_RUN}" -eq 0 ]; then
     start_rebalance_with_retry
   fi
@@ -1835,7 +1861,7 @@ step7_expand_pool3() {
 
 step8_rebalance() {
   log "step 8: start data rebalance (admin API)"
-  confirm "About to start rebalance (POST ${ADMIN_ENDPOINT}/rustfs/admin/v3/rebalance/start). Continue?"
+  confirm "About to start rebalance (POST ${ADMIN_ENDPOINT}/rustfs/admin/v5/cluster:startRebalance). Continue?"
   if [ "${DRY_RUN}" -eq 0 ]; then
     start_rebalance_with_retry
   fi
@@ -1899,13 +1925,13 @@ step9_decommission() {
   fi
   # If the previous decommission is in a failed/cancelled state, clear its metadata first
   if [ "${DRY_RUN}" -eq 0 ]; then
-    body="$(admin_api POST /rustfs/admin/v3/pools/clear "by-id=true&pool=${DECOMMISSION_POOL_ID}")"
+    body="$(pool_action clear "{\"index\":${DECOMMISSION_POOL_ID}}")"
     [ "$(admin_api_code)" = "200" ] || warn "initial decommission clear returned HTTP $(admin_api_code): ${body}"
   fi
   while :; do
     log "decommission attempt ${attempt}/${DECOMMISSION_RETRIES}"
     if [ "${DRY_RUN}" -eq 0 ]; then
-      body="$(admin_api POST /rustfs/admin/v3/pools/decommission "by-id=true&pool=${DECOMMISSION_POOL_ID}")"
+      body="$(pool_action decommission "{\"index\":${DECOMMISSION_POOL_ID}}")"
       if [ "$(admin_api_code)" != "200" ]; then
         printf '\033[1;31m[ERROR]\033[0m decommission start returned HTTP %s\n' "$(admin_api_code)" >&2
         printf '%s\n' "${body}" >&2
@@ -1918,11 +1944,11 @@ step9_decommission() {
     fi
     if [ "${attempt}" -ge "${DECOMMISSION_RETRIES}" ]; then
       warn "if the source bucket has many objects and the tested version is 1.0.0-rc.3, this is the known metacache-listing decommission bug; remove the test bucket (rc rb --force rustfs/${WARP_BUCKET}) or lower --storage-threshold, then re-run step 9"
-      die "pool ${DECOMMISSION_POOL_ID} still failed after ${attempt} attempts; investigate manually (POST ${ADMIN_ENDPOINT}/rustfs/admin/v3/pools/clear?by-id=true&pool=${DECOMMISSION_POOL_ID} to reset)"
+      die "pool ${DECOMMISSION_POOL_ID} still failed after ${attempt} attempts; inspect the current decommission in rc before clearing it"
     fi
     warn "attempt ${attempt} failed; clearing metadata and retrying in ${DECOMMISSION_RETRY_DELAY}s"
     if [ "${DRY_RUN}" -eq 0 ]; then
-      body="$(admin_api POST /rustfs/admin/v3/pools/clear "by-id=true&pool=${DECOMMISSION_POOL_ID}")"
+      body="$(pool_action clear "{\"index\":${DECOMMISSION_POOL_ID}}")"
       [ "$(admin_api_code)" = "200" ] || warn "decommission clear failed (HTTP $(admin_api_code)): ${body}; retrying anyway"
     fi
     attempt=$((attempt + 1))
@@ -1986,10 +2012,10 @@ step10_survivor_metadata() {
   local ADMIN_ENDPOINT="${NODE_ENDPOINTS[0]}"
   # (a) pool ids must stay unique after the removal (the stale-id bug also
   # collided a re-added pool with the survivor's id).
-  body="$(admin_api GET /rustfs/admin/v3/pools/list "")"
+  body="$(admin_api GET /rustfs/admin/v5/pools "view=DETAIL")"
   code="$(admin_api_code)"
   [ "${code}" = "200" ] || die "pools/list returned HTTP ${code}: ${body}"
-  ids="$(printf '%s' "${body}" | jq -c '[.[].id]')"
+  ids="$(printf '%s' "${body}" | jq -c '[.pools[].id]')"
   if [ "$(printf '%s' "${ids}" | jq 'length')" -ne "$(printf '%s' "${ids}" | jq 'unique | length')" ]; then
     die "duplicate pool ids after removal (rustfs#8726): ${ids}"
   fi

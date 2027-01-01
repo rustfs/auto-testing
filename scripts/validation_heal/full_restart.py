@@ -18,7 +18,7 @@ import time
 import uuid
 
 try:
-    from .heal_probe import Probe, canonical, compare_inventories, payload, require, save
+    from .heal_probe import admitted_journal_task, Probe, canonical, compare_inventories, payload, require, save
     from .heal_workload import Recorder, seed, verify_seed
     from .healthy import Fleet, physical_content, validate_topology
     from .inspector import verify as verify_inspector
@@ -32,7 +32,7 @@ try:
     from .fleet_node import PROCESS_FIELDS
     from .versions import public_version_id
 except ImportError:
-    from heal_probe import Probe, canonical, compare_inventories, payload, require, save
+    from heal_probe import admitted_journal_task, Probe, canonical, compare_inventories, payload, require, save
     from heal_workload import Recorder, seed, verify_seed
     from healthy import Fleet, physical_content, validate_topology
     from inspector import verify as verify_inspector
@@ -250,7 +250,7 @@ def run_topology(args, nodes):
         require(physical_content(faulted) == physical_content(fleet.snapshot("physical-before-trigger")),
                 "ATTRIBUTION_NOT_OBSERVED: restart fault changed before root admission")
         admission = fleet.record("root-admission", probe.admin(PATH, [], json.dumps(OPTIONS).encode()))
-        token = admission.get("response", {}).get("clientToken")
+        token = admitted_journal_task(fleet, admission)
         require(admission.get("httpStatus") == 200 and isinstance(token, str) and str(uuid.UUID(token)) == token, "root admission failed")
         active.append((PATH, token))
         first = wait_partial(probe, fleet, PATH, token, targets, repair_required=True)
@@ -326,7 +326,7 @@ def run_topology(args, nodes):
         except Exception as evidence_error: result["failureEvidenceError"] = str(evidence_error)
     finally:
         for path, token in active:
-            try: fleet.record("stop-unresolved", probe.admin(path, [("clientToken", token), ("forceStop", "true")], b""))
+            try: fleet.record("stop-unresolved", probe.admin(path, [("jobId", token.job), ("cancel", "true")], b""))
             except Exception as exc: fleet.record("stop-error", {"error": str(exc)})
         result["cleanup"] = "PASS" if fleet.cleanup() else "FAIL"
         fleet.record("topology-result", result)

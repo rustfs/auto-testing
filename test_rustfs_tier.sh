@@ -285,38 +285,44 @@ test_rc_provenance_with_spaced_path_and_digest() (
   fi
 )
 
+tier_conflict() {
+  jq -nc --arg reason "$1" --arg message "${2:-The tier is still in use.}" '
+    {error:{code:409,status:"FAILED_PRECONDITION",message:$message,
+      details:[{domain:"admin.rustfs.com",reason:$reason}]}}'
+}
+
 test_wire_oracles_reject_http_500() (
   reset_harness
   case_resources_reset
   MOCK_STATUS=409
-  MOCK_CODE=XMinioAdminTierBackendInUse
-  MOCK_MESSAGE='Specified remote tier is already in use'
+  MOCK_CODE=TIER_IN_USE
+  MOCK_MESSAGE='The tier is still in use.'
   admin_api() {
     printf '%s' "${MOCK_STATUS}" > "${ADMIN_API_CODE_FILE}"
-    printf '<Error><Code>%s</Code><Message>%s</Message></Error>' "${MOCK_CODE}" "${MOCK_MESSAGE}"
+    tier_conflict "${MOCK_CODE}" "${MOCK_MESSAGE}"
   }
   add_tier() { RC_CODE=1; RC_OUT="${MOCK_CODE}"; }
   tier_is_configured() { return 1; }
-  expect_add_tier_error T113C2401010000001 occupied-bucket "" 409 XMinioAdminTierBackendInUse \
+  expect_add_tier_error T113C2401010000001 occupied-bucket "" \
     || fail "exact add backend-in-use response should pass"
   MOCK_STATUS=500
   MOCK_CODE='TierNameBackendInUse!'
   MOCK_MESSAGE='tier backend is already in use'
-  if expect_add_tier_error T113B2401010000001 occupied-bucket "" 409 XMinioAdminTierBackendInUse >/dev/null 2>&1; then
+  if expect_add_tier_error T113B2401010000001 occupied-bucket "" >/dev/null 2>&1; then
     fail "HTTP 500/legacy add code must not pass the wire oracle"
   fi
 
-  MOCK_STATUS=400
-  MOCK_CODE=XMinioAdminTierBackendNotEmpty
-  MOCK_MESSAGE='Specified remote backend is not empty'
+  MOCK_STATUS=409
+  MOCK_CODE=TIER_IN_USE
+  MOCK_MESSAGE='The tier is still in use.'
   remove_tier() { RC_CODE=1; RC_OUT="${MOCK_CODE}"; }
   tier_is_configured() { return 0; }
-  expect_remove_tier_error T104D2401010000001 400 XMinioAdminTierBackendNotEmpty \
+  expect_remove_tier_error T104D2401010000001 \
     || fail "exact remove backend-not-empty response should pass"
   MOCK_STATUS=500
   MOCK_CODE=TierNameBackendInUse
   MOCK_MESSAGE='tier backend is not empty'
-  if expect_remove_tier_error T104D2401010000001 400 XMinioAdminTierBackendNotEmpty >/dev/null 2>&1; then
+  if expect_remove_tier_error T104D2401010000001 >/dev/null 2>&1; then
     fail "HTTP 500/legacy remove code must not pass the wire oracle"
   fi
 )
@@ -325,18 +331,18 @@ test_admin_api_empty_payload_is_safe_under_nounset() (
   reset_harness
   local args_file="${TEST_ROOT}/admin-api-args" body
   API_ENDPOINT="${ENDPOINT}"
-  curl() {
+  python3() {
     printf '%s\n' "$@" > "${args_file}"
-    while [ "$#" -gt 0 ]; do
-      if [ "$1" = -o ]; then printf '{}' > "$2"; break; fi
-      shift
-    done
-    printf 200
+    cat > "${args_file}.body"
+    printf 200 > "$5"
+    printf '{}'
   }
-  body="$(admin_api POST /rustfs/admin/v3/ilm/transition/run 'bucket=source')"
+  body="$(admin_api POST transitionJobs 'bucket=source')"
   assert_eq '{}' "${body}" "empty-payload admin response"
   assert_eq 200 "$(admin_api_code)" "empty-payload admin status"
-  assert_not_contains --data-binary "$(cat "${args_file}")" "empty payload has no body argument"
+  assert_contains transitionJobs "$(cat "${args_file}")" "named V5 collection"
+  [ ! -s "${args_file}.body" ] || fail "unexpected caller payload"
+
 )
 
 test_versioned_inventory_requires_complete_exact_lists() (
@@ -428,7 +434,7 @@ test_cleanup_tier_remove_retries_only_expected_conflict() (
     printf '%s %s %s\n' "$1" "$3" "${API_REQUEST_TIMEOUT}" >> "${calls}"
     if [ "$(wc -l < "${calls}")" -eq 1 ]; then
       printf 409 > "${ADMIN_API_CODE_FILE}"
-      printf '<Error><Code>XMinioAdminTierBackendInUse</Code></Error>'
+      tier_conflict TIER_IN_USE
     else
       printf 200 > "${ADMIN_API_CODE_FILE}"
     fi
@@ -447,11 +453,11 @@ test_cleanup_tier_remove_rejects_unexpected_responses() (
   admin_api() {
     printf 'call\n' >> "${calls}"
     printf '%s' "${status}" > "${ADMIN_API_CODE_FILE}"
-    printf '<Error><Code>%s</Code></Error>' "${error_code}"
+    tier_conflict "${error_code}"
   }
   tier_is_configured() { fail "failed removal must not check absence"; }
   for status in 500 400 202 000 409; do
-    error_code=XMinioAdminTierBackendInUse
+    error_code=TIER_IN_USE
     if [ "${status}" = 409 ]; then error_code=UnexpectedConflict; fi
     : > "${calls}"
     if wait_tier_removed_after_cleanup T115UNIT >/dev/null 2>&1; then
@@ -477,7 +483,7 @@ test_cleanup_tier_remove_deadline_and_absence_proof() (
   admin_api() {
     printf '%s\n' "${API_REQUEST_TIMEOUT}" >> "${timeouts}"
     printf 409 > "${ADMIN_API_CODE_FILE}"
-    printf '<Error><Code>XMinioAdminTierBackendInUse</Code></Error>'
+    tier_conflict TIER_IN_USE
   }
   sleep() { SECONDS=$((SECONDS + $1)); }
   if wait_tier_removed_after_cleanup T115UNIT >/dev/null 2>&1; then fail "persistent conflict passed"; fi
@@ -515,27 +521,27 @@ test_tier_query_valid_contract() (
     assert_eq "${expected}" "${actual}" "${label} status"
     assert_eq 1 "$(wc -l < "${call_file}" | tr -d ' ')" "${label} request count"
     assert_eq 1 "$(wc -l < "${jq_call_file}" | tr -d ' ')" "${label} jq count"
-    assert_eq $'GET\t/rustfs/admin/v3/tier\t' "$(< "${call_file}")" "${label} request"
+    assert_eq $'GET\ttiers\t' "$(< "${call_file}")" "${label} request"
     assert_eq "" "${CASE_FAILURE_KIND}" "${label} neutral diagnostic"
   }
 
-  mock_body='[{"type":"rustfs","rustfs":{"name":"TARGET","secretKey":"not-returned-in-diagnostics"}}]'
-  assert_query_status 0 TARGET "provider-only found"
-  assert_query_status 1 OTHER "provider-only absent"
+  mock_body='[{"provider":"rustfs","name":"TARGET","etag":"revision"}]'
+  assert_query_status 0 TARGET "named tier found"
+  assert_query_status 1 OTHER "unlisted tier absent"
 
   mock_body='[]'
   assert_query_status 1 TARGET "empty list absent"
 
-  mock_body='[{"type":"rustfs","name":"TARGET","rustfs":{}}]'
-  assert_query_status 0 TARGET "top-level-only found"
+  mock_body='[{"provider":"rustfs","name":"TARGET","etag":"revision","credentialEtag":"secret-revision"}]'
+  assert_query_status 0 TARGET "detailed entry found"
 
-  mock_body='[{"type":"rustfs","name":"TARGET","rustfs":{"name":"TARGET"}}]'
-  assert_query_status 0 TARGET "matching dual names found"
+  mock_body='[{"provider":"rustfs","name":"OTHER","etag":"revision"},{"provider":"minio","name":"TARGET","etag":"revision"}]'
+  assert_query_status 0 TARGET "second provider found"
 
-  mock_body='[{"type":"future-provider","future-provider":{"name":"TARGET"}}]'
+  mock_body='[{"provider":"future-provider","name":"TARGET","etag":"revision"}]'
   assert_query_status 0 TARGET "future provider found"
 
-  mock_body='[{"type":"future-provider","future-provider":{"name":"OTHER","metadata":{"name":"TARGET"}}}]'
+  mock_body='[{"provider":"future-provider","name":"OTHER","etag":"revision","metadata":{"name":"TARGET"}}]'
   assert_query_status 1 TARGET "unrelated nested name ignored"
 )
 
@@ -563,6 +569,10 @@ test_tier_query_rejects_invalid_payloads() (
     '[{"type":"rustfs","rustfs":{"metadata":{"name":"TARGET"}}}]'
     '[{"type":"rustfs","rustfs":{"name":"TARGET"}},{"type":"future-provider","future-provider":null}]'
     '[{"type":"rustfs","rustfs":{"name":"TARGET"}},{"type":"minio","minio":{"name":"TARGET"}}]'
+    '[{"provider":"s3","name":"TARGET","etag":"one"},{"provider":"rustfs","name":"TARGET","etag":"two"}]'
+    '[{"provider":"rustfs","name":"TARGET","etag":"revision","secretKey":"unredacted"}]'
+    '[{"provider":"rustfs","name":"TARGET","etag":null}]'
+    '[{"provider":"","name":"TARGET","etag":"revision"}]'
   )
   admin_api() {
     printf '%s\t%s\t%s\n' "$1" "$2" "${3:-}" >> "${call_file}"

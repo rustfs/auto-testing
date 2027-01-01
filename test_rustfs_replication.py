@@ -107,15 +107,15 @@ bucket_exists() { return 1; }
 aws_wait_ep() { [[ "$*" == *"--version-id data"* ]]; }
 wait_for_delete_marker() { [ "$CASE_MODE" != missing ]; }
 site2_admin_api() {
-  case "$2" in
-    */add-canned-policy)
+  case "$1:$2" in
+    POST:policies|PATCH:policies/*)
       if [ -e "$TEST_TMP/denied" ]; then
         jq -e '.Statement | length == 1' <<<"$4" >/dev/null && echo cleanup-policy >&2
       else
         jq -er '.Statement[1].Action[0]' <<<"$4" >"$TEST_TMP/denied"
       fi ;;
-    */remove-user) echo removed-user >&2 ;;
-    */remove-canned-policy) echo removed-policy >&2 ;;
+    DELETE:users/*) echo removed-user >&2 ;;
+    DELETE:policies/*) echo removed-policy >&2 ;;
   esac
 }
 signed_code() { echo 200; }
@@ -322,45 +322,46 @@ new_versioned_bucket() { printf '%s' "$2" > "$TEST_TMP/src"; }
 rm_bucket_force() { [ "$2" = "$(cat "$TEST_TMP/src")" ] && echo cleaned; }
 node1_admin_api() {
   echo 200 > "$SIGNED_CODE_FILE"
-  if [ "$1:$2" = GET:/rustfs/admin/v3/site-replication/info ]; then
+  if [ "$1:$2" = GET:siteReplication ]; then
     echo '{"sites":[{"deploymentID":"site-b","endpoint":"http://peer:19000"}]}'
     return
   fi
   local src endpoint=peer:19000
   src="$(cat "$TEST_TMP/src")"
   case "$1:$2" in
-    PUT:/rustfs/admin/v3/set-remote-target)
+    POST:replicationTargets|PATCH:replicationTargets)
       jq -e '.type == "replication" and .targetbucket == "site103-b1" and .secure == false
-          and .insecureTLS == false and (has("skipTlsVerify") | not)
+          and .skipTlsVerify == false and (has("insecureTLS") | not)
           and .credentials == {accessKey:"fixture",secretKey:"fixture-secret"}' <<<"$4" >/dev/null || return 1
-      if [ "$3" = "bucket=$src" ]; then
+      if [ "$1:$3" = "POST:bucket=$src" ]; then
         jq -e '.endpoint == "node2:9000" and (has("arn") | not)' <<<"$4" >/dev/null || return 1
       else
-        [ "$3" = "bucket=$src&update=true&creds=true&tls=true" ] || return 1
+        [ "$1:$3" = "PATCH:bucket=$src&update=true&creds=true&tls=true" ] || return 1
         if [ -f "$TEST_TMP/updated" ]; then
           jq -e '.arn == "arn:target" and .endpoint == "node2:9000"' <<<"$4" >/dev/null || return 1
           touch "$TEST_TMP/rejected"
-          [ "$CASE" != accepted-peer ] || { echo '"arn:target"'; return; }
+          [ "$CASE" != accepted-peer ] || { echo '{"arn":"arn:target"}'; return; }
           echo 400 > "$SIGNED_CODE_FILE"
           [ "$CASE" != malformed ] || { echo 'InvalidRequest fixture-secret'; return; }
-          echo 'InvalidRequest: cannot change site-replication peer'
+          echo '{"error":{"status":"INVALID_ARGUMENT","details":[{"reason":"SITE_MANAGED_REPLICATION_TARGET"}]}}'
           return
         fi
-        jq -e '.arn == "arn:target" and .endpoint == "peer:19000"' <<<"$4" >/dev/null || return 1
+        jq -e '.arn == "arn:target" and .endpoint == "peer:19000" and .bindSite == "replicationSites/site-b"' <<<"$4" >/dev/null || return 1
         touch "$TEST_TMP/updated"
         [ "$CASE" != rejected-ordinary ] || { echo 400 > "$SIGNED_CODE_FILE"; echo fixture-secret; return; }
-        [ "$CASE" != changed-arn ] || { echo '"arn:wrong"'; return; }
+        [ "$CASE" != changed-arn ] || { echo '{"arn":"arn:wrong"}'; return; }
       fi
-      echo '"arn:target"' ;;
-    GET:/rustfs/admin/v3/list-remote-targets)
+      echo '{"arn":"arn:target"}' ;;
+    GET:replicationTargets)
       [ "$3" = "bucket=$src" ] || return 1
       if [ -f "$TEST_TMP/rejected" ]; then
         [ "$CASE" != persisted-rejection ] || endpoint=node2:9000
       else
         [ "$CASE" != ignored-update ] || endpoint=node2:9000
       fi
-      jq -nc --arg ep "$endpoint" '[{arn:"arn:target",targetbucket:"site103-b1",endpoint:$ep,credentials:{accessKey:"fixture"},
-          deploymentID:"site-b",secure:false,skipTlsVerify:false}]' ;;
+      jq -nc --arg ep "$endpoint" --arg fingerprint "$(printf %s fixture | openssl dgst -sha256 -r | awk '{print $1}')" \
+          '[{arn:"arn:target",source:{bucket:"site103-b1",endpoint:("http://"+$ep)},
+            options:{deploymentId:"site-b",hasCredentials:true,accessKeyFingerprint:$fingerprint,skipTlsVerify:false}}]' ;;
     *) return 1 ;;
   esac
 }
@@ -382,7 +383,10 @@ SITE1_NAME=site1
 SITE2_NAME=site2
 endpoint_host_prefix() { echo site; }
 site_add_payload() { echo '{}'; }
-signed_request() { echo '{"success":true}'; }
+node1_admin_api() {
+  [ "$1:$2" = POST:siteReplication:addSites ] || return 1
+  echo '{"done":true,"metadata":{"state":"SUCCEEDED"}}'
+}
 signed_code() { echo 200; }
 admin_api() { echo "$FIRST"; }
 site2_admin_api() { echo "$SECOND"; }
@@ -391,7 +395,7 @@ site2_admin_api() { echo "$SECOND"; }
 
     def run_site101(self, first, second):
         source = (ROOT / "rustfs-replication-test.sh").read_text()
-        case = source[source.index("test_site101() {"):source.index("\n# admin_wait_user")]
+        case = source[source.index("test_site101() {"):source.index("\n# Poll the named user")]
         return subprocess.run(
             ["bash", "-c", self.SITE101_HARNESS + case + "\ntest_site101"],
             env={**os.environ, "FIRST": first, "SECOND": second},

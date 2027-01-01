@@ -237,23 +237,29 @@ def validate_missing_batch(before, after, targets, receipts):
 
 
 def observe_task(probe, fleet, binding, bucket, expected, targets, active, *, original=None):
-    path = "/rustfs/admin/v3/heal/" + quote(bucket, safe="") + "/objects/"
+    path = "heal/" + quote(bucket, safe="") + "/objects/"
     start = fleet.record("trigger", probe.admin(path, [], json.dumps({**BASE_OPTIONS, "recursive": True}).encode()))
     require(start.get("httpStatus") == 200 and isinstance(start.get("response"), dict), "cursor task admission failed")
-    token = start["response"].get("clientToken")
+    token = start["response"].get("jobId")
     require(isinstance(token, str) and token, "cursor task omitted its real token")
     active.append((path, token))
     epoch = fleet.run_id + "/" + token
     window = Window(bucket, expected, token, "node1", epoch)
-    fleet.record("cursor-identity", {"taskId": token, "path": path, "deploymentEpoch": epoch,
+    fleet.record("cursor-identity", {"jobId": token, "taskIdDigest": token.digest, "path": path, "deploymentEpoch": epoch,
         "processRestartedDuringTask": False, "responseStartTimeIsEpoch": False,
         "reason": "candidate renders startTime on each response; use admission token and uninterrupted deployment"})
     deadline = time.monotonic() + TASK_SECONDS
     while True:
         cursor = window.cursor
-        response = fleet.record("cursor-control", probe.admin(path, [("clientToken", token), ("sinceSeq", str(cursor))], b""))
+        response = fleet.record("cursor-control", probe.admin(path, [("jobId", token), ("afterSequence", str(cursor))], b""))
         require(response.get("httpStatus") == 200 and isinstance(response.get("response"), dict), "incremental status failed")
         status = response["response"]
+        if status.get("minSeq") == status.get("nextSeq") == 0:
+            require(status.get("summary") == "running" and status.get("items") == []
+                    and window.next_seq == 1 and not window.cursor and time.monotonic() < deadline,
+                    "result sequence disappeared or did not start")
+            time.sleep(0.05)
+            continue
         fleet.record("cursor-window-proof", window.consume(status, cursor, token=token, endpoint="node1", epoch=epoch))
         if status["summary"] == "finished" and window.cursor == window.next_seq - 1:
             break
@@ -265,7 +271,7 @@ def observe_task(probe, fleet, binding, bucket, expected, targets, active, *, or
     for endpoint in binding["endpoints"]:
         client = Probe(binding, endpoint)
         peer_window = Window(bucket, expected, token, endpoint, epoch)
-        observed = fleet.record("terminal-old-cursor", client.admin(path, [("clientToken", token), ("sinceSeq", "0")], b""))
+        observed = fleet.record("terminal-old-cursor", client.admin(path, [("jobId", token), ("afterSequence", "0")], b""))
         require(observed.get("httpStatus") == 200 and isinstance(observed.get("response"), dict),
                 "terminal old cursor failed on an actual bound endpoint")
         current = observed["response"]
@@ -278,7 +284,7 @@ def observe_task(probe, fleet, binding, bucket, expected, targets, active, *, or
                     "same-token terminal cursor window differs across nodes")
         old_status = current
         caught_up = fleet.record("terminal-caught-up", client.admin(path,
-            [("clientToken", token), ("sinceSeq", str(current["nextSeq"] - 1))], b""))
+            [("jobId", token), ("afterSequence", str(current["nextSeq"] - 1))], b""))
         require(caught_up.get("httpStatus") == 200 and isinstance(caught_up.get("response"), dict), "caught-up cursor failed")
         empty = peer_window.check(caught_up["response"], current["nextSeq"] - 1)
         require(empty["returnedItems"] == 0 and empty["nextSeq"] == current["nextSeq"]
@@ -397,7 +403,7 @@ def run_topology(args, topology, nodes, *, observer=observe_task, branches=BRANC
     finally:
         for path, token in active:
             try:
-                fleet.record("stop-unresolved", probe.admin(path, [("clientToken", token), ("forceStop", "true")], b""))
+                fleet.record("stop-unresolved", probe.admin(path, [("jobId", getattr(token, "job", token)), ("cancel", "true")], b""))
             except Exception as exc:
                 fleet.record("stop-error", {"error": str(exc)})
         result["cleanup"] = "PASS" if fleet.cleanup() else "FAIL"

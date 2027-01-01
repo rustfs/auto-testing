@@ -47,14 +47,14 @@ SIZE = 1024**2 + 73
 
 
 def negative_heal(probe, fleet, bucket, options, active, contract):
-    path = '/rustfs/admin/v3/heal/' + quote(bucket, safe='') + '/conflict.bin'
+    path = 'heal/' + quote(bucket, safe='') + '/conflict.bin'
     started = fleet.record('negative-authority-admission', probe.admin(path, [], json.dumps(options).encode()))
     expected_error = contract['unrecoverableGet']
     if started.get('httpStatus') == expected_error['httpStatus']:
         body = started.get('response')
         if isinstance(body, dict):
             code = body.get('Code') or body.get('code')
-            require(not body.get('clientToken'), 'refused authority admission returned a task token')
+            require(not body.get('jobId'), 'refused authority admission returned a task token')
         else:
             require(isinstance(body, str) and '<!DOCTYPE' not in body and '<!ENTITY' not in body,
                     'authority admission refusal has no bounded structured S3 error')
@@ -64,12 +64,12 @@ def negative_heal(probe, fleet, bucket, options, active, contract):
         return {'safeExplicitRefusal': True, 'admissionRejected': True, 'httpStatus': expected_error['httpStatus'], 'code': code,
                 'taskCompletionClaimed': False, 'healed': 0}
     require(started.get('httpStatus') == 200 and isinstance(started.get('response'), dict), 'C07 Heal admission is neither a task nor a typed quorum refusal')
-    token = started['response'].get('clientToken')
+    token = started['response'].get('jobId')
     require(isinstance(token, str) and token, 'C07 admission omitted original task ownership')
     active.append((path, token))
     deadline = time.monotonic() + 180
     while True:
-        observed = fleet.record('negative-authority-task', probe.admin(path, [('clientToken', token)], b''))
+        observed = fleet.record('negative-authority-task', probe.admin(path, [('jobId', token)], b''))
         require(observed.get('httpStatus') == 200 and isinstance(observed.get('response'), dict), 'C07 task status became unknown')
         status = observed['response']
         if status.get('summary') != 'running': break
@@ -80,7 +80,7 @@ def negative_heal(probe, fleet, bucket, options, active, contract):
     for endpoint in probe.binding['endpoints']:
         peer = Probe(probe.binding, endpoint)
         while True:
-            repeat = fleet.record('same-original-authority-task-all-peer', peer.admin(path, [('clientToken', token)], b''))
+            repeat = fleet.record('same-original-authority-task-all-peer', peer.admin(path, [('jobId', token)], b''))
             require(repeat.get('httpStatus') == 200 and isinstance(repeat.get('response'), dict),
                     'C07 peer status is missing; 404/unknown cannot certify refusal')
             value = repeat['response']
@@ -90,7 +90,7 @@ def negative_heal(probe, fleet, bucket, options, active, contract):
                 break
             require(time.monotonic() < convergence_deadline, 'C07 peers did not converge to original refusal within 30 seconds')
             time.sleep(0.2)
-    fleet.record('negative-authority-convergence', {'path': path, 'clientToken': token,
+    fleet.record('negative-authority-convergence', {'path': path, 'jobId': token,
         'queriedEndpoints': list(probe.binding['endpoints']), 'budgetSeconds': 30, 'sameOriginalPathAndToken': True,
         'completeOutcomeEqual': True, 'fullCoverageClaimed': status['outcome']['coverage'] == 'complete'})
     active.remove((path, token))
@@ -252,7 +252,7 @@ def run_branch(args, topology, nodes, branch):
         result.update(verdict='FAIL', failure={'type': type(exc).__name__, 'message': str(exc)})
     finally:
         for path, token in active:
-            try: fleet.record('stop-unresolved', probe.admin(path, [('clientToken', token), ('forceStop', 'true')], b''))
+            try: fleet.record('stop-unresolved', probe.admin(path, [('jobId', token), ('cancel', 'true')], b''))
             except Exception as exc: fleet.record('stop-unresolved-error', {'error': str(exc)})
         if pending_mutation is not None:
             try: fleet.stop()

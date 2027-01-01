@@ -318,7 +318,12 @@ run_validation() {
     return 1
   fi
   local binary_sha endpoint node_args=()
-  for endpoint in "${NODE_ENDPOINTS[@]}"; do node_args+=(--node-endpoint "${endpoint}"); done
+  local management
+  for endpoint in "${NODE_ENDPOINTS[@]}"; do
+    management="$(pool_management_origin "${endpoint}")" || die "invalid management endpoint"
+    node_args+=(--node-endpoint "${endpoint}" --node-admin-endpoint "${management}")
+  done
+  node_args+=(--admin-endpoint "$(pool_management_origin "${NODE_ENDPOINTS[0]}")")
   binary_sha="$(ssh "${SSH_OPTS[@]}" "${SSH_USER}@${NODES[0]}" sha256sum /usr/bin/rustfs | awk '{print $1}')"
   [[ "${binary_sha}" =~ ^[0-9a-f]{64}$ ]] || die "installed RustFS binary SHA-256 unavailable"
   python3 -B "${ROOT}/scripts/validation_pool/pool_behavior.py" \
