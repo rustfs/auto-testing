@@ -1,8 +1,12 @@
 #!/usr/bin/env python3
-"""Publish idempotent daily reports to rustfs/performance.
+"""Deliver daily reports by formal-release publication or nightly email.
 
 Categories are performance (pf), functional (ft), Jepsen (jespen), and DST (dst).
 The Jepsen directory is spelled jespen.
+
+A report is published to rustfs/performance only when REPORT_RELEASE_VERSION is
+exactly x.y.z. Nightly and other non-release runs email the rendered English
+report instead. The GitHub Contents publisher remains the formal-release path.
 """
 
 from __future__ import annotations
@@ -15,11 +19,45 @@ import json
 import os
 from pathlib import Path
 import re
+import smtplib
 import sys
+import tempfile
 import time
 from urllib.error import HTTPError, URLError
 from urllib.parse import urlparse
-from urllib.request import Request, urlopen
+from urllib.request import HTTPRedirectHandler, Request, build_opener, urlopen
+
+if __package__:
+    from .test_report_delivery import deliver_email, formal_release_version
+else:
+    from test_report_delivery import deliver_email, formal_release_version
+
+
+class BodyPreservingRedirect(HTTPRedirectHandler):
+    """Re-send PUT/POST bodies on 307/308 redirects within the same host.
+
+    urllib drops the body for redirected non-GET methods on 307/308 and raises
+    HTTPError, which fails Contents API PUTs whenever GitHub answers with a
+    routing redirect. Redirects are only followed when the target host matches
+    the original host so the bearer token never leaves api.github.com.
+    """
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        if code not in (307, 308) or req.get_method() in ("GET", "HEAD"):
+            return super().redirect_request(req, fp, code, msg, headers, newurl)
+        if urlparse(newurl).netloc != urlparse(req.full_url).netloc:
+            return None
+        return Request(
+            newurl,
+            data=req.data,
+            method=req.get_method(),
+            headers={name: value for name, value in req.header_items() if name.lower() != "host"},
+            origin_req_host=req.origin_req_host,
+            unverifiable=True,
+        )
+
+
+_OPENER = build_opener(BodyPreservingRedirect())
 
 
 API_ROOT = "https://api.github.com"
@@ -259,10 +297,27 @@ def _run_url(server_url: str, repository: str, run_id: str, attempt: str) -> str
     return f"{server_url.rstrip('/')}/{repository}/actions/runs/{run_id}/attempts/{attempt}"
 
 
+def _release_identity_lines(*, release_version: str = "", source_sha: str = "",
+                            package_url: str = "", package_sha256: str = "") -> list[str]:
+    lines = []
+    if release_version:
+        lines.append(f"- **Release**: `{release_version}`")
+    if source_sha:
+        safe_source = source_sha if re.fullmatch(r"[0-9a-fA-F]{40,64}", source_sha) else "unknown"
+        lines.append(f"- **Source**: `{safe_source}`")
+    if package_url:
+        lines.append(f"- **Package**: {package_url}")
+    if package_sha256:
+        safe_digest = package_sha256 if re.fullmatch(r"[0-9a-fA-F]{64}", package_sha256) else "unknown"
+        lines.append(f"- **Package SHA-256**: `{safe_digest}`")
+    return lines
+
+
 def render_section(*, category: str, date: str, suite: str, run_id: str, attempt: str,
                    report_text: str, server_url: str, repository: str, commit: str,
                    trigger: str, suite_outcome: str = "", secrets: list[str] | tuple[str, ...] = (),
-                   missing_report: bool = False) -> tuple[str, str]:
+                   missing_report: bool = False, release_version: str = "", source_sha: str = "",
+                   package_url: str = "", package_sha256: str = "") -> tuple[str, str]:
     _validate_identity(suite, run_id, attempt)
     _require_category(category)
     if not re.fullmatch(r"\d{4}-\d{2}-\d{2}", date):
@@ -290,6 +345,10 @@ def render_section(*, category: str, date: str, suite: str, run_id: str, attempt
         f"- **Run**: [{repository} run {run_id}, attempt {attempt}]({run_url})",
         f"- **Commit**: `{commit if re.fullmatch(r'[0-9a-fA-F]{40,64}', commit) else 'unknown'}`",
         f"- **Trigger**: `{trigger if re.fullmatch(r'[A-Za-z0-9_-]{1,64}', trigger) else 'unknown'}`",
+        *_release_identity_lines(
+            release_version=release_version, source_sha=source_sha,
+            package_url=package_url, package_sha256=package_sha256,
+        ),
         "",
         "### Case details",
         "",
@@ -357,7 +416,7 @@ def _api_call(method: str, path: str, token: str,
         },
     )
     try:
-        with urlopen(request, timeout=30) as response:
+        with _OPENER.open(request, timeout=30) as response:
             return json.loads(response.read().decode("utf-8"))
     except HTTPError as exc:
         if method == "GET" and exc.code == 404:
@@ -381,7 +440,9 @@ def _decode_remote_content(response: dict) -> str:
 def publish_report(*, category: str, suite: str, report_file: Path | None, date: str,
                    run_id: str, attempt: str, server_url: str, repository: str,
                    commit: str, trigger: str, suite_outcome: str, token: str,
-                   api_call=_api_call, sleep=time.sleep) -> str:
+                   api_call=_api_call, sleep=time.sleep, release_version: str = "",
+                   source_sha: str = "", package_url: str = "",
+                   package_sha256: str = "") -> str:
     if not token:
         raise ValueError("GH_TOKEN is required to publish daily reports")
     _validate_identity(suite, run_id, attempt)
@@ -403,7 +464,8 @@ def publish_report(*, category: str, suite: str, report_file: Path | None, date:
         category=category, date=date, suite=suite, run_id=run_id, attempt=attempt,
         report_text=report_text, server_url=server_url, repository=repository,
         commit=commit, trigger=trigger, suite_outcome=suite_outcome, secrets=secrets,
-        missing_report=missing_report,
+        missing_report=missing_report, release_version=release_version, source_sha=source_sha,
+        package_url=package_url, package_sha256=package_sha256,
     )
     path = f"repos/{TARGET_REPOSITORY}/contents/reports/{category}/{date}.md"
     for retry in range(MAX_ATTEMPTS):
@@ -426,6 +488,42 @@ def publish_report(*, category: str, suite: str, report_file: Path | None, date:
     raise RuntimeError("could not update daily report after concurrent changes")
 
 
+def release_identity_from_environment() -> dict[str, str]:
+    raw_version = os.environ.get("REPORT_RELEASE_VERSION", "").strip()
+    version = formal_release_version(raw_version) if raw_version else None
+    if raw_version and version is None:
+        raise ValueError("REPORT_RELEASE_VERSION must be a formal x.y.z release")
+    return {
+        "release_version": version or "",
+        "source_sha": os.environ.get("REPORT_SOURCE_SHA", "").strip() or os.environ.get("GITHUB_SHA", ""),
+        "package_url": os.environ.get("REPORT_PACKAGE_URL", "").strip(),
+        "package_sha256": os.environ.get("REPORT_PACKAGE_SHA256", "").strip(),
+    }
+
+
+def render_delivery_report(*, category: str, suite: str, report_file: Path | None, date: str,
+                           run_id: str, attempt: str, server_url: str, repository: str,
+                           commit: str, trigger: str, suite_outcome: str,
+                           release_version: str = "", source_sha: str = "",
+                           package_url: str = "", package_sha256: str = "") -> str:
+    missing_report = report_file is None or not report_file.is_file()
+    report_text = ""
+    if not missing_report and report_file is not None:
+        report_text = report_file.read_text(encoding="utf-8")
+    secrets = [
+        value for key, value in os.environ.items()
+        if re.search(r"(?:TOKEN|SECRET|PASSWORD|ACCESS_KEY|PRIVATE_KEY)", key, re.IGNORECASE)
+    ]
+    _identity, section = render_section(
+        category=category, date=date, suite=suite, run_id=run_id, attempt=attempt,
+        report_text=report_text, server_url=server_url, repository=repository,
+        commit=commit, trigger=trigger, suite_outcome=suite_outcome, secrets=secrets,
+        missing_report=missing_report, release_version=release_version, source_sha=source_sha,
+        package_url=package_url, package_sha256=package_sha256,
+    )
+    return section
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--category", choices=tuple(DAILY_REPORT_CATEGORIES), required=True)
@@ -434,10 +532,30 @@ def main() -> int:
     args = parser.parse_args()
     try:
         date = _date_from_environment(os.environ.get("REPORT_DATE"))
-        published = publish_report(
+        identity = release_identity_from_environment()
+        report_file = Path(args.report_file) if args.report_file else None
+        if identity["release_version"]:
+            published = publish_report(
+                category=args.category,
+                suite=args.suite,
+                report_file=report_file,
+                date=date,
+                run_id=os.environ.get("GITHUB_RUN_ID", ""),
+                attempt=os.environ.get("GITHUB_RUN_ATTEMPT", ""),
+                server_url=os.environ.get("GITHUB_SERVER_URL", ""),
+                repository=os.environ.get("GITHUB_REPOSITORY", ""),
+                commit=os.environ.get("GITHUB_SHA", ""),
+                trigger=os.environ.get("GITHUB_EVENT_NAME", ""),
+                suite_outcome=os.environ.get("SUITE_OUTCOME", ""),
+                token=os.environ.get("GH_TOKEN", ""),
+                **identity,
+            )
+            print(f"Published {published}")
+            return 0
+        rendered = render_delivery_report(
             category=args.category,
             suite=args.suite,
-            report_file=Path(args.report_file) if args.report_file else None,
+            report_file=report_file,
             date=date,
             run_id=os.environ.get("GITHUB_RUN_ID", ""),
             attempt=os.environ.get("GITHUB_RUN_ATTEMPT", ""),
@@ -446,13 +564,20 @@ def main() -> int:
             commit=os.environ.get("GITHUB_SHA", ""),
             trigger=os.environ.get("GITHUB_EVENT_NAME", ""),
             suite_outcome=os.environ.get("SUITE_OUTCOME", ""),
-            token=os.environ.get("GH_TOKEN", ""),
+            **identity,
         )
-    except (GitHubAPIError, OSError, RuntimeError, ValueError) as exc:
-        print(f"daily report publishing failed: {exc}", file=sys.stderr)
+        with tempfile.TemporaryDirectory() as tempdir:
+            email_file = Path(tempdir) / "report.md"
+            email_file.write_text(rendered, encoding="utf-8")
+            result = deliver_email(
+                email_file,
+                f"RustFS {args.suite or args.category} report ({date})",
+            )
+        print(result)
+        return 0
+    except (GitHubAPIError, OSError, RuntimeError, ValueError, smtplib.SMTPException) as exc:
+        print(f"daily report delivery failed: {exc}", file=sys.stderr)
         return 1
-    print(f"Published {published}")
-    return 0
 
 
 if __name__ == "__main__":

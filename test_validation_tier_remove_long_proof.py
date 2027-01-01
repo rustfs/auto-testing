@@ -30,6 +30,46 @@ EMPTY = response(body=b"[]")
 REMOTE = response(body=b"<ListBucketResult><KeyCount>0</KeyCount><IsTruncated>false</IsTruncated></ListBucketResult>")
 
 
+class V5ProofTests(unittest.TestCase):
+    def test_status_requires_exact_owner_revision_and_decimal_progress(self):
+        name = case.MUTATIONS + "480ac84d-5bfd-42f3-8608-a18558ce819f"
+        progress = dict(state="SCANNING", kind="REMOVE", progressSeq="2", idleMillis="900000")
+        doc = dict(name=name, etag='"observed"', progress=progress)
+        current = case.scan_status(doc, False)
+        self.assertEqual((current["progressSeq"], current["idleMillis"]), (2, 900000))
+        for obj, change in ((doc, dict(etag="")), (doc, dict(name="tiers/OTHER/mutations/id")),
+                            (progress, dict(kind="EDIT")), (progress, dict(idleMillis=1)),
+                            (progress, dict(progressSeq="01")), (progress, dict(idleMillis="-1"))):
+            with self.subTest(change=change), patch.dict(obj, change), self.assertRaises(CaseFailed):
+                case.scan_status(doc, False)
+
+    def test_stale_cancel_reuses_its_original_revision_and_reads_terminal_status(self):
+        client = case.ProofClient("http://localhost:9000", "http://localhost:9001", "key", "secret")
+        name = case.MUTATIONS + "480ac84d-5bfd-42f3-8608-a18558ce819f"
+        observed = dict(name=name, etag='"observed"', progress={"state":"SCANNING"})
+        receipt = dict(name=name, etag='"next"', progress={"state":"CANCELLING"})
+        terminal = dict(name=name, etag='"last"', progress={"state":"CANCELLED"})
+        with patch.object(case, "Admin") as admin:
+            raw = admin.return_value.raw
+            raw.side_effect = [(200, observed), (200, receipt), (200, receipt), (200, terminal)]
+            client.request("GET", name)
+            client.request("POST", name + ":cancel")
+            client.active_etag = '"another"'
+            self.assertEqual(client.request("POST", name + ":cancel").json(), terminal)
+            self.assertTrue(all(c.args[0] == "http://localhost:9001" for c in admin.call_args_list))
+            self.assertEqual(raw.call_args_list[1], raw.call_args_list[2])
+            self.assertEqual(raw.call_args_list[1].args[2]["etag"], observed["etag"])
+            self.assertEqual(raw.call_args_list[-1], call("GET", name, query={"view":"DETAIL"}))
+
+    def test_stall_requires_the_specific_v5_reason(self):
+        def stalled(reason):
+            reply = case.TierReply(503, {"error":{"details":[{"reason":reason}]}})
+            case.tier_error(reply, 500, "TierProofStalled", "stalled")
+        stalled("TIER_PROOF_STALLED")
+        with self.assertRaises(CaseFailed):
+            stalled("SERVICE_UNAVAILABLE")
+
+
 @unittest.skipUnless(sys.platform == "linux", "Linux file lease contract")
 class FileLeaseTests(unittest.TestCase):
     def test_read_waits_for_release_and_cleanup_restores_handler(self):
@@ -86,13 +126,13 @@ class ProofTests(unittest.TestCase):
     def test_only_one_non_force_delete_with_early_and_late_fences(self):
         self.remove()
         self.executor.submit.assert_called_once_with(
-            self.source.request, "DELETE", "/rustfs/admin/v3/tier/COLD", timeout=case.REMOVE_TIMEOUT
+            self.source.request, "DELETE", case.TIER + "/COLD", timeout=case.REMOVE_TIMEOUT
         )
         self.assertGreater(case.REMOVE_TIMEOUT, 900)
         self.assertGreater(self.clock, 900)
         self.assertEqual(self.source.request.call_args_list, [
-            call("PUT", case.TIER, body=b"config", timeout=2),
-            call("PUT", case.TIER, body=b"config", timeout=2),
+            call("POST", case.TIER, body=b"config", timeout=2),
+            call("POST", case.TIER, body=b"config", timeout=2),
         ])
 
     def test_success_without_an_open_strictly_after_ttl_fails(self):
@@ -230,9 +270,9 @@ class IdleTimeoutTests(unittest.TestCase):
         self.exercise()
         self.assertEqual(self.clock, self.finish)
         self.assertEqual(self.source.request.call_args_list, [
-            *([call("GET", case.TIER + "/COLD/mutation", timeout=2)] * 4),
+            *([call("GET", case.TIER + "/COLD/latestMutation", timeout=2)] * 4),
             call("GET", case.MUTATIONS + FIRST, timeout=2),
-            call("DELETE", case.MUTATIONS + FIRST, timeout=2),
+            call("POST", case.MUTATIONS + FIRST + ":cancel", timeout=2),
         ])
         self.executor.submit.assert_called_once()
         self.assertFalse((self.directory / "arm.json").exists())
@@ -352,13 +392,13 @@ class CancelProofTests(unittest.TestCase):
     def test_only_the_observed_id_is_cancelled_and_a_replay_cannot_cancel_its_successor(self):
         self.assertEqual(self.cancel(), FIRST)
         self.replay()
-        active = call("GET", case.TIER + "/COLD/mutation", timeout=2)
-        cancel = call("DELETE", case.MUTATIONS + FIRST, timeout=2)
+        active = call("GET", case.TIER + "/COLD/latestMutation", timeout=2)
+        cancel = call("POST", case.MUTATIONS + FIRST + ":cancel", timeout=2)
         self.assertEqual(self.source.request.call_args_list, [
-            active, call("DELETE", case.MUTATIONS + str(case.uuid4()), timeout=2), active,
+            active, call("POST", case.MUTATIONS + str(case.uuid4()) + ":cancel", timeout=2), active,
             cancel, call("GET", case.MUTATIONS + FIRST, timeout=2),
             active, cancel, active, call("GET", case.MUTATIONS + SECOND, timeout=2),
-            call("DELETE", case.MUTATIONS + SECOND, timeout=2),
+            call("POST", case.MUTATIONS + SECOND + ":cancel", timeout=2),
         ])
         self.assertEqual(self.executor.submit.call_args_list, [
             call(self.source.request, "DELETE", case.TIER + "/COLD", timeout=60),
@@ -485,7 +525,8 @@ class FixtureTests(unittest.TestCase):
         self.assertEqual(start.call_args_list[1], start.call_args_list[2])
         self.assertEqual(start.call_args_list[1].kwargs["lock_acquire_timeout"], 1)
         self.assertNotIn("lock_acquire_timeout", start.call_args_list[0].kwargs)
-        self.assertEqual(json.loads(remove.call_args.args[2])["rustfs"]["name"], "COLD")
+        self.assertEqual(json.loads(remove.call_args.args[2])["source"]["provider"], "rustfs")
+        self.assertEqual(source.request.call_args_list[0], call("POST", case.TIER, body=remove.call_args.args[2]))
         self.assertEqual(restarted.request.call_args_list, [
             call("GET", case.TIER), call("GET", "/proof-0000/control")
         ])

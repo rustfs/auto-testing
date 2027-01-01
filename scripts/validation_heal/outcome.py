@@ -258,7 +258,7 @@ def readonly_failure(status, bucket, key, options):
 
 
 def unchanged_token(probe, fleet, admission, status, label):
-    response = fleet.record(label, probe.admin(admission["path"], [("clientToken", admission["clientToken"])], b""))
+    response = fleet.record(label, probe.admin(admission["path"], [("jobId", admission["jobId"])], b""))
     require(response.get("httpStatus") == 200 and response.get("response", {}).get("summary") == status["summary"]
             and response["response"].get("settings") == status["settings"]
             and response["response"].get("truncated", False) is False
@@ -309,7 +309,7 @@ def readonly_compensation(probe, fleet, binding, original, faulted, plan, expect
     next_admissions = []
     repaired = run_task(probe, fleet, scope, 2, active, option_overrides=options,
                        status_endpoints=tuple(binding["endpoints"])[1:], admissions=next_admissions)
-    require(len(next_admissions) == 1 and next_admissions[0]["clientToken"] != admissions[0]["clientToken"],
+    require(len(next_admissions) == 1 and next_admissions[0]["jobId"] != admissions[0]["jobId"],
             "J02 compensation reused the original failed token")
     fleet.record("readonly-new-token-original-result", repaired)
     validate_repaired_status(repaired, target)
@@ -331,8 +331,8 @@ def readonly_compensation(probe, fleet, binding, original, faulted, plan, expect
         verify_seed(expected, inventory)
         compare_inventories(baseline, inventory)
     unchanged_token(probe, fleet, admissions[0], status, "readonly-original-token-after-compensation")
-    return {"negative": negative, "physical": physical, "originalToken": admissions[0]["clientToken"],
-            "compensatingToken": next_admissions[0]["clientToken"], "sameTokenRecoveryClaimed": False,
+    return {"negative": negative, "physical": physical, "originalToken": admissions[0]["jobId"],
+            "compensatingToken": next_admissions[0]["jobId"], "sameTokenRecoveryClaimed": False,
             "originalFailureUnchanged": True, "productRepairByNewToken": True}
 
 
@@ -589,7 +589,7 @@ def run_branch(args, topology, nodes, fixture, branch, candidate):
             verify_seed(expected, observed)
             compare_inventories(baseline, observed)
         repeated = fleet.record("original-token-after-rescue", probe.admin(admissions[0]["path"],
-            [("clientToken", admissions[0]["clientToken"])], b""))
+            [("jobId", admissions[0]["jobId"])], b""))
         require(repeated.get("httpStatus") == 200 and repeated.get("response", {}).get("summary") == status["summary"]
                 and repeated["response"].get("settings") == options
                 and repeated["response"].get("truncated", False) is False
@@ -605,7 +605,7 @@ def run_branch(args, topology, nodes, fixture, branch, candidate):
             except Exception as capture: fleet.record("failure-scene-error", {"error": str(capture)})
     finally:
         for path, token in active:
-            try: fleet.record("stop-unresolved", probe.admin(path, [("clientToken", token), ("forceStop", "true")], b""))
+            try: fleet.record("stop-unresolved", probe.admin(path, [("jobId", token), ("cancel", "true")], b""))
             except Exception as exc: fleet.record("stop-unresolved-error", {"error": str(exc)})
         if pending is not None:
             try: fleet.stop()

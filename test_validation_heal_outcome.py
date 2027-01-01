@@ -549,7 +549,7 @@ class ReadonlySourceFlowTests(unittest.TestCase):
                         control["outcome"]["objects"][0]["identity"]["object"] = "objects/0000.bin"
                         control["outcome"]["objects"][0]["disposition"] = {"state":"unknown" if variant == "bad-control" else "verified_healthy"}
                         return control
-                    kwargs["admissions"].append({"path": "/heal", "clientToken": "old" if number == 1 or variant == "same-token" else "new"})
+                    kwargs["admissions"].append({"path": "/heal", "jobId": "old" if number == 1 or variant == "same-token" else "new"})
                     return negative if number == 1 else positive
                 binding = {"bucketPrefix":bucket,"endpoints":{"node1":"http://unused"}}
                 with patch.object(outcome,"run_task",side_effect=task), patch.object(outcome,"idle_fleet"), \
@@ -675,7 +675,7 @@ class OriginalOpaqueMetadataTests(unittest.TestCase):
         def task(probe, fleet, scope, mode, active, **params):
             events.append('task:' + scope['key'])
             if 'admissions' in params:
-                params['admissions'].append({'path': '/heal/opaque', 'clientToken': 'original-opaque-token'})
+                params['admissions'].append({'path': '/heal/opaque', 'jobId': 'original-opaque-token'})
                 return status
             return {}
         binding = {'bucketPrefix': bucket, 'endpoints': {'node1': 'http://node1'}}
@@ -723,7 +723,7 @@ class OmittedFalseTruncationTests(unittest.TestCase):
         response = dict(httpStatus=200, response=copy.deepcopy(status))
         probe = types.SimpleNamespace(admin=lambda *args: response)
         fleet = types.SimpleNamespace(record=lambda label, value: value)
-        admission = dict(path='/heal', clientToken='original')
+        admission = dict(path='/heal', jobId='original')
         outcome.unchanged_token(probe, fleet, admission, status, 'original')
         for value in (None, True):
             response['response']['truncated'] = value

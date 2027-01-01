@@ -131,7 +131,10 @@ aws_run() {
       fi
       ;;
     put-object)
-      if [ "$CASE" = 1407 ]; then
+      if [ "$CASE" = 401 ] && [[ "$key" = dir/* ]]; then
+        AWS_OUT="$(jq -nc --arg key "$key" '{ETag: $key}')"
+        [ "$SCENARIO" != missing-put-etag ] || AWS_OUT='{}'
+      elif [ "$CASE" = 1407 ]; then
         VERSION_PRESENT=1
         AWS_OUT='{"VersionId":"v1"}'
         [ "$SCENARIO" != missing-version ] || AWS_OUT='{}'
@@ -212,14 +215,17 @@ aws_run() {
         AWS_OUT='{"Contents":[{"Key":"source"}]}'
         [ "$SCENARIO" != leaked-object ] || AWS_OUT='{"Contents":[{"Key":"source"},{"Key":"xl.meta"}]}'
       else
-        AWS_OUT='{"Contents":[{"Key":"nested/xl.meta.txt"},{"Key":"obj-a"},{"Key":"obj-b"},{"Key":"obj-c"},{"Key":"obj-d"},{"Key":"obj-e"},{"Key":"xl.meta.txt"}]}'
+        AWS_OUT='{"Contents":[{"Key":"dir/a/one","ETag":"dir/a/one"},{"Key":"dir/b","ETag":"dir/b"},{"Key":"dir/c/two","ETag":"dir/c/two"},{"Key":"nested/xl.meta.txt"},{"Key":"obj-a"},{"Key":"obj-b"},{"Key":"obj-c"},{"Key":"obj-d"},{"Key":"obj-e"},{"Key":"xl.meta.txt"}]}'
         case "$SCENARIO:$method" in
           missing-v1:list-objects|missing-v2:list-objects-v2)
-            AWS_OUT='{"Contents":[{"Key":"obj-a"},{"Key":"obj-b"},{"Key":"obj-c"},{"Key":"obj-d"},{"Key":"obj-e"}]}' ;;
+            AWS_OUT="$(jq 'del(.Contents[3])' <<< "$AWS_OUT")" ;;
+          dropped-subtree:*) AWS_OUT="$(jq '.Contents[2] = {Key:"dir/c",ETag:"dir/b"}' <<< "$AWS_OUT")" ;;
+          shifted-etag-v1:list-objects|shifted-etag-v2:list-objects-v2)
+            AWS_OUT="$(jq '.Contents[2].ETag = .Contents[1].ETag' <<< "$AWS_OUT")" ;;
           malformed-list:*) AWS_OUT='not JSON' ;;
           list-failure:*) AWS_CODE=255; AWS_OUT='LIST failed' ;;
-          misordered:*) AWS_OUT='{"Contents":[{"Key":"xl.meta.txt"},{"Key":"obj-a"},{"Key":"obj-b"},{"Key":"obj-c"},{"Key":"obj-d"},{"Key":"obj-e"},{"Key":"nested/xl.meta.txt"}]}' ;;
-          leaked-sidecar:*) AWS_OUT='{"Contents":[{"Key":"nested/xl.meta.txt"},{"Key":"obj-a"},{"Key":"obj-b"},{"Key":"obj-c"},{"Key":"obj-d"},{"Key":"obj-e"},{"Key":"xl.meta"},{"Key":"xl.meta.txt"}]}' ;;
+          misordered:*) AWS_OUT="$(jq '.Contents[3:5] |= reverse' <<< "$AWS_OUT")" ;;
+          leaked-sidecar:*) AWS_OUT="$(jq '.Contents[-1:-1] = [{Key:"xl.meta"}]' <<< "$AWS_OUT")" ;;
         esac
       fi
       ;;
@@ -388,6 +394,7 @@ exit "$result"
 
     def test_listing_keeps_ordinary_keys_and_rejects_missing_or_extra_entries(self):
         for scenario in ("missing-v1", "missing-v2", "malformed-list", "list-failure",
+                         "missing-put-etag", "dropped-subtree", "shifted-etag-v1", "shifted-etag-v2",
                          "put-failure", "get-failure", "corrupt-body", "misordered", "leaked-sidecar"):
             with self.subTest(scenario=scenario):
                 self.assert_case(401, scenario, False)
@@ -470,6 +477,73 @@ test_s3c1206
         self.assertIn('run_test S3C-1407 "VersionOnlyBucketNotEmpty" test_s3c1407',
                       SCRIPT.read_text())
         self.assertIn('run_test S3C-212 "ReservedStorageNames"    test_s3c212', SCRIPT.read_text())
+
+    def test_sigv2_delete_keeps_failure_visible_after_cleanup(self):
+        body = r"""
+source "$RUNNER"
+s3cmd() { return 0; }
+new_bucket() { return 0; }
+make_test_file() { return 0; }
+aws_run() { return 0; }
+assert_aws_ok() { return 0; }
+rm_bucket() { echo "cleanup $1"; }
+probe() {
+  [[ "$2" == */scripts/s3_sigv2_delete.py && "$5" == s3c1002-b1 && "$6" == "$TEST_TMP/s3c-v" ]] || return 3
+  echo "delete checked"
+  return "$PROBE_EXIT"
+}
+S3_BULK_PYTHON=probe
+ENDPOINT=http://localhost
+test_s3c1002
+"""
+        for status in (0, 1, 2):
+            with self.subTest(status=status):
+                result = subprocess.run(["bash", "-c", body], env=dict(os.environ, RUNNER=str(SCRIPT), PROBE_EXIT=str(status)),
+                                        capture_output=True, text=True, timeout=10)
+                self.assertEqual(result.stdout.splitlines(), ["delete checked", "cleanup s3c1002-b1"])
+                self.assertEqual(result.returncode, 1 if status else 0)
+
+    def test_sigv2_delete_needs_an_intact_object_and_a_successful_retry(self):
+        from unittest.mock import Mock, call, patch
+        from scripts import s3_sigv2_delete as case
+
+        def response(status, body):
+            return case.Response(status, "", {}, [], body, 0)
+
+        good = [
+            response(400, b"<Error><Code>MissingContentMD5</Code></Error>"),
+            response(200, b"original"),
+            response(200, b"<DeleteResult><Deleted><Key>f</Key></Deleted></DeleteResult>"),
+            response(404, b"<Error><Code>NoSuchKey</Code></Error>"),
+        ]
+
+        def run(steps):
+            client = Mock()
+            client.request.side_effect = steps[1::2]
+            with patch.object(case, "delete", side_effect=steps[::2]) as delete:
+                case.check(client, "bucket", b"original")
+                self.assertEqual(delete.call_args_list, [
+                    call(client, "bucket", with_md5=False), call(client, "bucket", with_md5=True),
+                ])
+                self.assertEqual(client.request.call_args_list, [call("GET", "/bucket/f")] * 2)
+
+        run(good)
+        for index, bad in (
+            (0, response(400, b"<Error><Code>InvalidRequest</Code></Error>")),
+            (0, response(400, b"<Error><Code>MissingContent</Code></Error>")),
+            (0, response(200, b"<DeleteResult/>")),
+            (1, response(200, b"changed")),
+            (1, good[3]),
+            (2, response(200, b"<DeleteResult><Error><Key>f</Key></Error></DeleteResult>")),
+            (2, response(200, b"<DeleteResult><Deleted><Key>g</Key></Deleted></DeleteResult>")),
+            (3, good[1]),
+            (3, response(404, b"<Error><Code>NoSuchBucket</Code></Error>")),
+        ):
+            with self.subTest(index=index, status=bad.status, body=bad.body):
+                steps = good.copy()
+                steps[index] = bad
+                with self.assertRaises(case.CaseFailed):
+                    run(steps)
 
     def test_audit_hardened_s3c_cases_enforce_strict_semantics(self):
         # S3C-305: fails if server accepts out-of-order or small non-final part with 200 OK
@@ -554,7 +628,7 @@ test_s3c1001
 ''')
         self.assertEqual(s3c1001_ok.returncode, 0, s3c1001_ok.stdout + s3c1001_ok.stderr)
 
-        # S3C-1004: fails if valid SigV4 POST returns 403; passes on 204 + tampered 403
+        # S3C-1004: fails if valid SigV4 POST returns 403; verifies aged unexpired (#10856), expired, future-skewed, and tampered forms
         s3c1004_fail_403 = run_bash('''
 make_test_file() { printf 'hello' > "$1"; }
 aws_run() { AWS_CODE=0; AWS_OUT='{}'; }
@@ -563,8 +637,73 @@ test_s3c1004
 ''')
         self.assertNotEqual(s3c1004_fail_403.returncode, 0)
 
+        s3c1004_harness = '''
+make_test_file() { printf 'hello' > "$1"; }
+md5_of_file() { printf 'abc123'; }
+aws_run() {
+  AWS_CODE=0; AWS_OUT='{}'
+  if [ "$2" = head-object ] && [[ "$*" == *"post/expired"* ]]; then
+    AWS_CODE=254; AWS_OUT='404 Not Found'
+  elif [ "$2" = get-object ]; then
+    cp "${TEST_TMP}/s3c-v" "${@: -1}"
+  fi
+}
+curl() {
+  local out="" key=""
+  while [ $# -gt 0 ]; do
+    case "$1" in
+      -o) out="$2"; shift 2 ;;
+      -F)
+        case "$2" in
+          key=*) key="${2#key=}" ;;
+        esac
+        shift 2 ;;
+      *) shift ;;
+    esac
+  done
+  case "${key}" in
+    post/aged)
+      if [ "${DEFECT:-}" = "aged_skew" ]; then
+        printf '<Error><Code>RequestTimeTooSkewed</Code></Error>' > "${out}"
+        printf '403'
+      else
+        : > "${out}"
+        printf '204'
+      fi ;;
+    post/expired)
+      printf '<Error><Code>InvalidAccessKeyId</Code></Error>' > "${out}"
+      printf '403' ;;
+    post/future)
+      if [ "${DEFECT:-}" = "future_accept" ]; then
+        : > "${out}"
+        printf '204'
+      else
+        printf '<Error><Code>RequestTimeTooSkewed</Code></Error>' > "${out}"
+        printf '403'
+      fi ;;
+    post/f)
+      if [ "${out}" = "${TEST_TMP}/post-bad.out" ]; then
+        printf '<Error><Code>SignatureDoesNotMatch</Code></Error>' > "${out}"
+        printf '403'
+      else
+        : > "${out}"
+        printf '204'
+      fi ;;
+    *) printf '500' ;;
+  esac
+}
+test_s3c1004 2>&1
+'''
+        s3c1004_ok = run_bash(s3c1004_harness)
+        self.assertEqual(s3c1004_ok.returncode, 0, s3c1004_ok.stdout + s3c1004_ok.stderr)
+        s3c1004_aged_bug = run_bash("DEFECT=aged_skew\n" + s3c1004_harness)
+        self.assertNotEqual(s3c1004_aged_bug.returncode, 0)
+        self.assertIn("aged unexpired SigV4 POST policy upload", s3c1004_aged_bug.stdout)
+        s3c1004_future_bug = run_bash("DEFECT=future_accept\n" + s3c1004_harness)
+        self.assertNotEqual(s3c1004_future_bug.returncode, 0)
+
         # S3C-1104: requires --checksum-mode ENABLED across PUT/HEAD/GET + corrupted checksum returns 400
-        s3c1104_ok = run_bash('''
+        checksum_case = '''
 make_test_file() { printf 'hello' > "$1"; }
 aws_run() {
   AWS_CODE=0; AWS_OUT='{}'
@@ -575,15 +714,27 @@ aws_run() {
   elif [ "$2" = head-object ] && [[ "$*" == *"--checksum-mode ENABLED"* ]]; then
     AWS_OUT='{"ChecksumCRC32":"c1==","ChecksumCRC32C":"c2==","ChecksumSHA1":"c3==","ChecksumSHA256":"c4==","ChecksumCRC64NVME":"abc123=="}'
   elif [ "$2" = get-object ] && [[ "$*" == *"--checksum-mode ENABLED"* ]]; then
-    cp "${TEST_TMP}/s3c-v" "${@: -1}"
+    if [[ "$*" == *s3c-after-rejection* && "${DEFECT:-}" == overwrite ]]; then
+      cp "${TEST_TMP}/s3c-replacement" "${@: -1}"
+    else
+      cp "${TEST_TMP}/s3c-v" "${@: -1}"
+    fi
   fi
 }
 s3_signed_curl() {
-  printf '<Error><Code>BadDigest</Code></Error>' > "${TEST_TMP}/curl.out"
+  local code=BadDigest
+  [[ "$*" == *invalid!* ]] && code=InvalidDigest
+  [[ "$*" == *x-amz-sdk-checksum-algorithm* ]] && code=InvalidRequest
+  [[ "${DEFECT:-}" == generic ]] && code=InvalidRequest
+  printf '<Error><Code>%s</Code></Error>' "$code" > "${TEST_TMP}/curl.out"
   printf '400'
 }
 test_s3c1104
-''')
+'''
+        for defect in ("generic", "overwrite"):
+            broken = run_bash(f"DEFECT={defect}\n" + checksum_case)
+            self.assertNotEqual(broken.returncode, 0, defect)
+        s3c1104_ok = run_bash(checksum_case)
         self.assertEqual(s3c1104_ok.returncode, 0, s3c1104_ok.stdout + s3c1104_ok.stderr)
 
     def test_s3c705_versioned_tag_count_after_restart_and_iam_gating(self):

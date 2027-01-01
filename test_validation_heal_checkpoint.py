@@ -102,12 +102,23 @@ class AdminCheckpointTests(unittest.TestCase):
 
     def test_set_admission_keeps_explicit_selectors_and_actual_canonical_token(self):
         active = []; calls = []
-        fleet = SimpleNamespace(record=lambda label, value: value)
-        probe = SimpleNamespace(admin=lambda path, query, body: calls.append((path, query, json.loads(body)))
-                                or {"httpStatus": 200, "response": {"clientToken": TOKEN}})
-        self.assertEqual(reader.admit(probe, fleet, active), TOKEN)
+        from scripts.validation_heal.heal_probe import HealJobId, JournalTask
+        from scripts.validation_heal.stop import status
+        job = HealJobId(INCARNATION, '"etag"', hashlib.sha256(TOKEN.encode()).hexdigest())
+        job.bucket = job.prefix = ""
+        fleet = SimpleNamespace(record=lambda label, value: value, nodes=["node"],
+                                remote=lambda node, action: {"journal": INCARNATION + " " + TOKEN})
+        probe = SimpleNamespace(admin=lambda path, query, body: calls.append((path, query, json.loads(body) if body else None))
+                                or {"httpStatus": 200, "response": {"jobId": job, "summary": "running"}})
+        task = reader.admit(probe, fleet, active)
+        self.assertEqual(task, TOKEN)
+        self.assertIsInstance(task, JournalTask)
+        self.assertIs(task.job, job)
         self.assertEqual(calls, [(reader.PATH, [], reader.OPTIONS)])
         self.assertEqual(active, [(reader.PATH, TOKEN)])
+        for token in (task, job):
+            status(probe, fleet, reader.PATH, token, "read")
+            self.assertEqual(calls[-1], (reader.PATH, [("jobId", job)], None))
 
     def test_earlier_capture_requires_original_bytes_bound_to_process_and_physical_owner(self):
         observed, _, _ = self.fixture()

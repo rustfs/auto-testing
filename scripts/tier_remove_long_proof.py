@@ -22,14 +22,16 @@ import time
 from uuid import UUID, uuid4
 
 if __package__:
-    from .lib.s3_sigv4 import CaseFailed, EndpointUnavailable, SigV4Client, require_error, require_status
+    from .lib.s3_sigv4 import CaseFailed, EndpointUnavailable, Response, SigV4Client, require_error, require_status
+    from .validation_v5 import Admin
     from .sts_root_regression import stop_process
 else:
-    from lib.s3_sigv4 import CaseFailed, EndpointUnavailable, SigV4Client, require_error, require_status
+    from lib.s3_sigv4 import CaseFailed, EndpointUnavailable, Response, SigV4Client, require_error, require_status
+    from validation_v5 import Admin
     from sts_root_regression import stop_process
 
 
-TIER = "/rustfs/admin/v3/tier"
+TIER = "tiers"
 MUTATIONS = TIER + "/COLD/mutations/"
 IDLE_TIMEOUT = 15 * 60
 CLEANUP_TIMEOUT = 30
@@ -40,6 +42,112 @@ REMOVE_TIMEOUT = ORIGINAL_TTL + 300
 PAYLOAD = b"untiered control for rustfs/rustfs#10514"
 
 
+class TierReply(Response):
+    """An actual management response, distinct from historical XML fixtures."""
+
+    def __init__(self, status, doc):
+        super().__init__(status, "", {}, [], json.dumps(doc).encode(), 0.0)
+
+    def error_code(self):
+        details = self.json().get("error", {}).get("details", [])
+        return details[0].get("reason") if len(details) == 1 else None
+
+
+def tier_error(reply, status, code, label):
+    if isinstance(reply, TierReply):
+        status, code = {
+            "TierProofStalled": (503, "TIER_PROOF_STALLED"),
+            "XMinioAdminTierBackendInUse": (409, "TIER_IN_USE"),
+            "TierMutationNotCancelable": (409, "ETAG_MISMATCH"),
+            "TierMutationCancelled": (409, "TIER_MUTATION_CANCELLED"),
+            "TierMutationNotFound": (404, "NOT_FOUND"),
+        }[code]
+    require_error(reply, status, [code], label)
+
+
+class ProofClient(SigV4Client):
+    """The proof is observed on its owner. Only S3 data uses the data listener."""
+
+    def __init__(self, endpoint, management, *credentials):
+        super().__init__(endpoint, *credentials)
+        self.management = management
+        self.etag = None
+        self.revisions = {}
+        self.cancellations = {}
+
+    def request(self, method, path, *, body=None, timeout=30, **kwargs):
+        if path.startswith("/"):
+            return super().request(method, path, body=body or b"", timeout=timeout, **kwargs)
+        admin = Admin(self.management, self.access_key, self.secret_key, timeout=timeout)
+        if method == "GET" and path == TIER:
+            rows = list(admin.pages(TIER, "tiers", view="BASIC"))
+            if len(rows) == 1:
+                self.etag = rows[0]["etag"]
+                if not self.etag or any(key in rows[0] for key in ("credentials", "secretKey", "accessKey")):
+                    raise CaseFailed("invalid tier revision or unredacted configuration")
+            return TierReply(200, rows)
+        if method == "GET":
+            return self.observe(admin, path)
+        if path.endswith(":cancel"):
+            name = path.removesuffix(":cancel")
+            # For an unknown ID, use the observed active revision. A missing
+            # resource must be distinguished from a stale revision.
+            etag = self.revisions.get(name, self.active_etag)
+            replay = name in self.cancellations
+            payload = self.cancellations.setdefault(name, {"etag": etag, "requestId": str(uuid4())})
+            status, receipt = admin.raw("POST", path, payload)
+            if status != 200:
+                return TierReply(status, receipt)
+            if (receipt["name"] != name or receipt["progress"]["state"] != "CANCELLING"
+                    or not receipt["etag"] or receipt["etag"] == payload["etag"]):
+                raise CaseFailed("cancellation did not confirm the observed mutation")
+            if replay:
+                return self.observe(admin, name)
+            return TierReply(200, receipt)
+        params = {"requestId": str(uuid4())}
+        if method == "POST" and path == TIER:
+            params["tierId"] = "COLD"
+        elif method == "DELETE" and path == TIER + "/COLD" and self.etag:
+            params["etag"] = self.etag
+        else:
+            raise CaseFailed("unexpected tier operation or missing revision")
+        status, result = admin.raw(method, path, json.loads(body) if body else None, params)
+        if status == 200 and method == "DELETE":
+            if (result.get("name") != "operations/tier-change-" + params["requestId"]
+                    or result.get("done") is not True or result["metadata"]["target"] != "tiers"
+                    or result["metadata"]["state"] != "SUCCEEDED" or result.get("response") != {} or "error" in result):
+                raise CaseFailed("unconfirmed tier removal")
+        return TierReply(status, result)
+
+    def observe(self, admin, path):
+        status, doc = admin.raw("GET", path, query={"view": "DETAIL"})
+        if status == 200:
+            name = doc["name"]
+            if not name.startswith(MUTATIONS) or not doc["etag"] or (path != TIER + "/COLD/latestMutation" and name != path):
+                raise CaseFailed("unbound tier proof")
+            self.revisions[name] = doc["etag"]
+            self.active_etag = doc["etag"]
+        return TierReply(status, doc)
+
+
+def scan_status(doc, cancelling):
+    name = doc["name"]
+    progress = doc["progress"]
+    if not name.startswith(MUTATIONS) or not doc["etag"]:
+        raise CaseFailed("missing COLD mutation identity")
+    data = {"mutationId": name[len(MUTATIONS):], "tier": "COLD", "state": progress["state"].lower()}
+    if not cancelling:
+        if progress.get("kind") != "REMOVE":
+            raise CaseFailed("not a tier removal")
+        data["kind"] = "remove"
+        for field in ("progressSeq", "idleMillis"):
+            value = progress.get(field)
+            if not isinstance(value, str) or not value.isascii() or not value.isdecimal() or str(int(value)) != value:
+                raise CaseFailed(f"invalid {field}")
+            data[field] = int(value)
+    return data
+
+
 @contextmanager
 def server(binary, directory, credentials, target=None, host="127.0.0.1", barrier_dir=None, lock_acquire_timeout=None):
     directory.mkdir(exist_ok=True)
@@ -48,10 +156,14 @@ def server(binary, directory, credentials, target=None, host="127.0.0.1", barrie
     with socket.socket() as sock:
         sock.bind((host, 0))
         address = f"{host}:{sock.getsockname()[1]}"
-    client = SigV4Client(f"http://{address}", *credentials)
+        with socket.socket() as control:
+            control.bind(("127.0.0.1", 0))
+            management = f"127.0.0.1:{control.getsockname()[1]}"
+    client = ProofClient(f"http://{address}", f"http://{management}", *credentials)
     env = {k: v for k, v in os.environ.items() if not k.startswith("RUSTFS_")}
     env.update(RUSTFS_ACCESS_KEY=client.access_key, RUSTFS_SECRET_KEY=client.secret_key,
-               RUSTFS_CONSOLE_ENABLE="false", RUSTFS_SCANNER_ENABLED="false",
+               RUSTFS_CONSOLE_ENABLE="true", RUSTFS_CONSOLE_ADDRESS=management,
+               RUSTFS_ADMIN_LEGACY_ON_S3="false", RUSTFS_SCANNER_ENABLED="false",
                RUSTFS_UNSAFE_BYPASS_DISK_CHECK="true", RUSTFS_OBS_METRICS_EXPORT_ENABLED="false",
                NO_PROXY="*", no_proxy="*")
     if target:
@@ -90,6 +202,10 @@ def check_tiers(source, present):
     if not present and tiers == []:
         return tiers
     if present and isinstance(tiers, list) and len(tiers) == 1 and isinstance(tiers[0], dict):
+        if isinstance(response, TierReply):
+            if tiers[0].get("provider") == "rustfs" and tiers[0].get("name") == "COLD":
+                return tiers
+            raise CaseFailed("missing V5 COLD tier")
         provider = tiers[0].get("rustfs")
         if tiers[0].get("type") == "rustfs" and isinstance(provider, dict) and provider.get("name") == "COLD":
             return tiers
@@ -139,7 +255,7 @@ def pace_walk(pending, removal, probe):
             time.sleep(0.05)
             continue
         if first is None:
-            require_error(probe(), 409, ["XMinioAdminTierBackendInUse"], "update during proof")
+            tier_error(probe(), 409, "XMinioAdminTierBackendInUse", "update during proof")
             first = time.monotonic()
             print("TIER-116: proof active, concurrent tier update blocked", flush=True)
         elif still_locked and stream in still_locked:
@@ -156,7 +272,7 @@ def remove_once(source, paths, config, executor):
     def probe():
         # A second configuration update enters recovery before validation.
         # While the remove owns Prepared, it must see the admission fence.
-        return source.request("PUT", TIER, body=config, timeout=2)
+        return source.request("POST", TIER, body=config, timeout=2)
 
     with hold_reads(paths) as pending:
         removal = executor.submit(source.request, "DELETE", TIER + "/COLD", timeout=REMOVE_TIMEOUT)
@@ -168,7 +284,7 @@ def remove_once(source, paths, config, executor):
     require_status(result, 200, "first non-force tier remove")
     if late_probe is None:
         raise CaseFailed("no proof of a live walk spanning the original Prepared TTL")
-    require_error(late_probe, 409, ["XMinioAdminTierBackendInUse"], "update after original TTL")
+    tier_error(late_probe, 409, "XMinioAdminTierBackendInUse", "update after original TTL")
 
 
 def check_controls(source, buckets):
@@ -180,12 +296,16 @@ def check_controls(source, buckets):
 
 
 def mutation(source, state, expected_id=None, *, cancel=False):
-    method = "DELETE" if cancel else "GET"
-    path = MUTATIONS + expected_id if expected_id else TIER + "/COLD/mutation"
+    method = "POST" if cancel else "GET"
+    path = MUTATIONS + expected_id if expected_id else TIER + "/COLD/latestMutation"
+    if cancel:
+        path += ":cancel"
     response = source.request(method, path, timeout=2)
-    require_status(response, 202 if cancel and state == "cancelling" else 200, f"{method} {path}")
-    data = response.json()
-    if (not isinstance(data, dict) or data.get("tier") != "COLD" or data.get("kind") != "remove"
+    cancelling = cancel and state == "cancelling"
+    current = isinstance(response, TierReply)
+    require_status(response, 202 if cancelling and not current else 200, f"{method} {path}")
+    data = scan_status(response.json(), cancelling) if current else response.json()
+    if (not isinstance(data, dict) or data.get("tier") != "COLD" or (not (current and cancelling) and data.get("kind") != "remove")
             or data.get("state") != state):
         raise CaseFailed(f"expected COLD removal in state {state}")
     identity = data.get("mutationId")
@@ -195,6 +315,8 @@ def mutation(source, state, expected_id=None, *, cancel=False):
         parsed = None
     if not parsed or not parsed.int or str(parsed) != identity or (expected_id and identity != expected_id):
         raise CaseFailed("missing, invalid or unexpected mutation ID")
+    if current and cancelling:
+        return data
     for field in ("progressSeq", "idleMillis"):
         if type(data.get(field)) is not int or data[field] < 0:
             raise CaseFailed(f"invalid {field}")
@@ -278,13 +400,13 @@ def stall_proof(source, buckets, directory, executor):
         except TimeoutError as error:
             raise CaseFailed("stalled proof did not exit within the cleanup budget") from error
         elapsed = finished - last_progress
-        require_error(result, 504, ["TierProofStalled"], "idle timeout")
+        tier_error(result, 504, "TierProofStalled", "idle timeout")
         final = mutation(source, "timed_out", first["mutationId"])
         if (elapsed < IDLE_TIMEOUT or final["idleMillis"] < IDLE_TIMEOUT * 1000
                 or final["progressSeq"] != second["progressSeq"]):
             raise CaseFailed("no evidence of 900 seconds without progress after the second bucket")
-        require_error(source.request("DELETE", MUTATIONS + final["mutationId"], timeout=2), 409,
-                      ["TierMutationNotCancelable"], "cancel after idle timeout")
+        tier_error(source.request("POST", MUTATIONS + final["mutationId"] + ":cancel", timeout=2), 409,
+                      "TierMutationNotCancelable", "cancel after idle timeout")
         print(f"TIER-117: observed TierProofStalled after {elapsed:.1f}s of inactivity", flush=True)
     finally:
         arm.unlink(missing_ok=True)
@@ -309,12 +431,12 @@ def paused_remove(source, paths, executor):
 
 def cancel_proof(source, paths, executor):
     with paused_remove(source, paths, executor) as (removal, identity):
-        unknown = source.request("DELETE", MUTATIONS + str(uuid4()), timeout=2)
-        require_error(unknown, 404, ["TierMutationNotFound"], "cancel unknown mutation")
+        unknown = source.request("POST", MUTATIONS + str(uuid4()) + ":cancel", timeout=2)
+        tier_error(unknown, 404, "TierMutationNotFound", "cancel unknown mutation")
         if mutation(source, "scanning")["mutationId"] != identity:
             raise CaseFailed("unknown cancellation changed the active removal")
         mutation(source, "cancelling", identity, cancel=True)
-    require_error(removal.result(timeout=CLEANUP_TIMEOUT), 409, ["TierMutationCancelled"], "cancelled remove")
+    tier_error(removal.result(timeout=CLEANUP_TIMEOUT), 409, "TierMutationCancelled", "cancelled remove")
     mutation(source, "cancelled", identity)
     print("TIER-118: original removal cancelled, checking cleanup and stale cancellation", flush=True)
     return identity
@@ -329,13 +451,13 @@ def replay_cancel(source, paths, executor, previous):
             raise CaseFailed("stale cancellation changed the active removal")
     require_status(removal.result(timeout=CLEANUP_TIMEOUT), 200, "retry after cancellation")
     mutation(source, "committed", current)
-    require_error(source.request("DELETE", MUTATIONS + current, timeout=2), 409,
-                  ["TierMutationNotCancelable"], "cancel after commit")
+    tier_error(source.request("POST", MUTATIONS + current + ":cancel", timeout=2), 409,
+                  "TierMutationNotCancelable", "cancel after commit")
 
 
 def check_aborted(source, target, buckets, original_tiers):
-    require_error(source.request("GET", TIER + "/COLD/mutation", timeout=2), 404,
-                  ["TierMutationNotFound"], "active mutation after cleanup")
+    tier_error(source.request("GET", TIER + "/COLD/latestMutation", timeout=2), 404,
+                  "TierMutationNotFound", "active mutation after cleanup")
     if check_tiers(source, True) != original_tiers:
         raise CaseFailed("tier configuration changed after aborted removal")
     check_controls(source, buckets)
@@ -348,11 +470,10 @@ def run(binary, root, target_host, case_id="TIER-116"):
     target_keys = (secrets.token_hex(10), secrets.token_hex(24))
     with ThreadPoolExecutor(max_workers=1) as executor, server(binary, root / "target", target_keys, host=target_host) as target:
         require_status(target.request("PUT", "/cold-bucket"), 200, "create remote bucket")
-        config = json.dumps({"type": "rustfs", "rustfs": {
-            "name": "COLD", "endpoint": target.endpoint, "bucket": "cold-bucket", "prefix": "archive/",
-            "accessKey": target.access_key, "secretKey": target.secret_key, "region": "us-east-1",
-            "storageClass": "",
-        }}).encode()
+        config = json.dumps({
+            "source": {"provider": "rustfs", "endpoint": target.endpoint, "bucket": "cold-bucket", "prefix": "archive/"},
+            "credentials": {"accessKey": target.access_key, "secretKey": target.secret_key},
+        }).encode()
         bucket_count = BUCKETS if case_id == "TIER-116" else 3
         buckets = [f"proof-{i:04d}" for i in range(bucket_count)]
         # Give the server time to return an admission conflict before either
@@ -363,7 +484,7 @@ def run(binary, root, target_host, case_id="TIER-116"):
             hooks["barrier_dir"] = root / "proof-barrier"
             hooks["barrier_dir"].mkdir()
         with server(binary, source_dir, source_keys, target, **source_options, **hooks) as source:
-            require_status(source.request("PUT", TIER, body=config), 200, "add COLD")
+            require_status(source.request("POST", TIER, body=config), 200, "add COLD")
             original_tiers = check_tiers(source, True)
             check_empty(target)
             for bucket in buckets:

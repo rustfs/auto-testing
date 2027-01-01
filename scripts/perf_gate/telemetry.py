@@ -377,7 +377,7 @@ def compute_net_dev_delta(
 
 
 def parse_scanner_status(payload: Mapping[str, Any]) -> dict[str, Any]:
-    """Normalize /rustfs/admin/v3/scanner/status into cycle, source, pacing, and disk-budget views."""
+    """Normalize /rustfs/admin/v5/scanner?view=DETAIL into cycle, source, pacing, and disk-budget views."""
 
     cycle_work = payload.get("cycle_work") or payload.get("cycleWork") or {}
     raw_sources = (
@@ -514,7 +514,7 @@ def parse_scanner_status(payload: Mapping[str, Any]) -> dict[str, Any]:
 
 
 def parse_datausageinfo(payload: Mapping[str, Any]) -> dict[str, Any]:
-    """Normalize /rustfs/admin/v3/datausageinfo for telemetry and soak certification checks."""
+    """Normalize /rustfs/admin/v5/dataUsage?view=DETAIL for telemetry and soak certification checks."""
 
     raw_buckets = payload.get("buckets_usage") or {}
     buckets: dict[str, dict[str, Any]] = {}

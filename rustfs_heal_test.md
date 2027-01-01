@@ -19,11 +19,8 @@ All status checks talk to the RustFS admin API directly (SigV4-signed,
    - keep writing until both surviving nodes reach `WARP_STOP_AT_GB`
      (default 40 GiB), then stop warp.
 4. Restarts the outage node.
-5. Starts cluster heal: `POST /rustfs/admin/v3/heal/` with body
-   `{"recursive":true}` (retried, returns a `clientToken`).
-6. Monitors the heal task via `POST /rustfs/admin/v3/heal/?clientToken=<token>`
-   until the server verdict is a terminal success (`finished`/`completed`) with
-   `objects_failed == 0`.
+5. Starts a recursive V5 Heal job and saves its UUID in the fixture directory.
+6. Reads that job through the management listener. Success requires `SUCCEEDED`, complete execution and coverage, and zero failed objects.
 7. Result analysis: heal stats (scanned/healed/failed), an **S3 read-back
    verification** of the written objects (list the test bucket and GET a
    sample — every read must succeed), per-node disk usage (observability),
@@ -54,7 +51,8 @@ Same repository secrets/variables as the pool expansion workflow:
 | ------ | --------------------- | ---------------------------------------------- |
 | Secret | `RUSTFS_ACCESS_KEY`   | RustFS access key (default `rustfs@test`)      |
 | Secret | `RUSTFS_SECRET_KEY`   | RustFS secret key (default `rustfs@test`)      |
-| Var    | `RUSTFS_API_ENDPOINT` | Admin API endpoint, e.g. `http://127.0.0.1:9000` (`RUSTFS_RC_ENDPOINT` fallback) |
+| Var    | `RUSTFS_API_ENDPOINT` | S3 endpoint, e.g. `http://127.0.0.1:9000` (`RUSTFS_RC_ENDPOINT` fallback) |
+| Var    | `RUSTFS_ADMIN_ENDPOINT` | V5 management endpoint, e.g. `http://127.0.0.1:9001` |
 | Var    | `RUSTFS_NODES`        | `vm000 vm001 vm002 vm003`                      |
 | Var    | `RUSTFS_SSH_USER`     | `azureuser`                                    |
 | Var    | `RUSTFS_NIGHTLY_PACKAGE_URL` | Default nightly deb URL (defaults to the R2 `latest` alias) |
@@ -77,7 +75,8 @@ Same repository secrets/variables as the pool expansion workflow:
 ```bash
 ./rustfs_heal_test.sh --all -y \
   --package-url https://dl.rustfs.com/artifacts/rustfs/packages/nightly/rustfs-nightly-latest.deb \
-  --endpoint http://127.0.0.1:9000
+  --endpoint http://127.0.0.1:9000 \
+  --admin-endpoint http://127.0.0.1:9001
 
 ./rustfs_heal_test.sh --steps 5,6,7 --mrf-fixture-dir /path/from/step3
 ./rustfs_heal_test.sh --reset -y
@@ -88,14 +87,7 @@ Same repository secrets/variables as the pool expansion workflow:
 - Nightly builds gate pool/rebalance activation on a live fleet capability
   proof (rustfs/backlog#2031); the script retries heal/rebalance starts and
   prints a hint when the signature appears.
-- The cluster-level `GET /rustfs/admin/v3/background-heal/status` aggregator
-  returns 501 in the single-pool 3x4 topology (no notification system), so the
-  script monitors the started heal task via its `clientToken` instead.
-- The heal task may report `progress: null` while running; the script logs
-  this as evidence (rustfs/backlog#2035) rather than coercing it to zero, and
-  reads the canonical camelCase progress fields
-  (`objectsScanned`/`objectsHealed`/`objectsFailed`/`progressPercentage`) with
-  a snake_case fallback.
+- For status and analysis reruns, pass the original V5 job UUID to `--heal-token` and reuse the same fixture directory. The script checks the returned job name and reads the job's own progress. Missing counts stay unknown.
 - The server-side per-task heal timeout defaults to 5 minutes; the script
   writes `RUSTFS_HEAL_TASK_TIMEOUT_SECS=21600` (6h) into the node config so a
   multi-tens-of-GiB heal can finish. The background scanner is disabled

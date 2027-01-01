@@ -30,12 +30,16 @@ from scripts import s3_compat_regressions as mod
 class _MockS3State:
     def __init__(self, defect: str | None = None) -> None:
         self.defect = defect
+        self.strict = False
         self.lock = threading.Lock()
         self.buckets: dict[str, dict] = {}
         # objects[bucket][key] = list of dicts (newest last)
         self.objects: dict[str, dict[str, list[dict]]] = {}
         self.uploads: dict[str, dict[str, dict]] = {}
         self.counter = 0
+        self.publish_started = threading.Event()
+        self.publish_finished = threading.Event()
+        self.first_list_during_put = None
 
     def next_id(self, prefix: str) -> str:
         self.counter += 1
@@ -106,19 +110,127 @@ def _make_handler(state: _MockS3State):
                 return False
             return True
 
+        def do_OPTIONS(self):
+            bucket, key, _, _ = self._parse()
+            if key != "cors.txt" or not state.buckets.get(bucket, {}).get("cors_put_wildcard"):
+                self._send(400)
+                return
+            origin = "https://app.example.com"
+            origins = self.headers.get_all("Origin", [])
+            methods = self.headers.get_all("Access-Control-Request-Method", [])
+            fields = self.headers.get_all("Access-Control-Request-Headers", [])
+            if not origins or not methods:
+                if state.defect == "cors_empty_error" and not origins and not methods:
+                    self._send(400)
+                    return
+                code = "BadRequest"
+                if state.defect == "cors_missing_method_code" and origins:
+                    code = "AccessForbidden"
+                request_id = "req-2" if state.defect == "cors_missing_origin_id" and methods else "req-1"
+                body = f"<Error><Code>{code}</Code><RequestId>{request_id}</RequestId></Error>".encode()
+                self._send(400, body, {"x-amz-request-id": "req-1"})
+                return
+            if origins == [origin, origin]:
+                allowed = state.defect == "cors_allow_duplicate_origin"
+            elif origins == [origin + " " + origin]:
+                allowed = state.defect == "cors_allow_bad_origin"
+            elif methods == ["PUT", "PUT"]:
+                allowed = state.defect == "cors_allow_duplicate_method"
+            elif origins != [origin] or methods != ["PUT"]:
+                self._send(400)
+                return
+            elif fields == [""]:
+                allowed = state.defect != "cors_reject_blank"
+            elif fields == ["X-Amz-Acl", "x-amz-meta-a"]:
+                allowed = state.defect == "cors_allow_repeated"
+            elif fields == ["X-Amz-Acl, x-other"]:
+                allowed = state.defect == "cors_allow_mixed"
+            elif fields == ["X-Amz-Acl, x-amz-meta-a"]:
+                allowed = state.defect != "cors_reject_wildcard"
+            else:
+                self._send(400)
+                return
+            if allowed:
+                echo = fields[0].lower() if state.defect == "cors_lowercase_echo" else fields[0]
+                headers = {"Access-Control-Allow-Headers": echo} if echo or state.defect == "cors_echo_blank" else {}
+                if state.defect != "cors_missing_grant":
+                    headers["Access-Control-Allow-Origin"] = origin
+                self._send(200, headers=headers)
+                return
+            headers = {"x-amz-request-id": "req-1"}
+            if state.defect == "cors_echo_denied":
+                headers["Access-Control-Allow-Headers"] = fields[0]
+            if state.defect == "cors_grant_denied":
+                headers["Access-Control-Allow-Origin"] = origin
+            if state.defect == "cors_missing_id":
+                del headers["x-amz-request-id"]
+            code = "AccessDenied" if state.defect == "cors_wrong_code" else "AccessForbidden"
+            request_id = "req-2" if state.defect == "cors_wrong_id" else "req-1"
+            body = f"<Error><Code>{code}</Code><RequestId>{request_id}</RequestId></Error>".encode()
+            self._send(403, b"<Error>" if state.defect == "cors_malformed_xml" else body, headers)
+
         def do_PUT(self):
             if not self._check_amz_date():
                 return
             bucket, key, q, _ = self._parse()
+            if key == "publish/0000.db":
+                state.publish_started.set()
             body = self._read_body()
+            if key == "publish/0000.db":
+                state.publish_finished.set()
             with state.lock:
+                credential = q.get("X-Amz-Credential", self.headers.get("Authorization", ""))
+                if "/rustfs-local/s3/aws4_request" in credential and state.defect == "reject_custom_region":
+                    self._xml_err(400, "AuthorizationHeaderMalformed")
+                    return
+                if "//s3/aws4_request" in credential:
+                    mode = "query" if "X-Amz-Credential" in q else "header"
+                    if state.defect == f"reject_legacy_{mode}":
+                        self._xml_err(400, "InvalidRequest")
+                        return
+                if len(self.headers.get("x-amz-content-sha256", "")) == 44:
+                    if state.defect == "reject_legacy_digest":
+                        self._xml_err(400, "InvalidRequest")
+                        return
+                    if state.defect == "discard_legacy_write":
+                        self._send(200)
+                        return
+                if ("//" in key or (state.strict and key.startswith("/"))) and state.defect != "folded_path":
+                    self._xml_err(400, "InvalidArgument")
+                    return
+                if state.defect == "alias_literal_percent":
+                    key = urllib.parse.unquote(key)
+                if state.strict:
+                    if "//s3/aws4_request" in credential and state.defect != "empty_region":
+                        code = "AuthorizationQueryParametersError" if "X-Amz-Credential" in q else "AuthorizationHeaderMalformed"
+                        self._xml_err(400, code)
+                        return
+                    if len(q.get("X-Amz-Content-Sha256", "")) == 44 and state.defect != "base64_query":
+                        self._xml_err(400, "InvalidRequest")
+                        return
+                    if len(self.headers.get("x-amz-content-sha256", "")) == 44 and state.defect != "base64_payload":
+                        self._xml_err(400, "InvalidRequest")
+                        return
+                    if "x-id" in q and ("tagging" in q or self.path.count("x-id=") > 1) and state.defect != "x_id":
+                        self._xml_err(400, "InvalidRequest")
+                        return
+                if bucket == "iceberg" and key.startswith("v1/buckets/"):
+                    self._send(200)
+                    return
                 # Bucket-level operations
                 if not key:
                     if "versioning" in q:
+                        if self.headers.get("Content-MD5") != base64.b64encode(hashlib.md5(body).digest()).decode("ascii"):
+                            self._xml_err(400, "BadDigest")
+                            return
                         state.buckets[bucket]["versioning"] = True
                         self._send(200)
                         return
                     if "cors" in q:
+                        state.buckets[bucket]["cors_put_wildcard"] = any(
+                            rule.findtext("{*}AllowedMethod") == "PUT" and rule.findtext("{*}AllowedHeader") == "x-amz-*"
+                            for rule in ET.fromstring(body).findall("{*}CORSRule")
+                        )
                         state.buckets[bucket]["cors"] = True
                         state.buckets[bucket]["cors_origins"] = {"https://app.example.com"}
                         self._send(200)
@@ -166,6 +278,9 @@ def _make_handler(state: _MockS3State):
                 if bucket not in state.buckets:
                     self._xml_err(404, "NoSuchBucket")
                     return
+                if state.defect == "table_list_put_failure" and key.endswith("/part-00001"):
+                    self._xml_err(500, "InternalError")
+                    return
 
                 copy_src = self.headers.get("x-amz-copy-source")
 
@@ -191,6 +306,9 @@ def _make_handler(state: _MockS3State):
                         self._xml_err(412, "PreconditionFailed")
                         return
                     src_b, src_k = copy_src.lstrip("/").split("/", 1)
+                    src_k = urllib.parse.unquote(src_k)
+                    if state.defect == "double_decode_copy":
+                        src_k = urllib.parse.unquote(src_k)
                     src_hist = state.objects.get(src_b, {}).get(src_k, [])
                     if not src_hist:
                         self._xml_err(404, "NoSuchKey")
@@ -233,6 +351,11 @@ def _make_handler(state: _MockS3State):
             bucket, key, q, _ = self._parse()
             body = self._read_body()
             with state.lock:
+                if state.strict and "delete" in q and b"<Key>/a/b</Key>" in body:
+                    if state.defect == "delete_alias":
+                        state.objects[bucket].pop("a/b", None)
+                    self._xml_err(400, "InvalidArgument")
+                    return
                 # DeleteObjects
                 if not key and "delete" in q:
                     root = ET.fromstring(body)
@@ -277,6 +400,10 @@ def _make_handler(state: _MockS3State):
                 # POST Object multipart form upload (#9259)
                 if not key and "multipart/form-data" in (self.headers.get("Content-Type") or ""):
                     text = body.decode("utf-8", errors="replace")
+                    if "//s3/aws4_request" in text:
+                        if state.defect == "reject_legacy_form" or (state.strict and state.defect != "accept_empty_form"):
+                            self._xml_err(400, "AuthorizationHeaderMalformed")
+                            return
                     key_name = "post space/file.txt"
                     if "name=\"key\"\r\n\r\n" in text:
                         key_name = text.split("name=\"key\"\r\n\r\n", 1)[1].split("\r\n", 1)[0]
@@ -284,11 +411,39 @@ def _make_handler(state: _MockS3State):
                     host = self.headers.get("Host", "127.0.0.1")
                     loc = f"http://{host}/{bucket}/{encoded_key}"
                     resp_xml = f"<PostResponse><Location>{loc}</Location><Bucket>{bucket}</Bucket><Key>{key_name}</Key></PostResponse>".encode()
-                    self._send(201, resp_xml, {"Location": loc, "Content-Type": "application/xml"})
+                    file_part = body.split(b'name="file"; filename="file.txt"', 1)[1]
+                    payload = file_part.split(b"\r\n\r\n", 1)[1].rsplit(b"\r\n--", 1)[0]
+                    etag = f'"{hashlib.md5(payload).hexdigest()}"'
+                    vid = state.next_id("v") if state.buckets[bucket]["versioning"] else "null"
+                    if not payload and state.defect == "post_empty_reuses_version":
+                        vid = state.objects[bucket][key_name][-1]["version_id"]
+                    if not payload and state.defect == "post_empty_keeps_old_bytes":
+                        payload = state.objects[bucket][key_name][-1]["body"]
+                    if state.defect == "post_null_version":
+                        vid = "null"
+                    if state.defect == "post_wrong_payload":
+                        payload = b"other"
+                    state.objects[bucket].setdefault(key_name, []).append({
+                        "body": payload, "etag": etag, "version_id": vid, "delete_marker": False,
+                        "meta": {}, "expires": None, "tag_count": 0, "mpu": False,
+                    })
+                    headers = {"Location": loc, "Content-Type": "application/xml", "ETag": etag, "x-amz-version-id": vid}
+                    if state.defect == "post_missing_etag":
+                        del headers["ETag"]
+                    elif state.defect == "post_wrong_etag":
+                        headers["ETag"] = '"other"'
+                    elif state.defect == "post_missing_version":
+                        del headers["x-amz-version-id"]
+                    elif state.defect == "post_wrong_version":
+                        headers["x-amz-version-id"] = "other"
+                    self._send(201, resp_xml, headers)
                     return
 
                 # CreateMultipartUpload
                 if "uploads" in q:
+                    if state.defect == "table_list_upload_failure" and key.endswith("/part-00001"):
+                        self._xml_err(500, "InternalError")
+                        return
                     uid = state.next_id("upload")
                     state.uploads.setdefault(bucket, {})[uid] = {
                         "key": key,
@@ -333,6 +488,8 @@ def _make_handler(state: _MockS3State):
                     sorted_parts = sorted(up["parts"].items())
                     combined = b"".join(item[1][0] for item in sorted_parts)
                     part_bodies = [item[1][0] for item in sorted_parts]
+                    part_numbers = [pnum for pnum, _ in sorted_parts]
+                    part_etags = [item[1] for _, item in sorted_parts]
                     part_checksums = {pnum: item[2] for pnum, item in sorted_parts if item[2] is not None}
                     etag = f'"{hashlib.md5(combined).hexdigest()}-{len(up["parts"])}"'
                     vid = state.next_id("v") if state.buckets[bucket]["versioning"] else "null"
@@ -345,9 +502,12 @@ def _make_handler(state: _MockS3State):
                         "expires": None,
                         "tag_count": 0,
                         "mpu": True,
+                        "upload_id": uid,
                         "ssec_md5": up.get("ssec_md5"),
                         "checksum_alg": up.get("checksum_alg"),
                         "part_bodies": part_bodies,
+                        "part_numbers": part_numbers,
+                        "part_etags": part_etags,
                         "part_checksums": part_checksums,
                     }
                     if state.buckets[bucket]["versioning"]:
@@ -429,6 +589,11 @@ def _make_handler(state: _MockS3State):
                 return
             bucket, key, q, _ = self._parse()
             with state.lock:
+                if "//" in key:
+                    if state.defect != "folded_get":
+                        self._xml_err(400, "InvalidArgument")
+                        return
+                    key = key.replace("//", "/")
                 # Bucket listings
                 if not key:
                     if bucket == "health" and state.defect == "health_bucket_hijacked":
@@ -439,11 +604,39 @@ def _make_handler(state: _MockS3State):
                         return
                     if "uploads" in q:
                         enc = q.get("encoding-type", "")
-                        parts = ["<ListMultipartUploadsResult>"]
-                        if enc == "url":
-                            parts.append("<EncodingType>url</EncodingType>")
+                        prefix = q.get("prefix", "")
+                        delimiter = q.get("delimiter", "")
+                        common: set[str] = set()
+                        rows: list[tuple[str, str]] = []
                         for uid, up in state.uploads.get(bucket, {}).items():
                             k = up["key"]
+                            if prefix and not k.startswith(prefix):
+                                continue
+                            if delimiter:
+                                didx = k.find(delimiter, len(prefix))
+                                if didx != -1:
+                                    common.add(k[: didx + len(delimiter)])
+                                    continue
+                            rows.append((k, uid))
+                        if (
+                            state.defect == "table_list_prefix_truncated_uploads"
+                            and prefix == "warehouse/iceberg/"
+                            and delimiter == "/"
+                            and common
+                        ):
+                            common = {sorted(common)[0]}
+                            truncated = True
+                        else:
+                            truncated = False
+                        parts = [
+                            "<ListMultipartUploadsResult>",
+                            f"<IsTruncated>{'true' if truncated else 'false'}</IsTruncated>",
+                        ]
+                        if enc == "url":
+                            parts.append("<EncodingType>url</EncodingType>")
+                        for cp in sorted(common):
+                            parts.append(f"<CommonPrefixes><Prefix>{cp}</Prefix></CommonPrefixes>")
+                        for k, uid in rows:
                             if enc == "url" and state.defect != "list_uploads_unencoded":
                                 k = urllib.parse.quote(k, safe="/")
                             parts.append(f"<Upload><Key>{k}</Key><UploadId>{uid}</UploadId></Upload>")
@@ -455,17 +648,32 @@ def _make_handler(state: _MockS3State):
                             self._xml_err(503, "SlowDownRead")
                             return
                         prefix = q.get("prefix", "")
+                        delimiter = q.get("delimiter", "")
                         max_keys = int(q.get("max-keys", "1000"))
                         entries = []
+                        common: set[str] = set()
                         for k, hist in sorted(state.objects[bucket].items()):
                             if prefix and not k.startswith(prefix):
                                 continue
+                            if delimiter:
+                                didx = k.find(delimiter, len(prefix))
+                                if didx != -1:
+                                    common.add(k[: didx + len(delimiter)])
+                                    continue
                             for rec in hist:
                                 entries.append((k, rec))
                         truncated = len(entries) > max_keys
+                        if (
+                            state.defect == "table_list_prefix_truncated_versions"
+                            and prefix == "warehouse/iceberg/"
+                            and delimiter == "/"
+                            and common
+                        ):
+                            common = {sorted(common)[0]}
+                            truncated = True
                         shown = entries[:max_keys]
                         parts = ["<ListVersionsResult>", f"<IsTruncated>{'true' if truncated else 'false'}</IsTruncated>"]
-                        if truncated:
+                        if truncated and shown:
                             parts.append(f"<NextKeyMarker>{shown[-1][0]}</NextKeyMarker>")
                         for k, rec in shown:
                             if rec.get("delete_marker"):
@@ -473,6 +681,8 @@ def _make_handler(state: _MockS3State):
                             else:
                                 etag = "" if (rec["mpu"] and state.defect == "empty_mpu_version_etag") else rec["etag"]
                                 parts.append(f"<Version><Key>{k}</Key><VersionId>{rec['version_id']}</VersionId><ETag>{etag}</ETag></Version>")
+                        for cp in sorted(common):
+                            parts.append(f"<CommonPrefixes><Prefix>{cp}</Prefix></CommonPrefixes>")
                         parts.append("</ListVersionsResult>")
                         self._send(200, "".join(parts).encode(), {"Content-Type": "application/xml"})
                         return
@@ -558,10 +768,33 @@ def _make_handler(state: _MockS3State):
 
                     page = ordered[:max_keys]
                     truncated = len(ordered) > max_keys
+                    if (
+                        state.defect == "table_list_prefix_truncated_objects"
+                        and prefix == "warehouse/iceberg/"
+                        and delimiter == "/"
+                    ):
+                        page = [entry for entry in ordered if entry[1] == "prefix"][:1]
+                        truncated = True
                     parts = [
                         "<ListBucketResult>",
                         f"<IsTruncated>{'true' if truncated else 'false'}</IsTruncated>",
                     ]
+                    if q.get("encoding-type") == "url":
+                        version = "v2" if is_v2 else "v1"
+                        if state.defect != f"{version}_missing_encoding":
+                            parts.append("<EncodingType>url</EncodingType>")
+                        if is_v2:
+                            echoes = (("Prefix", prefix), ("Delimiter", delimiter), ("StartAfter", start_after))
+                        else:
+                            echoes = (("Marker", marker), ("Delimiter", delimiter))
+                        for tag, value in echoes:
+                            if tag in ("StartAfter", "Marker") and state.defect == f"{version}_missing_echo":
+                                continue
+                            if state.defect != f"{version}_raw_{tag}":
+                                value = urllib.parse.quote(value, safe="/")
+                            if state.defect == f"{version}_twice_encoded":
+                                value = urllib.parse.quote(value, safe="/")
+                            parts.append(f"<{tag}>{xml_escape(value)}</{tag}>")
                     if truncated and page:
                         next_tok = page[-1][0]
                         if state.defect == "zero_byte_prefix_loop" and is_v2:
@@ -577,8 +810,106 @@ def _make_handler(state: _MockS3State):
                                 parts.append(f"<CommonPrefixes><Prefix>{name}</Prefix></CommonPrefixes>")
                         else:
                             parts.append(f"<Contents><Key>{name}</Key><ETag>{state.objects[bucket][name][-1]['etag']}</ETag></Contents>")
+                    if is_v2 and prefix == "publish/" and state.first_list_during_put is None:
+                        state.first_list_during_put = state.publish_started.wait(5) and not state.publish_finished.is_set()
+                    if state.defect == "concurrent_slash_alias" and is_v2 and prefix == "publish/":
+                        parts.append("<Contents><Key>publish/0000.db/</Key></Contents>")
                     parts.append("</ListBucketResult>")
                     self._send(200, "".join(parts).encode(), {"Content-Type": "application/xml"})
+                    return
+
+                if "attributes" in q:
+                    record = state.objects[bucket][key][-1]
+                    count = len(record["part_numbers"])
+                    if state.defect == "attribute_page_count":
+                        count = 1
+                    extra = ""
+                    if state.defect == "attribute_page_fields" and self.headers.get("x-amz-max-parts"):
+                        extra = "<MaxParts>1</MaxParts><IsTruncated>false</IsTruncated>"
+                    xml = (
+                        "<GetObjectAttributesOutput><ObjectParts>"
+                        f"<PartsCount>{count}</PartsCount>{extra}"
+                        "</ObjectParts></GetObjectAttributesOutput>"
+                    )
+                    self._send(200, xml.encode(), {"Content-Type": "application/xml"})
+                    return
+
+                # GetPart: GET object?part&partNumber=N&uploadId=X
+                if "part" in q and "partNumber" in q and "uploadId" in q:
+                    uid = q["uploadId"]
+                    try:
+                        pnum = int(q["partNumber"])
+                    except ValueError:
+                        self._xml_err(400, "InvalidArgument", "PartNumber")
+                        return
+                    if pnum < 1 or pnum > 10000:
+                        self._xml_err(400, "InvalidArgument", "PartNumber")
+                        return
+                    up = state.uploads.get(bucket, {}).get(uid)
+                    part_status = None
+                    body = b""
+                    etag = ""
+                    if up is not None and up["key"] == key:
+                        if pnum not in up["parts"]:
+                            if state.defect == "get_part_missing_part_200":
+                                self._send(200, b"", {})
+                                return
+                            self._xml_err(404, "NoSuchPart", "The specified part does not exist.")
+                            return
+                        body, etag, _ = up["parts"][pnum]
+                        part_status = "COMPLETED" if state.defect == "get_part_wrong_status" else "IN_PROGRESS"
+                        if state.defect == "get_part_active_wrong_bytes":
+                            body = (body[:-1] + bytes([body[-1] ^ 0xFF])) if body else b"wrong"
+                    else:
+                        hist = state.objects.get(bucket, {}).get(key, [])
+                        rec = next(
+                            (
+                                item
+                                for item in reversed(hist)
+                                if not item.get("delete_marker")
+                                and item.get("upload_id") == uid
+                                and item.get("part_numbers")
+                            ),
+                            None,
+                        )
+                        if rec is None:
+                            self._xml_err(
+                                404,
+                                "NoSuchUpload",
+                                "The specified upload does not exist. The upload ID may be invalid, or the upload may have been aborted or deleted.",
+                            )
+                            return
+                        if pnum not in rec["part_numbers"]:
+                            self._xml_err(404, "NoSuchPart", "The specified part does not exist.")
+                            return
+                        index = rec["part_numbers"].index(pnum)
+                        body = rec["part_bodies"][index]
+                        etag = rec["part_etags"][index]
+                        part_status = "IN_PROGRESS" if state.defect == "get_part_wrong_status" else "COMPLETED"
+                    hdrs = {
+                        "ETag": etag,
+                        "Accept-Ranges": "bytes",
+                        "x-amz-multipart-upload-status": part_status,
+                        "x-amz-storage-class": "STANDARD",
+                    }
+                    if state.defect == "get_part_missing_status":
+                        hdrs.pop("x-amz-multipart-upload-status", None)
+                    status = 200
+                    rng_hdr = self.headers.get("Range")
+                    if rng_hdr and state.defect != "get_part_ignore_range":
+                        if state.defect == "get_part_wrong_range_status":
+                            self._send(200, body, hdrs)
+                            return
+                        total = len(body)
+                        span = parse_byte_range(rng_hdr, total)
+                        if span is None:
+                            self._xml_err(416, "InvalidRange", "The requested range is not satisfiable")
+                            return
+                        start, end = span
+                        body = body[start : end + 1]
+                        hdrs["Content-Range"] = f"bytes {start}-{end}/{total}"
+                        status = 206
+                    self._send(status, body, hdrs)
                     return
 
                 # ListParts
@@ -665,7 +996,7 @@ def _make_handler(state: _MockS3State):
                 elif not rec.get("ssec_md5") and has_ssec_hdrs and state.defect != "ssec_on_unencrypted_200":
                     self._xml_err(400, "InvalidRequest", "object is not encrypted with SSE-C")
                     return
-                hdrs = {"ETag": rec["etag"]}
+                hdrs = {"ETag": rec["etag"], "x-amz-version-id": rec["version_id"]}
                 hdrs.update(rec["meta"])
                 if state.defect == "drop_get_website_redirect":
                     hdrs.pop("x-amz-website-redirect-location", None)
@@ -689,15 +1020,20 @@ def _make_handler(state: _MockS3State):
                             hdrs[f"x-amz-checksum-{alg.lower()}"] = ck
                 rng_hdr = self.headers.get("Range")
                 if rng_hdr:
-                    if len(body) == 0 and state.defect == "zero_byte_suffix_range_200":
-                        self._send(200, body, hdrs)
-                        return
                     if rng_hdr.startswith("bytes="):
                         spec = rng_hdr[len("bytes=") :]
                         suffix = spec[1:] if spec.startswith("-") else None
                         if len(body) == 0 and suffix not in (None, "0") and state.defect == "empty_suffix_range_206":
                             hdrs["Content-Range"] = "bytes 0--1/0"
                             self._send(206, b"", hdrs)
+                            return
+                        if not body and suffix and suffix.isdigit() and int(suffix) > 0:
+                            if state.defect == "empty_suffix_range_416":
+                                self._xml_err(416, "InvalidRange")
+                            else:
+                                if state.defect == "empty_suffix_content_range":
+                                    hdrs["Content-Range"] = "bytes 0--1/0"
+                                self._send(200, b"", hdrs)
                             return
                         if suffix == "0" and state.defect == "zero_suffix_range_206":
                             hdrs["Content-Range"] = f"bytes {len(body)}-{len(body) - 1}/{len(body)}"
@@ -728,6 +1064,12 @@ def _make_handler(state: _MockS3State):
             bucket, key, q, _ = self._parse()
             with state.lock:
                 if not key:
+                    if (
+                        state.defect in ("table_list_put_failure", "table_list_upload_failure")
+                        and self.headers.get("x-minio-force-delete")
+                    ):
+                        self._xml_err(409, "BucketNotEmpty")
+                        return
                     state.buckets.pop(bucket, None)
                     state.objects.pop(bucket, None)
                     state.uploads.pop(bucket, None)
@@ -771,26 +1113,157 @@ class _QuietHTTPServer(ThreadingHTTPServer):
 
 
 class S3CompatRegressionsTest(unittest.TestCase):
-    def _run_with_stub(self, case_id: str, defect: str | None = None):
+    def _run_with_stub(self, case_id: str, defect: str | None = None, *, strict: bool = False, verify_rustfs_defaults: bool = True):
         state = _MockS3State(defect=defect)
+        state.strict = strict
         server = _QuietHTTPServer(("127.0.0.1", 0), _make_handler(state))
         thread = threading.Thread(target=server.serve_forever, daemon=True)
         thread.start()
         try:
             client = SigV4Client(f"http://127.0.0.1:{server.server_port}", "testak", "testsk")
-            ctx = mod.S3CompatContext(client=client, xl_meta_versions=6, xl_meta_header_bytes=128, mpu_part1_bytes=4096)
+            # The live table-list case uses the default 16,001 keys to pass the
+            # raw scan cap; the offline stub seeds a small set and injects the
+            # truncation defect in its pagination oracle.
+            ctx = mod.S3CompatContext(
+                client=client,
+                xl_meta_versions=6,
+                xl_meta_header_bytes=128,
+                mpu_part1_bytes=4096,
+                table_list_keys=3,
+                strict_checks=frozenset({"paths", "region", "payload-sha256"}) if strict else frozenset(),
+                verify_rustfs_defaults=verify_rustfs_defaults,
+            )
             _, fn = mod.CASES[case_id]
-            return fn(ctx)
+            result = fn(ctx)
+            if case_id == "S3C-1415":
+                self.assertTrue(state.first_list_during_put, "the first listing must overlap the first PUT body")
+            return result
         finally:
             server.shutdown()
             server.server_close()
             thread.join(timeout=2)
+
+    def test_compatibility_defaults(self):
+        for case, defect in [
+            ("S3C-1409", "reject_legacy_header"),
+            ("S3C-1409", "reject_legacy_query"),
+            ("S3C-1409", "reject_custom_region"),
+            ("S3C-1409", "reject_legacy_form"),
+            ("S3C-1411", "alias_literal_percent"),
+            ("S3C-1411", "folded_get"),
+            ("S3C-1411", "folded_path"),
+            ("S3C-1411", "double_decode_copy"),
+            ("S3C-1412", "reject_legacy_digest"),
+            ("S3C-1412", "discard_legacy_write"),
+        ]:
+            with self.subTest(case=case, defect=defect), self.assertRaises(mod.CaseFailed):
+                self._run_with_stub(case, defect)
+
+    def test_other_s3_endpoints_do_not_require_rustfs_defaults(self):
+        self._run_with_stub("S3C-1409", "reject_legacy_header", verify_rustfs_defaults=False)
+        self._run_with_stub("S3C-1411", "folded_path", verify_rustfs_defaults=False)
+        self._run_with_stub("S3C-1412", "reject_legacy_digest", verify_rustfs_defaults=False)
+
+    def test_strict_compatibility_checks(self):
+        for case, defects in [
+            ("S3C-1409", ["empty_region", "accept_empty_form", "reject_custom_region"]),
+            ("S3C-1411", ["folded_path", "folded_get", "x_id", "delete_alias", "double_decode_copy"]),
+            ("S3C-1412", ["base64_payload", "base64_query"]),
+        ]:
+            with self.subTest(case=case):
+                self._run_with_stub(case, strict=True)
+            for defect in defects:
+                with self.subTest(case=case, defect=defect), self.assertRaises(mod.CaseFailed):
+                    self._run_with_stub(case, defect, strict=True)
 
     def test_all_regression_cases_pass_against_compliant_stub(self):
         for cid in mod.CASES:
             with self.subTest(case=cid):
                 detail = self._run_with_stub(cid)
                 self.assertIsInstance(detail, dict)
+
+    def test_s3c_1415_lists_while_the_first_put_is_in_flight(self):
+        self._run_with_stub("S3C-1415")
+
+    def test_s3c_1415_matches_post_headers_to_the_stored_object(self):
+        for defect, field in [
+            ("post_wrong_payload", "payload"),
+            ("post_missing_etag", "ETag"),
+            ("post_wrong_etag", "ETag"),
+            ("post_missing_version", "version ID"),
+            ("post_null_version", "version ID"),
+            ("post_wrong_version", "version ID"),
+        ]:
+            with self.subTest(defect=defect), self.assertRaisesRegex(CaseFailed, f"POST Object {field}"):
+                self._run_with_stub("S3C-1415", defect=defect)
+
+    def test_s3c_1415_requires_url_encoded_v2_echoes(self):
+        for defect, field in [
+            ("v2_raw_Prefix", "Prefix"),
+            ("v2_raw_Delimiter", "Delimiter"),
+            ("v2_raw_StartAfter", "StartAfter"),
+            ("v2_twice_encoded", "Prefix"),
+            ("v2_missing_echo", "StartAfter"),
+            ("v2_missing_encoding", "EncodingType"),
+        ]:
+            with self.subTest(defect=defect), self.assertRaisesRegex(CaseFailed, f"ListObjectsV2 {field}"):
+                self._run_with_stub("S3C-1415", defect=defect)
+
+    def test_s3c_1415_requires_url_encoded_v1_echoes(self):
+        for defect, field in [
+            ("v1_raw_Marker", "Marker"),
+            ("v1_raw_Delimiter", "Delimiter"),
+            ("v1_twice_encoded", "Marker"),
+            ("v1_missing_echo", "Marker"),
+            ("v1_missing_encoding", "EncodingType"),
+        ]:
+            with self.subTest(defect=defect), self.assertRaisesRegex(CaseFailed, f"ListObjects {field}"):
+                self._run_with_stub("S3C-1415", defect=defect)
+
+    def test_s3c_1416_preflight_failures(self):
+        for defect, expected in [
+            ("cors_empty_error", "headerless preflight: invalid XML"),
+            ("cors_missing_method_code", "missing method preflight: expected BadRequest"),
+            ("cors_missing_origin_id", "missing origin preflight: missing or inconsistent request ID"),
+            ("cors_reject_wildcard", "wildcard preflight"),
+            ("cors_lowercase_echo", "preflight echo"),
+            ("cors_allow_mixed", "mixed preflight"),
+            ("cors_allow_repeated", "repeated preflight"),
+            ("cors_echo_denied", "denied preflight"),
+            ("cors_allow_duplicate_origin", "duplicate origin preflight"),
+            ("cors_allow_duplicate_method", "duplicate method preflight"),
+            ("cors_allow_bad_origin", "invalid origin preflight"),
+            ("cors_reject_blank", "blank preflight"),
+            ("cors_echo_blank", "preflight echo"),
+            ("cors_missing_grant", "preflight grant"),
+            ("cors_grant_denied", "denied preflight"),
+            ("cors_wrong_code", "AccessForbidden"),
+            ("cors_malformed_xml", "invalid XML"),
+            ("cors_wrong_id", "request ID"),
+            ("cors_missing_id", "request ID"),
+        ]:
+            with self.subTest(defect=defect), self.assertRaisesRegex(CaseFailed, expected):
+                self._run_with_stub("S3C-1416", defect=defect)
+
+    def test_s3c_1428_cleans_partial_seed_when_force_delete_is_refused(self):
+        for defect in ("table_list_put_failure", "table_list_upload_failure"):
+            with self.subTest(defect=defect):
+                state = _MockS3State(defect=defect)
+                server = _QuietHTTPServer(("127.0.0.1", 0), _make_handler(state))
+                thread = threading.Thread(target=server.serve_forever, daemon=True)
+                thread.start()
+                try:
+                    client = SigV4Client(f"http://127.0.0.1:{server.server_port}", "testak", "testsk")
+                    ctx = mod.S3CompatContext(client=client, table_list_keys=3)
+                    with self.assertRaises(CaseFailed):
+                        mod.case_s3c_1428(ctx)
+                    self.assertEqual(state.buckets, {})
+                    self.assertTrue(all(not entries for entries in state.objects.values()))
+                    self.assertTrue(all(not entries for entries in state.uploads.values()))
+                finally:
+                    server.shutdown()
+                    server.server_close()
+                    thread.join(timeout=2)
 
     def test_s3c_1426_passes_single_page_plain_listing(self):
         detail = self._run_with_stub("S3C-1426", defect="v1_plain_single_page")
@@ -862,6 +1335,7 @@ class S3CompatRegressionsTest(unittest.TestCase):
             ("S3C-1414", "no_listbucket_returns_404"),
             ("S3C-1415", "double_slash_prefix_400"),
             ("S3C-1415", "zero_byte_prefix_loop"),
+            ("S3C-1415", "concurrent_slash_alias"),
             ("S3C-1415", "list_parts_nonzero_empty_marker"),
             ("S3C-1415", "list_parts_wrong_page_marker"),
             ("S3C-1415", "list_parts_final_marker_is_count"),
@@ -869,6 +1343,8 @@ class S3CompatRegressionsTest(unittest.TestCase):
             ("S3C-1415", "list_parts_premature_end"),
             ("S3C-1415", "list_uploads_unencoded"),
             ("S3C-1415", "post_location_space"),
+            ("S3C-1415", "post_empty_keeps_old_bytes"),
+            ("S3C-1415", "post_empty_reuses_version"),
             ("S3C-1416", "cors_missing_vary_origin"),
             ("S3C-1416", "bad_date_returns_500"),
             ("S3C-1417", "missing_location_header"),
@@ -884,7 +1360,8 @@ class S3CompatRegressionsTest(unittest.TestCase):
             ("S3C-1426", "v1_rewrap_cache_marker"),
             ("S3C-1426", "v1_nested_fallback_cache_marker"),
             ("S3C-1426", "v1_loop_without_reaching_pg"),
-            ("S3C-1421", "zero_byte_suffix_range_200"),
+            ("S3C-1421", "empty_suffix_range_416"),
+            ("S3C-1421", "empty_suffix_content_range"),
             ("S3C-1422", "ssec_mpu_keyless_complete_200"),
             ("S3C-1422", "wrong_part_checksum"),
             ("S3C-1422", "omit_part1_checksum"),
@@ -893,6 +1370,17 @@ class S3CompatRegressionsTest(unittest.TestCase):
             ("S3C-1422", "ssec_keyless_get_200"),
             ("S3C-1423", "dup_delete_returns_error"),
             ("S3C-1424", "start_after_before_fold"),
+            ("S3C-1427", "attribute_page_count"),
+            ("S3C-1427", "attribute_page_fields"),
+            ("S3C-1427", "get_part_active_wrong_bytes"),
+            ("S3C-1427", "get_part_wrong_status"),
+            ("S3C-1427", "get_part_missing_status"),
+            ("S3C-1427", "get_part_missing_part_200"),
+            ("S3C-1427", "get_part_wrong_range_status"),
+            ("S3C-1427", "get_part_ignore_range"),
+            ("S3C-1428", "table_list_prefix_truncated_objects"),
+            ("S3C-1428", "table_list_prefix_truncated_versions"),
+            ("S3C-1428", "table_list_prefix_truncated_uploads"),
         ]
         for cid, defect in mutations:
             with self.subTest(case=cid, defect=defect):

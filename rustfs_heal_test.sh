@@ -12,8 +12,8 @@
 #      stop vm002 (simulated node outage), keep writing until the surviving
 #      nodes reach WARP_STOP_AT_GB
 #   4. Restart vm002 (the node that was offline while data was written)
-#   5. Start cluster heal (POST /rustfs/admin/v3/heal/ {"recursive":true})
-#   6. Monitor the heal task (POST /rustfs/admin/v3/heal/?clientToken=...)
+#   5. Start cluster heal (POST /rustfs/admin/v5/healJobs)
+#   6. Monitor the heal task (GET /rustfs/admin/v5/healJobs/{job})
 #      until the server verdict is a terminal success (finished, 0 failed),
 #      then verify the data is readable back from the cluster
 #   7. Result analysis: heal stats, per-node disk usage, success verdict
@@ -65,6 +65,7 @@ PACKAGE_SHA256="${PACKAGE_SHA256:-}"
 # Admin API endpoint and credentials (SigV4-signed requests, no rc needed).
 # RUSTFS_RC_ENDPOINT is honoured as a fallback for existing setups.
 API_ENDPOINT="${RUSTFS_API_ENDPOINT:-${RUSTFS_RC_ENDPOINT:-http://rustfs-node1:9000}}"
+ADMIN_ENDPOINT="${RUSTFS_ADMIN_ENDPOINT:-http://rustfs-node1:9001}"
 ACCESS_KEY="${RUSTFS_ACCESS_KEY:-rustfs@test}"
 SECRET_KEY="${RUSTFS_SECRET_KEY:-rustfs@test}"
 SIGV4_REGION="us-east-1"
@@ -292,7 +293,16 @@ admin_api() {
     return 0
   fi
 
-  host_port="${API_ENDPOINT#*://}"
+  local endpoint="$API_ENDPOINT" payload_hash
+  case "$path" in
+    /rustfs/admin/v5/*)
+      endpoint="$ADMIN_ENDPOINT"
+      [[ ${endpoint%/} != "${API_ENDPOINT%/}" ]] || die "set a dedicated --admin-endpoint"
+      ;;
+    /rustfs/admin/*|/minio/admin/*) die "only V5 management requests are supported" ;;
+  esac
+  payload_hash="$(sha256_hex "$body")"
+  host_port="${endpoint#*://}"
   host_port="${host_port%%/*}"
 
   amz_date="$(date -u +%Y%m%dT%H%M%SZ)"
@@ -300,7 +310,7 @@ admin_api() {
   query="$(canonical_query "${query}")"
 
   canonical_headers="host:${host_port}
-x-amz-content-sha256:UNSIGNED-PAYLOAD
+x-amz-content-sha256:${payload_hash}
 x-amz-date:${amz_date}
 "
   signed_headers="host;x-amz-content-sha256;x-amz-date"
@@ -309,7 +319,7 @@ ${path}
 ${query}
 ${canonical_headers}
 ${signed_headers}
-UNSIGNED-PAYLOAD"
+${payload_hash}"
 
   scope="${date_stamp}/${SIGV4_REGION}/${SIGV4_SERVICE}/aws4_request"
   string_to_sign="AWS4-HMAC-SHA256
@@ -324,7 +334,7 @@ $(sha256_hex "${canonical_request}")"
   signature="$(hmac_sha256_hex "${k_signing}" "${string_to_sign}")"
   auth="AWS4-HMAC-SHA256 Credential=${ACCESS_KEY}/${scope}, SignedHeaders=${signed_headers}, Signature=${signature}"
 
-  url="http://${host_port}${path}${query:+?${query}}"
+  url="${endpoint%/}${path}${query:+?${query}}"
   tmp="$(mktemp)"
   local curl_body=()
   if [ -n "${body}" ]; then
@@ -334,7 +344,7 @@ $(sha256_hex "${canonical_request}")"
   [ "${discard}" = "discard" ] && out_file="/dev/null"
   code="$(curl -sS --max-time "${API_REQUEST_TIMEOUT}" -o "${out_file}" -w '%{http_code}' \
     -H "Host: ${host_port}" \
-    -H "x-amz-content-sha256: UNSIGNED-PAYLOAD" \
+    -H "x-amz-content-sha256: ${payload_hash}" \
     -H "x-amz-date: ${amz_date}" \
     -H "Authorization: ${auth}" \
     "${curl_body[@]}" -X "${method}" "${url}")" || code="000"
@@ -486,6 +496,7 @@ RUSTFS_HEAL_AUTO_HEAL_ENABLE=${HEAL_AUTO_HEAL_ENABLE}
 RUSTFS_ADDRESS="${RUSTFS_ADDRESS}"
 RUSTFS_CONSOLE_ADDRESS="${RUSTFS_CONSOLE_ADDRESS}"
 RUSTFS_CONSOLE_ENABLE=${RUSTFS_CONSOLE_ENABLE}
+RUSTFS_ADMIN_LEGACY_ON_S3=false
 RUSTFS_OBS_LOGGER_LEVEL=${RUSTFS_OBS_LOGGER_LEVEL}
 RUSTFS_OBS_LOG_DIRECTORY="${RUSTFS_OBS_LOG_DIRECTORY}"
 EOF
@@ -622,11 +633,26 @@ node_used_gb() {
 # Read a heal-progress counter. The heal API serializes progress in camelCase
 # (objectsScanned / objectsHealed / objectsFailed / progressPercentage); keep a
 # snake_case fallback for older builds. Prints "null" when the field is absent.
-heal_progress_field() {
-  local body="$1" camel="$2" snake="$3"
-  printf '%s' "${body}" | jq -r --arg c "${camel}" --arg s "${snake}" '
-    (.progress // null) as $p
-    | if $p == null then "null" else (($p[$c] // $p[$s] // null) | if . == null then "null" else tostring end) end'
+validate_job_id() {
+  [[ $HEAL_CLIENT_TOKEN =~ ^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$ ]] \
+    || die "expected the V5 Heal job UUID from step 5 or --heal-token"
+}
+
+read_heal_progress() {
+  local values
+  values="$(jq -er --arg job "healJobs/$HEAL_CLIENT_TOKEN" '
+    def count: if . == null then "unknown" elif type == "string" and test("^(0|[1-9][0-9]*)$") then . else error("invalid count") end;
+    select(.name == $job) | .progress
+    | select(.state | IN("ACCEPTED","RUNNING","SUCCEEDED","PARTIAL","FAILED","CANCELLED"))
+    | [.state, (.objectsFailed|count), (.objectsHealed|count), (.completed|count),
+       (if (.total|count) != "unknown" and (.total|tonumber) > 0 and .completed != null then
+          ((.completed|tonumber)*100/(.total|tonumber)|floor) else "unknown" end)]
+    | @tsv' <<<"$1")" || die "malformed or mismatched V5 Heal job"
+  IFS=$'\t' read -r summary failed_n healed_n scanned_n pct_n <<<"$values"
+  if [[ $summary == SUCCEEDED ]]; then
+    [[ $failed_n == 0 ]] && jq -e '.progress.executionComplete == true and .progress.coverageComplete == true' <<<"$1" >/dev/null \
+      || die "heal failed: incomplete execution, coverage or failure count"
+  fi
 }
 
 # Sample data verification after heal: list the test bucket, HEAD + GET a sample
@@ -795,41 +821,41 @@ verify_data_readable() {
 
 # Verify the expected number of pools via the admin API (JSON + jq assertions).
 # Retries for ~60s: right after systemctl start reports active the S3 listener
-# and peer interconnect may need a few more seconds before pools/list answers
+# and peer interconnect may need a few more seconds before ListPools answers
 # 200 with all pools active (observed as HTTP 000 on a cold first start).
 verify_pools() {
   local expected="$1"
   local body code count nonactive
   local attempt=0 max_attempts="${RUSTFS_VERIFY_POOLS_ATTEMPTS:-48}"
-  log "verifying pools via admin API (expect at least ${expected} active): GET ${API_ENDPOINT}/rustfs/admin/v3/pools/list"
+  log "verifying pools via admin API (expect at least ${expected} active): GET ${ADMIN_ENDPOINT}/rustfs/admin/v5/pools?view=OPERATIONS"
   if [ "${DRY_RUN}" -eq 1 ]; then return 0; fi
   while :; do
     attempt=$((attempt + 1))
-    body="$(admin_api GET /rustfs/admin/v3/pools/list "")"
+    body="$(admin_api GET /rustfs/admin/v5/pools "view=OPERATIONS")"
     code="$(admin_api_code)"
     if [ "${code}" = "200" ]; then
-      if ! count="$(printf '%s' "${body}" | jq -e 'length' 2>/dev/null)"; then
-        printf '\033[1;31m[ERROR]\033[0m pools/list returned an unexpected (non-JSON) body:\n%s\n' "${body}" >&2
-        die "pools/list response could not be parsed as JSON"
+      if ! count="$(printf '%s' "${body}" | jq -e 'select((.nextPageToken // "") == "" and .decommissionStatus.state == "AVAILABLE") | .pools | arrays | length' 2>/dev/null)"; then
+        printf '\033[1;31m[ERROR]\033[0m ListPools returned incomplete or invalid pool evidence:\n%s\n' "${body}" >&2
+        die "ListPools requires a complete operations view"
       fi
-      nonactive="$(printf '%s' "${body}" | jq '[.[] | select(.status != "active")] | length')"
+      nonactive="$(printf '%s' "${body}" | jq '[.pools[] | select(.state != "CONFIGURED" or has("decommission"))] | length')"
       if [ "${count}" -ge "${expected}" ] && [ "${nonactive}" -eq 0 ]; then
         break
       fi
       printf '\033[1;33m[WARN]\033[0m pools not ready (attempt %s/%s): expected >=%s active pools, got %s (non-active: %s)\n' \
         "${attempt}" "${max_attempts}" "${expected}" "${count}" "${nonactive}" >&2
     else
-      printf '\033[1;33m[WARN]\033[0m pools/list not ready (attempt %s/%s): HTTP %s\n' "${attempt}" "${max_attempts}" "${code}" >&2
+      printf '\033[1;33m[WARN]\033[0m ListPools not ready (attempt %s/%s): HTTP %s\n' "${attempt}" "${max_attempts}" "${code}" >&2
     fi
     if [ "${attempt}" -ge "${max_attempts}" ]; then
-      printf '\033[1;31m[ERROR]\033[0m pools/list failed after %s attempts (last HTTP %s)\n' "${attempt}" "${code}" >&2
+      printf '\033[1;31m[ERROR]\033[0m ListPools failed after %s attempts (last HTTP %s)\n' "${attempt}" "${code}" >&2
       printf '%s\n' "${body}" >&2
-      die "pools/list failed"
+      die "ListPools failed"
     fi
     sleep 5
   done
   log "pools OK: ${count} pools, all active"
-  printf '%s' "${body}" | jq -r '.[] | "  pool id=\(.id) status=\(.status) decommission=\(.decommissionStatus) rebalance=\(.rebalanceStatus)"'
+  printf '%s' "${body}" | jq -r '.pools[] | "  pool \(.name) state=\(.state)"'
 }
 
 # Wait until an authenticated S3 request (signed ListBuckets) returns HTTP 200.
@@ -876,9 +902,9 @@ preflight() {
         || die "cannot SSH to ${node}"
       log "${node}: SSH OK"
     done
-    log "admin API connectivity: GET ${API_ENDPOINT}/rustfs/admin/v3/pools/list"
+    log "admin API connectivity: GET ${ADMIN_ENDPOINT}/rustfs/admin/v5/pools?view=OPERATIONS"
     local body code
-    body="$(admin_api GET /rustfs/admin/v3/pools/list "")"
+    body="$(admin_api GET /rustfs/admin/v5/pools "view=OPERATIONS")"
     code="$(admin_api_code)"
     if [ "${code}" != "200" ]; then
       # In the automated workflow the cluster is stopped before preflight
@@ -892,7 +918,7 @@ preflight() {
         printf '\033[1;31m[ERROR]\033[0m admin API check failed (HTTP %s) while ${RUSTFS_SERVICE} is active on %s\n' \
           "${code}" "${NODES[0]}" >&2
         printf '%s\n' "${body}" >&2
-        die "cannot reach the admin API at ${API_ENDPOINT} with the configured credentials"
+        die "cannot reach the admin API at ${ADMIN_ENDPOINT} with the configured credentials"
       fi
       printf '\033[1;33m[WARN]\033[0m admin API not reachable (HTTP %s) — ${RUSTFS_SERVICE} is not active on %s; the test will start the cluster and verify the API in step 3\n' \
         "${code}" "${NODES[0]}" >&2
@@ -1127,7 +1153,7 @@ mrf_write_degraded_fixture() (
 mrf_responsibility() {
   AWS_ACCESS_KEY_ID="$ACCESS_KEY" AWS_SECRET_ACCESS_KEY="$SECRET_KEY" AWS_SESSION_TOKEN= AWS_DEFAULT_REGION="$SIGV4_REGION" \
     python3 "$SCRIPT_DIR/scripts/heal_mrf_responsibility.py" "$1" \
-    --endpoint "${API_ENDPOINT%/}" --bucket "$MRF_BUCKET" --object "$MRF_OBJECT" \
+    --endpoint "${ADMIN_ENDPOINT%/}" --bucket "$MRF_BUCKET" --object "$MRF_OBJECT" \
     --expected-nodes "${#NODES[@]}" --timeout-seconds "$MRF_WAIT_SECONDS" \
     --identity-file "$MRF_FIXTURE_DIR/identity.json"
 }
@@ -1309,27 +1335,26 @@ step4_restart_node() {
 }
 
 step5_start_heal() {
-  log "step 5: start cluster heal (POST /rustfs/admin/v3/heal/ {\"recursive\":true,...})"
+  log "step 5: start cluster heal (POST /rustfs/admin/v5/healJobs)"
   confirm "About to start heal on the cluster. Continue?"
   if [ "${DRY_RUN}" -eq 1 ]; then
-    log "DRY-RUN: POST /rustfs/admin/v3/heal/ {\"recursive\":true,...}"
+    log "DRY-RUN: POST /rustfs/admin/v5/healJobs"
     return 0
   fi
+  local request_id
+  request_id="$(python3 -c 'import uuid; print(uuid.uuid4())')" || die "could not allocate a Heal request ID"
   local attempts="${HEAL_START_RETRIES}" delay="${HEAL_START_RETRY_DELAY}" attempt=1 body code
   while :; do
-    body="$(admin_api POST /rustfs/admin/v3/heal/ "" \
-      '{"recursive":true,"dryRun":false,"remove":false,"recreate":false,"scanMode":"normal","updateParity":false,"nolock":false}')"
+    body="$(admin_api POST /rustfs/admin/v5/healJobs "requestId=$request_id" \
+      '{"options":{"recursive":true,"dryRun":false,"remove":false,"recreate":false,"scanMode":"normal","updateParity":false,"nolock":false}}')"
     code="$(admin_api_code)"
     if [ "${code}" = "200" ]; then
-      if [ -n "${body}" ]; then
-        HEAL_CLIENT_TOKEN="$(printf '%s' "${body}" | jq -r '.clientToken // empty')"
-        if [[ -n $MRF_FIXTURE_DIR && -f $MRF_FIXTURE_DIR/written ]]; then
-          printf '%s\n' "$HEAL_CLIENT_TOKEN" >"$MRF_FIXTURE_DIR/heal-token"
-        fi
-        log "heal started: clientToken=${HEAL_CLIENT_TOKEN}"
-      else
-        log "heal start accepted (empty response)"
+      HEAL_CLIENT_TOKEN="$(printf '%s' "$body" | jq -er 'select(.progress.state=="ACCEPTED") | .name | select(startswith("healJobs/")) | ltrimstr("healJobs/")')" || die "invalid Heal job admission"
+      validate_job_id
+      if [[ -n $MRF_FIXTURE_DIR && -f $MRF_FIXTURE_DIR/written ]]; then
+        printf '%s\n' "$HEAL_CLIENT_TOKEN" >"$MRF_FIXTURE_DIR/heal-token"
       fi
+      log "accepted Heal job $HEAL_CLIENT_TOKEN"
       return 0
     fi
     if [ "${code}" = "400" ] || [ "${code}" = "403" ]; then
@@ -1352,45 +1377,29 @@ step6_monitor_heal() {
     log "DRY-RUN: waiting for heal to complete"
     return 0
   fi
-  if [ -z "${HEAL_CLIENT_TOKEN}" ]; then
-    die "no heal client token (run step 5 first, or pass --heal-token)"
-  fi
-  local waited=0 body code summary failed healed scanned pct prog_present
-  local failed_n healed_n scanned_n pct_n vm002_used warned501=0 pre_outage_used
+  validate_job_id
+  local waited=0 body code summary
+  local failed_n healed_n scanned_n pct_n vm002_used pre_outage_used
   pre_outage_used="$(node_used_gb "${NODES[${OUTAGE_NODE_INDEX}]}")"
   log "outage node usage before heal: ${pre_outage_used}GB"
   while [ "${waited}" -lt "${HEAL_TIMEOUT}" ]; do
-    body="$(admin_api POST /rustfs/admin/v3/heal/ "clientToken=${HEAL_CLIENT_TOKEN}" "")"
+    body="$(admin_api GET "/rustfs/admin/v5/healJobs/${HEAL_CLIENT_TOKEN}" "" "")"
     code="$(admin_api_code)"
     if [ "${code}" != "200" ]; then
-      if [ "${code}" = "501" ] && [ "${warned501}" -eq 0 ]; then
-        # background task status should work; keep polling if the cluster's
-        # background-heal aggregator is unavailable (501 on some topologies).
-        warn "heal task status returned HTTP 501 (${body}); retrying"
-        warned501=1
-      fi
+      case "$code" in
+        000|429|500|502|503|504) ;;
+        *) die "V5 Heal job lookup failed (HTTP $code)" ;;
+      esac
       sleep "${POLL_INTERVAL}"
       waited=$((waited + POLL_INTERVAL))
       continue
     fi
-    summary="$(printf '%s' "${body}" | jq -r '.summary // "running"')"
-    prog_present="$(printf '%s' "${body}" | jq -r '.progress != null')"
-    failed="$(heal_progress_field "${body}" objectsFailed objects_failed)"
-    healed="$(heal_progress_field "${body}" objectsHealed objects_healed)"
-    scanned="$(heal_progress_field "${body}" objectsScanned objects_scanned)"
-    pct="$(heal_progress_field "${body}" progressPercentage progress_percentage)"
-    failed_n="${failed}"; [ "${failed_n}" = "null" ] && failed_n=0
-    healed_n="${healed}"; [ "${healed_n}" = "null" ] && healed_n=0
-    scanned_n="${scanned}"; [ "${scanned_n}" = "null" ] && scanned_n=0
-    pct_n="${pct}"; [ "${pct_n}" = "null" ] && pct_n=0
+    read_heal_progress "$body"
     vm002_used="$(node_used_gb "${NODES[${OUTAGE_NODE_INDEX}]}")"
     log "heal: summary=${summary} scanned=${scanned_n} healed=${healed_n} failed=${failed_n} pct=${pct_n} ${NODES[${OUTAGE_NODE_INDEX}]}_used=${vm002_used}GB"
 
-    if [ "${prog_present}" = "false" ] && [ "${summary}" = "running" ]; then
-      warn "heal progress is null while the task is running (server-side reporting gap; see rustfs/backlog#2035)"
-    fi
 
-    if [ "${failed_n}" -gt 0 ] || printf '%s' "${summary}" | grep -qiE 'fail|error|stopped|cancel'; then
+    if [[ $failed_n != unknown && $failed_n != 0 || $summary == FAILED || $summary == CANCELLED || $summary == PARTIAL ]]; then
       printf '\033[1;31m[ERROR]\033[0m heal reported failed/stopped status (summary=%s, objects_failed=%s)\n' "${summary}" "${failed_n}" >&2
       printf '%s\n' "--- full heal status JSON ---" >&2
       printf '%s\n' "${body}" >&2
@@ -1402,15 +1411,13 @@ step6_monitor_heal() {
       if [ -n "${LOG_FILE}" ] && [ -d "$(dirname "${LOG_FILE}")" ]; then
         evdir="$(dirname "${LOG_FILE}")"
         printf '%s\n' "${body}" > "${evdir}/heal-failed-status.json" 2>/dev/null || true
-        printf '%s\n' "${body}" | jq -c '.items[]? | select(.type == "object")' \
-          > "${evdir}/heal-failed-objects.ndjson" 2>/dev/null || true
+        printf '%s\n' "${body}" | jq -c '.items[]?' \
+          > "${evdir}/heal-findings.ndjson" 2>/dev/null || true
       fi
       die "heal failed (summary=${summary}, objects_failed=${failed_n})"
     fi
 
-    # Success only for a real terminal summary; "running"/"notFound"/"" mean
-    # the task is still going (or lives on another node) — keep polling.
-    if printf '%s' "${summary}" | grep -qiE '^(finished|completed|success|done)$'; then
+    if [[ $summary == SUCCEEDED ]]; then
       log "heal done: summary=${summary} failed=0 (server verdict)"
       if [ "${vm002_used}" -le "${pre_outage_used}" ]; then
         die "heal finished but ${NODES[${OUTAGE_NODE_INDEX}]} usage did not grow (${pre_outage_used}GB -> ${vm002_used}GB); the repair did not land on its disks"
@@ -1437,23 +1444,14 @@ step7_analyze_results() {
     log "DRY-RUN: analyzing heal results"
     return 0
   fi
-  if [ -z "${HEAL_CLIENT_TOKEN}" ]; then
-    die "no heal client token (run step 5 first, or pass --heal-token)"
-  fi
-  local body summary failed healed scanned pct prog_present
+  validate_job_id
+  local body summary
   local failed_n healed_n scanned_n pct_n i used
-  body="$(admin_api POST /rustfs/admin/v3/heal/ "clientToken=${HEAL_CLIENT_TOKEN}" "")"
+  body="$(admin_api GET "/rustfs/admin/v5/healJobs/${HEAL_CLIENT_TOKEN}" "" "")"
   if [ "$(admin_api_code)" = "200" ]; then
-    summary="$(printf '%s' "${body}" | jq -r '.summary // "unknown"')"
-    prog_present="$(printf '%s' "${body}" | jq -r '.progress != null')"
-    failed="$(heal_progress_field "${body}" objectsFailed objects_failed)"
-    healed="$(heal_progress_field "${body}" objectsHealed objects_healed)"
-    scanned="$(heal_progress_field "${body}" objectsScanned objects_scanned)"
-    pct="$(heal_progress_field "${body}" progressPercentage progress_percentage)"
-    failed_n="${failed}"; [ "${failed_n}" = "null" ] && failed_n=0
-    healed_n="${healed}"; [ "${healed_n}" = "null" ] && healed_n=0
-    scanned_n="${scanned}"; [ "${scanned_n}" = "null" ] && scanned_n=0
-    pct_n="${pct}"; [ "${pct_n}" = "null" ] && pct_n=0
+    read_heal_progress "$body"
+  else
+    die "could not read V5 Heal job"
   fi
   printf '%s\n' "--- heal status ---"
   printf '  summary=%s scanned=%s healed=%s failed=%s progress=%s%%\n' \
@@ -1471,7 +1469,7 @@ step7_analyze_results() {
     die "heal test FAILED: data read-back verification failed (see errors above)"
   fi
 
-  if printf '%s' "${summary}" | grep -qiE '^(finished|completed|success|done)$' \
+  if [[ $summary == SUCCEEDED ]] \
     && [ "${failed_n}" -eq 0 ]; then
     log "cluster heal complete, 0 failed, data read-back OK, ${NODES[${OUTAGE_NODE_INDEX}]}_used=${outage_used}GB"
 
@@ -1521,12 +1519,13 @@ Options:
   --reset                    Reset all nodes (stop services, wipe data dirs + config). Destructive!
   --ssh-user USER            SSH user for the nodes (default azureuser)
   --ssh-port PORT            SSH port for the nodes (default 22)
-  --endpoint URL             Cluster admin API endpoint, e.g. http://rustfs-node1:9000 (default from config)
+  --endpoint URL             S3 endpoint, e.g. http://rustfs-node1:9000
+  --admin-endpoint URL       V5 management endpoint, e.g. http://rustfs-node1:9001
   --rc-endpoint URL          Deprecated alias for --endpoint
   --stop-node-gb N           Stop the outage node when surviving nodes reach N GiB (default 15)
   --warp-stop-gb N           Stop warp when surviving nodes reach N GiB (default 40)
   --warp-duration D          warp run duration; the usage monitor is the real stop (default 180m)
-  --heal-token TOKEN         clientToken of a heal started earlier (for steps 6/7 reruns)
+  --heal-token TOKEN         V5 Heal job UUID (for steps 6/7 reruns)
   --mrf-fixture-dir DIR      Empty directory for step 3; reuse its evidence for a step 7 rerun
   --warp-timeout N           Write phase timeout in seconds (default 3600)
   --heal-timeout N           Heal wait timeout in seconds (default 86400)
@@ -1622,6 +1621,7 @@ main() {
       --reset) RESET=1 ;;
       --ssh-user) SSH_USER="$1"; shift ;;
       --ssh-port) SSH_PORT="$1"; shift ;;
+      --admin-endpoint) ADMIN_ENDPOINT="$1"; shift ;;
       --endpoint) API_ENDPOINT="$1"; shift ;;
       --rc-endpoint) API_ENDPOINT="$1"; shift ;;
       --stop-node-gb) STOP_NODE_AT_GB="$1"; shift ;;

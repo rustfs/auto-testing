@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Standalone S3 compatibility and wire-protocol regression suite (S3C-1408..S3C-1426).
+"""Standalone S3 compatibility and wire-protocol regression suite (S3C-1408..S3C-1428).
 
 Covers public rustfs/rustfs compatibility regressions using stdlib-only AWS SigV4
 requests so each case can run either standalone against any S3 endpoint or through
@@ -11,7 +11,7 @@ from __future__ import annotations
 import argparse
 import base64
 import concurrent.futures
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 import datetime
 import hashlib
 import http.client
@@ -35,8 +35,10 @@ _ROOT = Path(__file__).resolve().parent.parent
 if str(_ROOT) not in sys.path:
     sys.path.insert(0, str(_ROOT))
 
+from scripts.lib.s3_strict_checks import selected_checks
 from scripts.lib.s3_sigv4 import (
     CaseFailed,
+    EndpointUnavailable,
     Response,
     SigV4Client,
     crc32_ieee_b64,
@@ -49,6 +51,7 @@ from scripts.lib.s3_sigv4 import (
     sha256_b64,
     sign_v4_headers,
     ssec_headers_for_key,
+    put_bucket_versioning_enabled,
     unique_bucket,
     uri_encode,
     xml_find_all,
@@ -65,6 +68,9 @@ class S3CompatContext:
     xl_meta_header_bytes: int = 2048
     large_meta_min_total_bytes: int = 0
     mpu_part1_bytes: int = 5 * 1024 * 1024 + 137
+    table_list_keys: int = 16001
+    strict_checks: frozenset[str] = frozenset()
+    verify_rustfs_defaults: bool = False
 
 
 def _create_bucket(client: SigV4Client, bucket: str, *, object_lock: bool = False) -> Response:
@@ -75,11 +81,7 @@ def _create_bucket(client: SigV4Client, bucket: str, *, object_lock: bool = Fals
 
 
 def _enable_versioning(client: SigV4Client, bucket: str) -> None:
-    body = (
-        b'<VersioningConfiguration xmlns="http://s3.amazonaws.com/doc/2006-03-01/">'
-        b"<Status>Enabled</Status></VersioningConfiguration>"
-    )
-    resp = client.request("PUT", f"/{bucket}", query={"versioning": ""}, body=body, headers={"Content-Type": "application/xml"})
+    resp = put_bucket_versioning_enabled(client, bucket)
     require_status(resp, (200, 204), f"PutBucketVersioning {bucket}")
 
 
@@ -220,6 +222,59 @@ def case_s3c_1408(ctx: S3CompatContext) -> dict[str, Any]:
         _cleanup_bucket(client, bucket)
 
 
+def _post_policy_file(client: SigV4Client, bucket: str, key: str, content: bytes) -> Response:
+    dt = datetime.datetime.now(datetime.timezone.utc)
+    amz_date = dt.strftime("%Y%m%dT%H%M%SZ")
+    date_stamp = dt.strftime("%Y%m%d")
+    credential = f"{client.access_key}/{date_stamp}/{client.region}/s3/aws4_request"
+    policy_doc = json.dumps(
+        {
+            "expiration": (dt + datetime.timedelta(minutes=10)).strftime("%Y-%m-%dT%H:%M:%SZ"),
+            "conditions": [
+                {"bucket": bucket},
+                ["eq", "$key", key],
+                {"success_action_status": "201"},
+                {"x-amz-algorithm": "AWS4-HMAC-SHA256"},
+                {"x-amz-credential": credential},
+                {"x-amz-date": amz_date},
+            ],
+        },
+        separators=(",", ":"),
+    ).encode("utf-8")
+    policy_b64 = base64.b64encode(policy_doc).decode("ascii")
+    k_date = hmac_sha256(f"AWS4{client.secret_key}".encode("utf-8"), date_stamp)
+    k_region = hmac_sha256(k_date, client.region)
+    k_service = hmac_sha256(k_region, "s3")
+    k_signing = hmac_sha256(k_service, "aws4_request")
+    post_sig = hmac_sha256(k_signing, policy_b64).hex()
+    boundary = "----RustfsPostBoundary1415"
+    form_fields = [
+        ("key", key),
+        ("success_action_status", "201"),
+        ("X-Amz-Algorithm", "AWS4-HMAC-SHA256"),
+        ("X-Amz-Credential", credential),
+        ("X-Amz-Date", amz_date),
+        ("Policy", policy_b64),
+        ("X-Amz-Signature", post_sig),
+    ]
+    form_parts = [
+        f'--{boundary}\r\nContent-Disposition: form-data; name="{name}"\r\n\r\n{val}\r\n'
+        for name, val in form_fields
+    ]
+    file_header = (
+        f'--{boundary}\r\nContent-Disposition: form-data; name="file"; filename="file.txt"\r\n'
+        'Content-Type: text/plain\r\n\r\n'
+    )
+    form_body = ("".join(form_parts) + file_header).encode() + content + f"\r\n--{boundary}--\r\n".encode()
+    return client.request(
+        "POST",
+        f"/{bucket}",
+        headers={"Content-Type": f"multipart/form-data; boundary={boundary}"},
+        body=form_body,
+        sign=False,
+    )
+
+
 def case_s3c_1409(ctx: S3CompatContext) -> dict[str, Any]:
     """Presigned PUT with hoisted x-amz-meta-* query parameters preserves metadata on HEAD (#9142)."""
     client = ctx.client
@@ -255,6 +310,34 @@ def case_s3c_1409(ctx: S3CompatContext) -> dict[str, Any]:
                 raise CaseFailed(f"{method} lost the website redirect metadata")
             if response.header("location") is not None:
                 raise CaseFailed(f"{method} returned a website redirect on the S3 endpoint")
+        strict_region = "region" in ctx.strict_checks
+        if strict_region or ctx.verify_rustfs_defaults:
+            old = replace(client, region="")
+            target = f"/{bucket}/hoisted.txt"
+            link = old.presign_path("PUT", target)
+            query = old.raw_request_path("PUT", link, body=b"query")
+            if strict_region:
+                require_error(query, 400, ["AuthorizationQueryParametersError"], "empty-region presigned PUT")
+            else:
+                require_status(query, 200, "empty-region presigned PUT")
+            _assert_object_bytes(client, target, payload if strict_region else b"query")
+            header = old.request("PUT", target, body=b"header")
+            if strict_region:
+                require_error(header, 400, ["AuthorizationHeaderMalformed"], "empty-region header PUT")
+            else:
+                require_status(header, 200, "empty-region header PUT")
+            _assert_object_bytes(client, target, payload if strict_region else b"header")
+            form_key = "region-form.txt"
+            form_path = f"/{bucket}/{form_key}"
+            custom = replace(client, region="rustfs-local")
+            require_status(custom.request("PUT", form_path, body=payload), 200, "custom-region PUT")
+            _assert_object_bytes(client, form_path, payload)
+            form = _post_policy_file(old, bucket, form_key, b"form")
+            if strict_region:
+                require_error(form, 400, ["AuthorizationHeaderMalformed"], "empty-region POST form")
+            else:
+                require_status(form, 201, "empty-region POST form")
+            _assert_object_bytes(client, form_path, payload if strict_region else b"form")
         return {"bucket": bucket, "owner": head_resp.header("x-amz-meta-owner")}
     finally:
         _cleanup_bucket(client, bucket)
@@ -300,12 +383,63 @@ def case_s3c_1410(ctx: S3CompatContext) -> dict[str, Any]:
         _cleanup_bucket(client, bucket)
 
 
+def _assert_object_bytes(client: SigV4Client, target: str, expected: bytes) -> None:
+    read = client.request("GET", target)
+    require_status(read, 200, "GET to verify stored bytes")
+    if read.body != expected:
+        raise CaseFailed("stored object bytes changed unexpectedly")
+
+
+def _check_literal_keys(client: SigV4Client, bucket: str, *, strict: bool) -> None:
+    target = f"/{bucket}/a/b"
+    original = b"keep this object"
+    seed = client.request("PUT", target, query={"x-id": "PutObject"}, body=original)
+    require_status(seed, 200, "PUT with matching operation")
+    # A literal percent escape names a different object in both modes.
+    literal = f"/{bucket}/a%2Fb"
+    copy = f"/{bucket}/copy"
+    require_status(client.request("PUT", literal, body=b"literal"), 200, "PUT literal percent")
+    source = urllib.parse.quote(literal, safe="/")
+    require_status(client.request("PUT", copy, headers={"x-amz-copy-source": source}), 200, "COPY literal percent")
+    _assert_object_bytes(client, copy, b"literal")
+
+    # RustFS already refuses repeated internal slashes with the compatibility profile.
+    refused = client.request("PUT", f"/{bucket}/a//b", body=b"new")
+    require_error(refused, 400, ["InvalidArgument"], "repeated-slash PUT")
+    refused = client.request("GET", f"/{bucket}/a//b")
+    require_error(refused, 400, ["InvalidArgument"], "repeated-slash GET")
+    _assert_object_bytes(client, literal, b"literal")
+    _assert_object_bytes(client, target, original)
+
+    if not strict:
+        return
+    for path, code in [
+        (f"/{bucket}//a/b", "InvalidArgument"),
+        (f"{target}?tagging&x-id=PutObject", "InvalidRequest"),
+        (f"{target}?x-id=PutObject&x-id=PutObject", "InvalidRequest"),
+    ]:
+        refused = client.request("PUT", path, body=b"new")
+        require_error(refused, 400, [code], "ambiguous PUT")
+        _assert_object_bytes(client, target, original)
+    document = b"<Delete><Object><Key>/a/b</Key></Object></Delete>"
+    response = client.request(
+        "POST", f"/{bucket}", query={"delete": ""},
+        headers={"Content-MD5": base64.b64encode(hashlib.md5(document).digest()).decode("ascii")},
+        body=document,
+    )
+    require_error(response, 400, ["InvalidArgument"], "rooted DeleteObjects key")
+    _assert_object_bytes(client, target, original)
+
+
 def case_s3c_1411(ctx: S3CompatContext) -> dict[str, Any]:
     """PUT /a/b followed by DeleteObjects with <Key>/a/b</Key> succeeds without InvalidArgument (#9248)."""
     client = ctx.client
     bucket = unique_bucket("s3c1411")
     _create_bucket(client, bucket)
     try:
+        if "paths" in ctx.strict_checks:
+            _check_literal_keys(client, bucket, strict=True)
+            return {"bucket": bucket, "literal_paths": True}
         put_resp = client.request("PUT", f"/{bucket}//a/b", body=b"leading-slash-object")
         require_status(put_resp, 200, "PUT leading-slash key /a/b")
 
@@ -333,6 +467,8 @@ def case_s3c_1411(ctx: S3CompatContext) -> dict[str, Any]:
 
         head_after = client.request("HEAD", f"/{bucket}//a/b")
         require_status(head_after, 404, "HEAD /a/b after DeleteObjects")
+        if ctx.verify_rustfs_defaults:
+            _check_literal_keys(client, bucket, strict=False)
         return {"bucket": bucket, "deleted": deleted_keys}
     finally:
         _cleanup_bucket(client, bucket)
@@ -383,6 +519,27 @@ def case_s3c_1412(ctx: S3CompatContext) -> dict[str, Any]:
         )
         head_after = client.request("HEAD", f"/{bucket}/checksum-mismatch.bin")
         require_status(head_after, 404, "HEAD after rejected checksum complete")
+        if "payload-sha256" in ctx.strict_checks:
+            target = f"/{bucket}/payload"
+            seed = client.request("PUT", target, headers={"x-amz-checksum-sha256": part_sha}, body=part_data)
+            require_status(seed, 200, "independent Base64 checksum")
+            for line in [sha256_hex(b"new"), sha256_b64(b"new")]:
+                refused = client.request(
+                    "PUT", target, body=b"new", payload_hash=line,
+                    headers={"x-amz-content-sha256": sha256_b64(b"new")},
+                )
+                require_error(refused, 400, ["InvalidRequest"], "Base64 payload declaration")
+                _assert_object_bytes(client, target, part_data)
+            link = client.presign_path("PUT", target, query={"X-Amz-Content-Sha256": sha256_b64(b"new")})
+            refused = client.raw_request_path("PUT", link, body=b"new")
+            require_error(refused, 400, ["InvalidRequest"], "presigned Base64 payload declaration")
+            _assert_object_bytes(client, target, part_data)
+        elif ctx.verify_rustfs_defaults:
+            # Sign the canonical hex digest but declare the same bytes in Base64.
+            target = f"/{bucket}/payload"
+            legacy = client.request("PUT", target, body=part_data, headers={"x-amz-content-sha256": part_sha})
+            require_status(legacy, 200, "legacy Base64 payload declaration")
+            _assert_object_bytes(client, target, part_data)
         return {"bucket": bucket, "status": comp.status, "error_code": comp.error_code()}
     finally:
         if upload_id:
@@ -480,6 +637,65 @@ def case_s3c_1414(ctx: S3CompatContext) -> dict[str, Any]:
             _cleanup_bucket(client, "health")
 
 
+def _check_list_while_publishing(client: SigV4Client, bucket: str) -> None:
+    """An in-flight PUT may be absent, but a listed key must never gain a trailing slash (#11262)."""
+    prefix = "publish/"
+    keys = [f"{prefix}{n:04d}.db" for n in range(32)]
+    start = threading.Barrier(5, timeout=30)
+
+    def publish(offset: int) -> None:
+        start.wait()
+        for key in keys[offset + 1::4]:
+            require_status(client.request("PUT", f"/{bucket}/{key}", body=key.encode()), 200, f"publish {key}")
+
+    def page(after: str = "") -> list[str]:
+        query = {"list-type": "2", "prefix": prefix}
+        if after:
+            query["start-after"] = after
+        response = client.request("GET", f"/{bucket}", query=query)
+        require_status(response, 200, "ListObjectsV2 during publication")
+        visible = [xml_find_text(row, "Key") for row in xml_find_all(response.xml(), "Contents")]
+        for key in visible:
+            if key not in keys or key <= after:
+                raise CaseFailed(f"ListObjectsV2 returned an unpublished key or crossed its cursor: {key!r}")
+        return visible
+
+    # Keep one signed PUT open across the first list even if every other writer
+    # finishes before the listing thread is scheduled.
+    path = f"/{bucket}/{keys[0]}"
+    body = keys[0].encode()
+    headers = sign_v4_headers(
+        "PUT", client.host_header, path, [], {"content-length": str(len(body))},
+        client.access_key, client.secret_key, region=client.region,
+        payload_hash=sha256_hex(body), session_token=client.session_token,
+    )
+    conn = client._connection()
+    try:
+        conn.request("PUT", path, body=body[:-1], headers=headers)
+        with concurrent.futures.ThreadPoolExecutor(max_workers=4) as executor:
+            writers = [executor.submit(publish, offset) for offset in range(4)]
+            start.wait()
+            visible = page()
+            conn.send(body[-1:])
+            response = conn.getresponse()
+            response.read()
+            if response.status != 200:
+                raise CaseFailed(f"publish {keys[0]} returned HTTP {response.status}")
+            after = visible[-1] if visible else ""
+            for _ in range(15):
+                visible = page(after)
+                if visible:
+                    after = visible[-1]
+                if all(writer.done() for writer in writers):
+                    break
+            for writer in writers:
+                writer.result()
+    finally:
+        conn.close()
+    if page() != keys:
+        raise CaseFailed("ListObjectsV2 must return each published key exactly once in order")
+
+
 def case_s3c_1415(ctx: S3CompatContext) -> dict[str, Any]:
     """Listing and pagination edge cases (#8591, #8175, #8208, #8423, #7362, #8341, #9259)."""
     client = ctx.client
@@ -497,6 +713,31 @@ def case_s3c_1415(ctx: S3CompatContext) -> dict[str, Any]:
         ds_list_v1 = client.request("GET", f"/{bucket}", query={"prefix": "pg//dir/"})
         require_status(ds_list_v1, 200, "ListObjects V1 pg//dir/ prefix")
         _ = ds_list_v1.xml()
+
+        # SDKs decode these echoes once. A raw '+' becomes a space and a literal '%2B' becomes '+'.
+        prefix = "echo+%2B"
+        cursor = "echo+%2Bé"
+        for operation, params, echoes in (
+            ("ListObjects", {"marker": cursor}, {"Marker": cursor, "Delimiter": "+"}),
+            (
+                "ListObjectsV2",
+                {"list-type": "2", "start-after": cursor},
+                {"Prefix": prefix, "Delimiter": "+", "StartAfter": cursor},
+            ),
+        ):
+            listed = client.request(
+                "GET",
+                f"/{bucket}",
+                query={"encoding-type": "url", "prefix": prefix, "delimiter": "+", **params},
+            )
+            require_status(listed, 200, f"{operation} encoding-type=url")
+            listing = listed.xml()
+            if listing.findtext("{*}EncodingType") != "url":
+                raise CaseFailed(f"{operation} EncodingType must be url")
+            for field, original in echoes.items():
+                value = listing.findtext(f"{{*}}{field}")
+                if not value or not value.isascii() or urllib.parse.unquote_plus(value) != original:
+                    raise CaseFailed(f"{operation} {field} must be URL-encoded exactly once, got {value!r}")
 
         # (b) Zero-byte 'prefix/' with MaxKeys=1 (#8175)
         require_status(client.request("PUT", f"/{bucket}/pfx/", body=b""), 200, "PUT zero-byte pfx/")
@@ -580,60 +821,35 @@ def case_s3c_1415(ctx: S3CompatContext) -> dict[str, Any]:
             raise CaseFailed(f"ListMultipartUploads did not URL-encode key with space: {lmu_keys}")
 
         # (f) POST Object URL-encoded absolute Location (#9259) using SigV4 POST form policy
-        dt = datetime.datetime.now(datetime.timezone.utc)
-        amz_date = dt.strftime("%Y%m%dT%H%M%SZ")
-        date_stamp = dt.strftime("%Y%m%d")
-        credential = f"{client.access_key}/{date_stamp}/{client.region}/s3/aws4_request"
-        policy_doc = json.dumps(
-            {
-                "expiration": (dt + datetime.timedelta(minutes=10)).strftime("%Y-%m-%dT%H:%M:%SZ"),
-                "conditions": [
-                    {"bucket": bucket},
-                    ["eq", "$key", "post space/file.txt"],
-                    {"success_action_status": "201"},
-                    {"x-amz-algorithm": "AWS4-HMAC-SHA256"},
-                    {"x-amz-credential": credential},
-                    {"x-amz-date": amz_date},
-                ],
-            },
-            separators=(",", ":"),
-        ).encode("utf-8")
-        policy_b64 = base64.b64encode(policy_doc).decode("ascii")
-        k_date = hmac_sha256(f"AWS4{client.secret_key}".encode("utf-8"), date_stamp)
-        k_region = hmac_sha256(k_date, client.region)
-        k_service = hmac_sha256(k_region, "s3")
-        k_signing = hmac_sha256(k_service, "aws4_request")
-        post_sig = hmac_sha256(k_signing, policy_b64).hex()
-        boundary = "----RustfsPostBoundary1415"
-        form_fields = [
-            ("key", "post space/file.txt"),
-            ("success_action_status", "201"),
-            ("X-Amz-Algorithm", "AWS4-HMAC-SHA256"),
-            ("X-Amz-Credential", credential),
-            ("X-Amz-Date", amz_date),
-            ("Policy", policy_b64),
-            ("X-Amz-Signature", post_sig),
-        ]
-        form_parts = [
-            f'--{boundary}\r\nContent-Disposition: form-data; name="{name}"\r\n\r\n{val}\r\n'
-            for name, val in form_fields
-        ]
-        form_parts.append(
-            f'--{boundary}\r\nContent-Disposition: form-data; name="file"; filename="file.txt"\r\n'
-            f'Content-Type: text/plain\r\n\r\nhello-post\r\n--{boundary}--\r\n'
-        )
-        form_body = "".join(form_parts).encode("utf-8")
-        post_resp = client.request(
-            "POST",
-            f"/{bucket}",
-            headers={"Content-Type": f"multipart/form-data; boundary={boundary}"},
-            body=form_body,
-            sign=False,
-        )
+        post_key = "post space/file.txt"
+        post_resp = _post_policy_file(client, bucket, post_key, b"hello-post")
         require_status(post_resp, (201, 204), "POST Object form upload")
         location = post_resp.header("location") or (xml_find_text(post_resp.xml(), "Location") if post_resp.body else None)
         if not location or not location.startswith(("http://", "https://")) or " " in location:
             raise CaseFailed(f"POST Object Location must be absolute and URL-encoded, got {location!r}")
+
+        post_path = f"/{bucket}/{post_key}"
+        stored = client.request("GET", post_path)
+        require_status(stored, 200, "GET after POST Object")
+        if stored.body != b"hello-post":
+            raise CaseFailed("POST Object payload did not round-trip")
+        post_etag = post_resp.header("etag")
+        if not post_etag or post_etag != stored.header("etag"):
+            raise CaseFailed("POST Object ETag is missing or differs from GET")
+        post_version = post_resp.header("x-amz-version-id")
+        if not post_version or post_version == "null" or post_version != stored.header("x-amz-version-id"):
+            raise CaseFailed("POST Object version ID is missing or differs from GET")
+
+        # Reuse the signed policy and key. A successful empty upload must replace the old bytes.
+        empty_post = _post_policy_file(client, bucket, post_key, b"")
+        require_status(empty_post, 201, "POST zero-byte file")
+        empty = client.request("GET", post_path)
+        require_status(empty, 200, "GET after empty POST")
+        if empty.body:
+            raise CaseFailed("POST zero-byte file returned nonempty data")
+        empty_version = empty_post.header("x-amz-version-id")
+        if not empty_version or empty_version in ("null", post_version) or empty_version != empty.header("x-amz-version-id"):
+            raise CaseFailed("Empty POST did not create a new readable version")
 
         # (g) ListObjects V1 must advance past a common prefix that holds many
         # delete markers: its NextMarker is a store cursor, and re-wrapping it
@@ -694,6 +910,7 @@ def case_s3c_1415(ctx: S3CompatContext) -> dict[str, Any]:
                     f"ListObjects V1 delete-marker pagination returned {seen_prefixes}, expected {fixture['expected']}"
                 )
 
+        _check_list_while_publishing(client, bucket)
         return {"bucket": bucket, "pfx_keys": seen_keys, "post_location": location}
     finally:
         for k, uid in upload_ids:
@@ -702,6 +919,62 @@ def case_s3c_1415(ctx: S3CompatContext) -> dict[str, Any]:
             except Exception:
                 pass
         _cleanup_bucket(client, bucket)
+
+
+def _check_cors_preflights(client: SigV4Client, bucket: str) -> None:
+    origin = "https://app.example.com"
+    names = "X-Amz-Acl, x-amz-meta-a"
+    for label, origins, methods, fields, expected in [
+        ("wildcard", [origin], ["PUT"], [names], 200),
+        ("blank", [origin], ["PUT"], [""], 200),
+        ("headerless", [], [], [], 400),
+        ("missing origin", [], ["PUT"], [], 400),
+        ("missing method", [origin], [], [], 400),
+        ("duplicate origin", [origin, origin], ["PUT"], [names], 403),
+        ("duplicate method", [origin], ["PUT", "PUT"], [names], 403),
+        ("invalid origin", [origin + " " + origin], ["PUT"], [names], 403),
+        ("mixed", [origin], ["PUT"], ["X-Amz-Acl, x-other"], 403),
+        ("repeated", [origin], ["PUT"], ["X-Amz-Acl", "x-amz-meta-a"], 403),
+    ]:
+        # Send separate field lines. A mapping would hide duplicates.
+        conn = client._connection()
+        try:
+            conn.putrequest("OPTIONS", f"/{bucket}/cors.txt")
+            for value in origins:
+                conn.putheader("Origin", value)
+            for value in methods:
+                conn.putheader("Access-Control-Request-Method", value)
+            for value in fields:
+                conn.putheader("Access-Control-Request-Headers", value)
+            conn.endheaders()
+            response = conn.getresponse()
+            body = response.read()
+            if response.status != expected:
+                raise CaseFailed(f"{label} preflight: expected HTTP {expected}, got {response.status}")
+            if expected == 200:
+                if response.headers.get_all("Access-Control-Allow-Origin") != origins:
+                    raise CaseFailed(f"{label} preflight grant: missing or incorrect origin")
+                echo = response.headers.get_all("Access-Control-Allow-Headers", [])
+                wanted = [value for value in fields if value]
+                if echo != wanted:
+                    raise CaseFailed(f"{label} preflight echo: expected {wanted!r}, got {echo!r}")
+                continue
+            if any(key.lower().startswith("access-control-") for key in response.headers):
+                raise CaseFailed(f"{label} denied preflight returned CORS grants")
+            try:
+                error = ET.fromstring(body)
+            except ET.ParseError as exc:
+                raise CaseFailed(f"{label} preflight: invalid XML") from exc
+            expected_code = "BadRequest" if expected == 400 else "AccessForbidden"
+            if error.tag.split("}")[-1] != "Error" or error.findtext("{*}Code") != expected_code:
+                raise CaseFailed(f"{label} preflight: expected {expected_code}")
+            request_id = error.findtext("{*}RequestId")
+            if not request_id or response.headers.get_all("x-amz-request-id") != [request_id]:
+                raise CaseFailed(f"{label} preflight: missing or inconsistent request ID")
+        except (OSError, http.client.HTTPException) as exc:
+            raise EndpointUnavailable(f"{label} preflight failed: {exc}") from exc
+        finally:
+            conn.close()
 
 
 def case_s3c_1416(ctx: S3CompatContext) -> dict[str, Any]:
@@ -714,7 +987,9 @@ def case_s3c_1416(ctx: S3CompatContext) -> dict[str, Any]:
             b'<CORSConfiguration xmlns="http://s3.amazonaws.com/doc/2006-03-01/">'
             b"<CORSRule><AllowedOrigin>https://app.example.com</AllowedOrigin>"
             b"<AllowedMethod>GET</AllowedMethod><AllowedMethod>HEAD</AllowedMethod>"
-            b"<AllowedHeader>*</AllowedHeader></CORSRule></CORSConfiguration>"
+            b"<AllowedHeader>*</AllowedHeader></CORSRule>"
+            b"<CORSRule><AllowedOrigin>https://app.example.com</AllowedOrigin>"
+            b"<AllowedMethod>PUT</AllowedMethod><AllowedHeader>x-amz-*</AllowedHeader></CORSRule></CORSConfiguration>"
         )
         md5_b64 = base64.b64encode(hashlib.md5(cors_xml).digest()).decode("ascii")
         put_cors = client.request(
@@ -740,6 +1015,8 @@ def case_s3c_1416(ctx: S3CompatContext) -> dict[str, Any]:
         require_status(with_origin, 200, "GET with matching Origin")
         if with_origin.header("access-control-allow-origin") != "https://app.example.com":
             raise CaseFailed(f"unexpected ACAO header: {with_origin.header('access-control-allow-origin')!r}")
+
+        _check_cors_preflights(client, bucket)
 
         # x-amz-date format compatibility (#9336): standard ISO8601 basic format succeeds,
         # and malformed date returns 403/400 (never 500).
@@ -940,10 +1217,12 @@ def _put_objects_batch(
     items: Sequence[tuple[str, bytes]],
     *,
     workers: int = 4,
+    progress: list[tuple[str, bytes]] | None = None,
 ) -> None:
     """Upload many small objects concurrently using persistent per-thread HTTP(S) connections."""
     tls = threading.local()
     conns_lock = threading.Lock()
+    progress_lock = threading.Lock()
     open_conns: list[http.client.HTTPConnection] = []
 
     def _get_conn() -> http.client.HTTPConnection:
@@ -991,6 +1270,9 @@ def _put_objects_batch(
                     raise CaseFailed(
                         f"batch PUT {raw_path}: expected HTTP 200/204, got {resp.status} ({resp_body[:160]!r})"
                     )
+                if progress is not None:
+                    with progress_lock:
+                        progress.append(entry)
                 return
             except (OSError, http.client.HTTPException) as exc:
                 _reset_conn()
@@ -1001,6 +1283,164 @@ def _put_objects_batch(
     try:
         with concurrent.futures.ThreadPoolExecutor(max_workers=workers) as pool:
             for _ in pool.map(_put_one, items):
+                pass
+    finally:
+        for conn in open_conns:
+            try:
+                conn.close()
+            except Exception:
+                pass
+
+
+def _create_uploads_batch(
+    client: SigV4Client,
+    bucket: str,
+    keys: Sequence[str],
+    *,
+    workers: int = 4,
+    progress: list[tuple[str, str]] | None = None,
+) -> list[tuple[str, str]]:
+    """Create many multipart uploads concurrently using persistent per-thread connections."""
+    tls = threading.local()
+    conns_lock = threading.Lock()
+    progress_lock = threading.Lock()
+    open_conns: list[http.client.HTTPConnection] = []
+
+    def _get_conn() -> http.client.HTTPConnection:
+        conn = getattr(tls, "conn", None)
+        if conn is None:
+            conn = client._connection()
+            tls.conn = conn
+            with conns_lock:
+                open_conns.append(conn)
+        return conn
+
+    def _reset_conn() -> None:
+        conn = getattr(tls, "conn", None)
+        if conn is not None:
+            try:
+                conn.close()
+            except Exception:
+                pass
+            tls.conn = None
+
+    def _create_one(key: str) -> tuple[str, str]:
+        raw_path = f"/{bucket}/{key}"
+        target = f"{uri_encode(raw_path, encode_slash=False)}?uploads="
+        payload_hash = sha256_hex(b"")
+        for attempt in range(4):
+            headers = sign_v4_headers(
+                "POST",
+                client.host_header,
+                raw_path,
+                [("uploads", "")],
+                {},
+                client.access_key,
+                client.secret_key,
+                region=client.region,
+                payload_hash=payload_hash,
+                session_token=client.session_token,
+            )
+            conn = _get_conn()
+            try:
+                conn.request("POST", target, headers=headers)
+                resp = conn.getresponse()
+                resp_body = resp.read()
+                if resp.status != 200:
+                    raise CaseFailed(
+                        f"batch CreateMultipartUpload {raw_path}: expected HTTP 200, got {resp.status} ({resp_body[:160]!r})"
+                    )
+                upload_id = xml_find_text(ET.fromstring(resp_body), "UploadId")
+                if not upload_id:
+                    raise CaseFailed(f"batch CreateMultipartUpload {raw_path}: missing UploadId")
+                result = (key, upload_id)
+                if progress is not None:
+                    with progress_lock:
+                        progress.append(result)
+                return result
+            except (OSError, http.client.HTTPException) as exc:
+                _reset_conn()
+                if attempt == 3:
+                    raise CaseFailed(f"batch CreateMultipartUpload {raw_path} failed: {exc}") from exc
+                time.sleep(0.02 * (attempt + 1))
+        raise CaseFailed(f"batch CreateMultipartUpload {raw_path} exhausted attempts")
+
+    try:
+        with concurrent.futures.ThreadPoolExecutor(max_workers=workers) as pool:
+            return list(pool.map(_create_one, keys))
+    finally:
+        for conn in open_conns:
+            try:
+                conn.close()
+            except Exception:
+                pass
+
+
+def _abort_uploads_batch(
+    client: SigV4Client,
+    bucket: str,
+    uploads: Sequence[tuple[str, str]],
+    *,
+    workers: int = 4,
+) -> None:
+    """Abort many multipart uploads concurrently using persistent per-thread connections."""
+    tls = threading.local()
+    conns_lock = threading.Lock()
+    open_conns: list[http.client.HTTPConnection] = []
+
+    def _get_conn() -> http.client.HTTPConnection:
+        conn = getattr(tls, "conn", None)
+        if conn is None:
+            conn = client._connection()
+            tls.conn = conn
+            with conns_lock:
+                open_conns.append(conn)
+        return conn
+
+    def _reset_conn() -> None:
+        conn = getattr(tls, "conn", None)
+        if conn is not None:
+            try:
+                conn.close()
+            except Exception:
+                pass
+            tls.conn = None
+
+    def _abort_one(entry: tuple[str, str]) -> None:
+        key, upload_id = entry
+        raw_path = f"/{bucket}/{key}"
+        target = f"{uri_encode(raw_path, encode_slash=False)}?uploadId={uri_encode(upload_id)}"
+        payload_hash = sha256_hex(b"")
+        for attempt in range(4):
+            headers = sign_v4_headers(
+                "DELETE",
+                client.host_header,
+                raw_path,
+                [("uploadId", upload_id)],
+                {},
+                client.access_key,
+                client.secret_key,
+                region=client.region,
+                payload_hash=payload_hash,
+                session_token=client.session_token,
+            )
+            conn = _get_conn()
+            try:
+                conn.request("DELETE", target, headers=headers)
+                resp = conn.getresponse()
+                resp.read()
+                if resp.status not in (200, 204, 404):
+                    raise CaseFailed(f"batch AbortMultipartUpload {raw_path}: HTTP {resp.status}")
+                return
+            except (OSError, http.client.HTTPException) as exc:
+                _reset_conn()
+                if attempt == 3:
+                    raise CaseFailed(f"batch AbortMultipartUpload {raw_path} failed: {exc}") from exc
+                time.sleep(0.02 * (attempt + 1))
+
+    try:
+        with concurrent.futures.ThreadPoolExecutor(max_workers=workers) as pool:
+            for _ in pool.map(_abort_one, uploads):
                 pass
     finally:
         for conn in open_conns:
@@ -1138,8 +1578,14 @@ def _validate_v1_next_marker(
                     )
 
 
+def _require_empty_suffix_response(resp: Response, rng: str) -> None:
+    require_status(resp, 200, f"empty object with Range={rng}")
+    if resp.body or resp.header("content-length") != "0" or resp.header("content-range") is not None:
+        raise CaseFailed(f"positive suffix {rng} must return the complete empty representation without Content-Range")
+
+
 def case_s3c_1425(ctx: S3CompatContext) -> dict[str, Any]:
-    """Empty-object suffix/byte ranges and zero-length suffix ranges return 416 InvalidRange (never 206); valid suffix ranges clamp cleanly."""
+    """Positive suffixes on empty objects return 200. Reject zero suffixes and unsatisfiable byte ranges."""
     client = ctx.client
     bucket = unique_bucket("s3c1425")
     _create_bucket(client, bucket)
@@ -1155,6 +1601,9 @@ def case_s3c_1425(ctx: S3CompatContext) -> dict[str, Any]:
         for rng in ("bytes=-1", "bytes=-35", "bytes=-99999", "bytes=-0", "bytes=0-0"):
             resp = client.request("GET", f"/{bucket}/{empty_key}", headers={"Range": rng})
             empty_statuses[rng] = resp.status
+            if rng in ("bytes=-1", "bytes=-35", "bytes=-99999"):
+                _require_empty_suffix_response(resp, rng)
+                continue
             if resp.status != 416:
                 raise CaseFailed(
                     f"GET 0-byte object with Range={rng!r} expected 416 InvalidRange, got {resp.status} "
@@ -1279,7 +1728,7 @@ def case_s3c_1426(ctx: S3CompatContext) -> dict[str, Any]:
         _cleanup_versioned_bucket(client, bucket)
 
 def case_s3c_1421(ctx: S3CompatContext) -> dict[str, Any]:
-    """0-byte object suffix Range bytes=-1 / bytes=-64 returns HTTP 416 InvalidRange (#10056)."""
+    """Positive suffixes on an empty object return HTTP 200 (#11265)."""
     client = ctx.client
     bucket = unique_bucket("s3c1421")
     _create_bucket(client, bucket)
@@ -1287,7 +1736,7 @@ def case_s3c_1421(ctx: S3CompatContext) -> dict[str, Any]:
         require_status(client.request("PUT", f"/{bucket}/zero.bin", body=b""), 200, "PUT 0-byte object")
         for rng in ("bytes=-1", "bytes=-64"):
             resp = client.request("GET", f"/{bucket}/zero.bin", headers={"Range": rng})
-            require_error(resp, 416, ("InvalidRange",), f"0-byte suffix Range {rng}")
+            _require_empty_suffix_response(resp, rng)
 
         require_status(client.request("PUT", f"/{bucket}/nonempty.bin", body=b"abcdefghij"), 200, "PUT 10-byte object")
         ok_rng = client.request("GET", f"/{bucket}/nonempty.bin", headers={"Range": "bytes=-4"})
@@ -1296,7 +1745,7 @@ def case_s3c_1421(ctx: S3CompatContext) -> dict[str, Any]:
             raise CaseFailed(f"non-empty suffix Range bytes=-4 mismatch: got {ok_rng.body!r}, expected b'ghij'")
         oob_rng = client.request("GET", f"/{bucket}/nonempty.bin", headers={"Range": "bytes=20-30"})
         require_error(oob_rng, 416, ("InvalidRange",), "out-of-bounds Range bytes=20-30")
-        return {"bucket": bucket, "zero_byte_ranges_416": True}
+        return {"bucket": bucket, "empty_suffix_200": True}
     finally:
         _cleanup_bucket(client, bucket)
 
@@ -1585,6 +2034,252 @@ def case_s3c_1424(ctx: S3CompatContext) -> dict[str, Any]:
         _cleanup_bucket(client, bucket)
 
 
+def case_s3c_1427(ctx: S3CompatContext) -> dict[str, Any]:
+    """GetPart reads active and completed multipart parts with ranges and lifecycle errors (#10195)."""
+    client = ctx.client
+    bucket = unique_bucket("s3c1427")
+    key = "getpart-object.bin"
+    _create_bucket(client, bucket)
+    try:
+        upload_id = _create_mpu(client, bucket, key)
+        part1 = deterministic_bytes("1427-part1", ctx.mpu_part1_bytes)
+        part2 = deterministic_bytes("1427-part2", 2048)
+        etag1 = _upload_part(client, bucket, key, upload_id, 1, part1)
+        etag2 = _upload_part(client, bucket, key, upload_id, 2, part2)
+        part1_query = {"part": "", "partNumber": "1", "uploadId": upload_id}
+        part2_query = {"part": "", "partNumber": "2", "uploadId": upload_id}
+        no_such_upload = (
+            "The specified upload does not exist. The upload ID may be invalid, or the upload may have been aborted or deleted."
+        )
+
+        active = client.request("GET", f"/{bucket}/{key}", query=part1_query)
+        require_status(active, 200, "GetPart active part 1")
+        if active.body != part1:
+            raise CaseFailed(f"GetPart active part 1 returned {len(active.body)}B instead of {len(part1)}B")
+        for name, expected in (
+            ("x-amz-multipart-upload-status", "IN_PROGRESS"),
+            ("etag", etag1),
+            ("accept-ranges", "bytes"),
+            ("content-length", str(len(part1))),
+            ("x-amz-storage-class", "STANDARD"),
+        ):
+            if active.header(name) != expected:
+                raise CaseFailed(f"GetPart active part 1 header {name}: expected {expected!r}, got {active.header(name)!r}")
+
+        ranged = client.request("GET", f"/{bucket}/{key}", query=part1_query, headers={"Range": "bytes=5-12"})
+        require_status(ranged, 206, "GetPart active ranged part 1")
+        expected_slice = part1[5:13]
+        expected_range = f"bytes 5-12/{len(part1)}"
+        if ranged.body != expected_slice:
+            raise CaseFailed(f"GetPart active range returned {len(ranged.body)}B instead of {len(expected_slice)}B")
+        if ranged.header("content-range") != expected_range:
+            raise CaseFailed(f"GetPart active range content-range: expected {expected_range!r}, got {ranged.header('content-range')!r}")
+        if ranged.header("x-amz-multipart-upload-status") != "IN_PROGRESS":
+            raise CaseFailed(f"GetPart active range status: {ranged.header('x-amz-multipart-upload-status')!r}")
+
+        suffix = client.request("GET", f"/{bucket}/{key}", query=part1_query, headers={"Range": "bytes=-7"})
+        require_status(suffix, 206, "GetPart active suffix part 1")
+        expected_suffix_range = f"bytes {len(part1) - 7}-{len(part1) - 1}/{len(part1)}"
+        if suffix.body != part1[-7:]:
+            raise CaseFailed("GetPart active suffix range returned the wrong bytes")
+        if suffix.header("content-range") != expected_suffix_range:
+            raise CaseFailed(
+                f"GetPart active suffix content-range: expected {expected_suffix_range!r}, got {suffix.header('content-range')!r}"
+            )
+
+        invalid_range = client.request(
+            "GET", f"/{bucket}/{key}", query=part1_query, headers={"Range": f"bytes={len(part1)}-{len(part1) + 10}"}
+        )
+        require_error(invalid_range, 416, ("InvalidRange",), "GetPart unsatisfiable range")
+        if xml_find_text(invalid_range.xml(), "Message") != "The requested range is not satisfiable":
+            raise CaseFailed(f"GetPart InvalidRange message: {invalid_range.text()[:240]!r}")
+
+        missing_part = client.request(
+            "GET", f"/{bucket}/{key}", query={"part": "", "partNumber": "7", "uploadId": upload_id}
+        )
+        require_error(missing_part, 404, ("NoSuchPart",), "GetPart missing active part")
+        if xml_find_text(missing_part.xml(), "Message") != "The specified part does not exist.":
+            raise CaseFailed(f"GetPart NoSuchPart message: {missing_part.text()[:240]!r}")
+
+        for bad_part in ("0", "10001"):
+            bad = client.request(
+                "GET", f"/{bucket}/{key}", query={"part": "", "partNumber": bad_part, "uploadId": upload_id}
+            )
+            require_error(bad, 400, ("InvalidArgument",), f"GetPart partNumber={bad_part}")
+
+        missing_upload = client.request(
+            "GET", f"/{bucket}/{key}", query={"part": "", "partNumber": "1", "uploadId": "missing-upload-id"}
+        )
+        require_error(missing_upload, 404, ("NoSuchUpload",), "GetPart missing upload")
+        if xml_find_text(missing_upload.xml(), "Message") != no_such_upload:
+            raise CaseFailed(f"GetPart NoSuchUpload message: {missing_upload.text()[:240]!r}")
+
+        aborted_key = "getpart-aborted.bin"
+        aborted_id = _create_mpu(client, bucket, aborted_key)
+        require_status(
+            client.request("DELETE", f"/{bucket}/{aborted_key}", query={"uploadId": aborted_id}),
+            (200, 204),
+            "AbortMultipartUpload for GetPart",
+        )
+        aborted = client.request(
+            "GET", f"/{bucket}/{aborted_key}", query={"part": "", "partNumber": "1", "uploadId": aborted_id}
+        )
+        require_error(aborted, 404, ("NoSuchUpload",), "GetPart aborted upload")
+        if xml_find_text(aborted.xml(), "Message") != no_such_upload:
+            raise CaseFailed(f"GetPart aborted upload message: {aborted.text()[:240]!r}")
+
+        complete = client.request(
+            "POST",
+            f"/{bucket}/{key}",
+            query={"uploadId": upload_id},
+            headers={"Content-Type": "application/xml"},
+            body=_complete_mpu_xml([(1, etag1, None), (2, etag2, None)]),
+        )
+        require_status(complete, 200, "CompleteMultipartUpload for GetPart")
+
+        # Without additional checksums, ObjectParts is count-only even when the
+        # client requests a one-part page (rustfs/rustfs#10716).
+        for hints in ({}, {"x-amz-max-parts": "1", "x-amz-part-number-marker": "1"}):
+            attributes = client.request(
+                "GET", f"/{bucket}/{key}", query={"attributes": ""},
+                headers={"x-amz-object-attributes": "ObjectParts,Checksum", **hints},
+            )
+            require_status(attributes, 200, "GetObjectAttributes without checksums")
+            groups = xml_find_all(attributes.xml(), "ObjectParts")
+            if len(groups) != 1 or [child.tag.rsplit("}", 1)[-1] for child in groups[0]] != ["PartsCount"]:
+                raise CaseFailed("GetObjectAttributes must return only PartsCount without additional checksums")
+            if xml_find_text(groups[0], "PartsCount") != "2":
+                raise CaseFailed("GetObjectAttributes must count both completed parts")
+
+        completed_one = client.request("GET", f"/{bucket}/{key}", query=part1_query)
+        require_status(completed_one, 200, "GetPart completed part 1")
+        if completed_one.body != part1:
+            raise CaseFailed(f"GetPart completed part 1 returned {len(completed_one.body)}B instead of {len(part1)}B")
+        if completed_one.header("x-amz-multipart-upload-status") != "COMPLETED":
+            raise CaseFailed(f"GetPart completed status: {completed_one.header('x-amz-multipart-upload-status')!r}")
+        if completed_one.header("etag") != etag1:
+            raise CaseFailed(f"GetPart completed part 1 etag: expected {etag1!r}, got {completed_one.header('etag')!r}")
+
+        completed_two_range = client.request(
+            "GET", f"/{bucket}/{key}", query=part2_query, headers={"Range": "bytes=10-25"}
+        )
+        require_status(completed_two_range, 206, "GetPart completed ranged part 2")
+        expected_two_slice = part2[10:26]
+        expected_two_range = f"bytes 10-25/{len(part2)}"
+        if completed_two_range.body != expected_two_slice:
+            raise CaseFailed("GetPart completed ranged part 2 returned the wrong bytes")
+        if completed_two_range.header("content-range") != expected_two_range:
+            raise CaseFailed(
+                f"GetPart completed range content-range: expected {expected_two_range!r}, "
+                f"got {completed_two_range.header('content-range')!r}"
+            )
+        if completed_two_range.header("x-amz-multipart-upload-status") != "COMPLETED":
+            raise CaseFailed("GetPart completed ranged part 2 did not report COMPLETED")
+        if completed_two_range.header("etag") != etag2:
+            raise CaseFailed(
+                f"GetPart completed ranged part 2 etag: expected {etag2!r}, got {completed_two_range.header('etag')!r}"
+            )
+
+        completed_two = client.request("GET", f"/{bucket}/{key}", query=part2_query)
+        require_status(completed_two, 200, "GetPart completed part 2")
+        if completed_two.body != part2:
+            raise CaseFailed(f"GetPart completed part 2 returned {len(completed_two.body)}B instead of {len(part2)}B")
+
+        completed_missing_part = client.request(
+            "GET", f"/{bucket}/{key}", query={"part": "", "partNumber": "3", "uploadId": upload_id}
+        )
+        require_error(completed_missing_part, 404, ("NoSuchPart",), "GetPart completed missing part")
+
+        require_status(
+            client.request("PUT", f"/{bucket}/{key}", body=b"replacement object"),
+            200,
+            "overwrite completed multipart object",
+        )
+        overwritten = client.request("GET", f"/{bucket}/{key}", query=part2_query)
+        require_error(overwritten, 404, ("NoSuchUpload",), "GetPart overwritten completed upload")
+        if xml_find_text(overwritten.xml(), "Message") != no_such_upload:
+            raise CaseFailed(f"GetPart overwritten upload message: {overwritten.text()[:240]!r}")
+
+        return {
+            "bucket": bucket,
+            "part1_bytes": len(part1),
+            "part2_bytes": len(part2),
+            "ranges_verified": 3,
+        }
+    finally:
+        _cleanup_bucket(client, bucket)
+
+
+def _assert_table_prefix_response(resp: Response, expected: Sequence[str], label: str) -> None:
+    root = resp.xml()
+    prefixes = [xml_find_text(item, "Prefix") or "" for item in xml_find_all(root, "CommonPrefixes")]
+    truncated = (xml_find_text(root, "IsTruncated") or "").lower()
+    if prefixes != list(expected) or truncated != "false":
+        raise CaseFailed(
+            f"{label}: expected common prefixes {list(expected)!r} with IsTruncated=false, "
+            f"got {prefixes!r} with IsTruncated={truncated!r}"
+        )
+    for tag in ("Contents", "Version", "DeleteMarker", "Upload"):
+        if xml_find_all(root, tag):
+            raise CaseFailed(f"{label}: expected only common prefixes, got <{tag}> entries")
+
+
+def _cleanup_table_list_bucket(
+    client: SigV4Client,
+    bucket: str,
+    seeded_objects: list[tuple[str, bytes]],
+    created_uploads: list[tuple[str, str]],
+) -> None:
+    try:
+        force = client.request("DELETE", f"/{bucket}", headers={"x-minio-force-delete": "true"})
+        if force.status in (200, 204, 404):
+            return
+        if created_uploads:
+            _abort_uploads_batch(client, bucket, created_uploads, workers=16)
+        if seeded_objects:
+            _delete_objects_batch(client, bucket, [(key, None) for key, _ in seeded_objects])
+        final = client.request("DELETE", f"/{bucket}")
+        if final.status in (200, 204, 404):
+            return
+    except Exception:
+        pass
+    _cleanup_bucket(client, bucket)
+
+
+def case_s3c_1428(ctx: S3CompatContext) -> dict[str, Any]:
+    """Table-enabled listings skip emitted common prefixes past the raw scan cap (rustfs/rustfs#10603)."""
+    client = ctx.client
+    bucket = unique_bucket("s3c1428")
+    root_prefix = "warehouse/iceberg/"
+    first_prefix = f"{root_prefix}ns-a/"
+    second_prefix = f"{root_prefix}ns-b/"
+    keys = [f"{first_prefix}data/part-{index:05d}" for index in range(ctx.table_list_keys)]
+    keys.append(f"{second_prefix}data/one")
+    expected_prefixes = [first_prefix, second_prefix]
+    seeded_objects: list[tuple[str, bytes]] = []
+    created_uploads: list[tuple[str, str]] = []
+    bucket_created = False
+    try:
+        _create_bucket(client, bucket)
+        bucket_created = True
+        enable = client.request("PUT", f"/iceberg/v1/buckets/{bucket}")
+        require_status(enable, 200, "Enable table bucket for ListObjects isolation")
+        _put_objects_batch(client, bucket, [(key, b"x") for key in keys], workers=16, progress=seeded_objects)
+        _create_uploads_batch(client, bucket, keys, workers=16, progress=created_uploads)
+        for query, label in (
+            ({"list-type": "2", "prefix": root_prefix, "delimiter": "/", "max-keys": "1000"}, "ListObjectsV2"),
+            ({"versions": "", "prefix": root_prefix, "delimiter": "/", "max-keys": "1000"}, "ListObjectVersions"),
+            ({"uploads": "", "prefix": root_prefix, "delimiter": "/", "max-uploads": "1000"}, "ListMultipartUploads"),
+        ):
+            resp = client.request("GET", f"/{bucket}", query=query)
+            require_status(resp, 200, label)
+            _assert_table_prefix_response(resp, expected_prefixes, label)
+        return {"bucket": bucket, "key_count": len(keys), "operations": 3}
+    finally:
+        if bucket_created:
+            _cleanup_table_list_bucket(client, bucket, seeded_objects, created_uploads)
+
+
 CASES = {
     "S3C-1408": ("ConditionalIfMatchOnDeleteMarker", case_s3c_1408),
     "S3C-1409": ("PresignedPutHoistedMetaQuery", case_s3c_1409),
@@ -1598,16 +2293,23 @@ CASES = {
     "S3C-1417": ("ConditionalMpuCopyAndHeaders", case_s3c_1417),
     "S3C-1418": ("LargeXlMetaOver16MiBListing", case_s3c_1418),
     "S3C-1419": ("KilledMultipartAbortable", case_s3c_1419),
-    "S3C-1425": ("EmptyAndInvalidRangeReturns416", case_s3c_1425),
+    "S3C-1425": ("EmptyAndInvalidRangeSemantics", case_s3c_1425),
     "S3C-1426": ("ListObjectsV1DelimiterDeleteMarkers", case_s3c_1426),
-    "S3C-1421": ("ZeroByteSuffixRange416", case_s3c_1421),
+    "S3C-1421": ("ZeroBytePositiveSuffixRange200", case_s3c_1421),
     "S3C-1422": ("SseCChecksumMpuAndCrossPartRange", case_s3c_1422),
     "S3C-1423": ("BatchDeleteUnorderedDuplicateIdempotent", case_s3c_1423),
     "S3C-1424": ("ListObjectsV2FoldedPrefixStartAfter", case_s3c_1424),
+    "S3C-1427": ("GetPartActiveAndCompleted", case_s3c_1427),
+    "S3C-1428": ("TableListCommonPrefixPagination", case_s3c_1428),
 }
 
 
 def _extra_args(parser: argparse.ArgumentParser) -> None:
+    parser.add_argument(
+        "--verify-rustfs-defaults",
+        action="store_true",
+        help="Verify RustFS signing and path behavior for checks left disabled",
+    )
     parser.add_argument("--restricted-access-key", default=os.environ.get("RUSTFS_RESTRICTED_ACCESS_KEY"))
     parser.add_argument("--restricted-secret-key", default=os.environ.get("RUSTFS_RESTRICTED_SECRET_KEY"))
     parser.add_argument("--xl-meta-versions", type=int, default=int(os.environ.get("S3C_XL_META_VERSIONS", "32")))
@@ -1618,6 +2320,8 @@ def _extra_args(parser: argparse.ArgumentParser) -> None:
 def _build_ctx(args: argparse.Namespace, client: SigV4Client) -> S3CompatContext:
     return S3CompatContext(
         client=client,
+        strict_checks=frozenset(selected_checks()),
+        verify_rustfs_defaults=args.verify_rustfs_defaults,
         restricted_access_key=args.restricted_access_key,
         restricted_secret_key=args.restricted_secret_key,
         xl_meta_versions=args.xl_meta_versions,

@@ -37,8 +37,8 @@
 | --- | --- | --- | --- |
 | `GRAY-101` | 单盘 `dm-delay` `800ms` 读写延迟 | 16 并发工作线程持续 S3 `PUT`/`GET` + SHA-256 校验，对比基线与故障期 P50/P99 及吞吐 | **零 `5xx` 错误**、**零读取损坏**、故障期 P99 延迟受限于 SLA 阈值内（单慢盘不拖垮法定人数读写） |
 | `GRAY-102` | 单盘 `dm-delay` `10,000ms` 严重挂起 | 并发 S3 读写同时高频探测 `/health/ready` 与 `/proc/<pid>/task` 线程数；随后切回 `linear` | `/health/ready` 全程保持 `200` 且延迟受控、Tokio 线程池数量有界无爆炸、恢复 `linear` 后读写立即恢复低延迟 |
-| `GRAY-103` | `1..K` 盘 `dm-flakey`（`up 2s / down 3s error_writes`） | 并发混合 `PutObject`、`DeleteObject`、`CompleteMultipartUpload` -> 恢复 `linear` -> 触发 Admin v3 深度 Heal（`scanMode=2`） | **100% 已确认（HTTP 200）写入零丢失且 SHA-256 一致**、已删除对象不复活、磁盘零撕裂 `xl.meta` / 零残留 `xl.meta.bkp`、所有盘物理分片完全收敛 |
-| `GRAY-104` | 绕过 VFS 直接翻转底层 Loop 镜像分片字节 + 驱逐内核页缓存（`POSIX_FADV_DONTNEED` / `drop_caches`） | 在线 S3 `GET` 验证读取重构 -> 触发 Admin v3 深度 Heal（`scanMode=2, updateParity=true`）修复磁盘分片 | 在线 `GET` 通过 HighwayHash 识别静默位翻转并透明重构出精确 SHA-256；Heal 完成后磁盘物理 `part.1` 恢复至故障前完全一致的 SHA-256 |
+| `GRAY-103` | `1..K` 盘 `dm-flakey`（`up 2s / down 3s error_writes`） | 并发混合 `PutObject`、`DeleteObject`、`CompleteMultipartUpload` -> 恢复 `linear` -> 触发 Admin V5 深度 Heal（`scanMode="deep"`、`updateParity=true`） | **100% 已确认（HTTP 200）写入零丢失且 SHA-256 一致**、已删除对象不复活、磁盘零撕裂 `xl.meta` / 零残留 `xl.meta.bkp`、所有盘物理分片完全收敛 |
+| `GRAY-104` | 绕过 VFS 直接翻转底层 Loop 镜像分片字节 + 驱逐内核页缓存（`POSIX_FADV_DONTNEED` / `drop_caches`） | 在线 S3 `GET` 验证读取重构 -> 触发 Admin V5 深度 Heal（`scanMode="deep"`、`updateParity=true`）修复磁盘分片 | 在线 `GET` 通过 HighwayHash 识别静默位翻转并透明重构出精确 SHA-256；Heal 完成后磁盘物理 `part.1` 恢复至故障前完全一致的 SHA-256 |
 
 ---
 

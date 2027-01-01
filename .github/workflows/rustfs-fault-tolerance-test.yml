@@ -264,6 +264,12 @@ jobs:
           REPORT_FILE: ${{ runner.temp }}/rustfs-fault-tolerance-${{ github.run_id }}-${{ github.run_attempt }}/report.md
           SUITE_OUTCOME: ${{ steps.test.outcome == 'failure' && 'failure' || job.status }}
           SUITE: fault-tolerance
+          TEST_REPORT_EMAIL_RECIPIENTS: ${{ vars.TEST_REPORT_EMAIL_RECIPIENTS }}
+          TEST_REPORT_SMTP_HOST: ${{ secrets.TEST_REPORT_SMTP_HOST }}
+          TEST_REPORT_SMTP_PORT: ${{ secrets.TEST_REPORT_SMTP_PORT }}
+          TEST_REPORT_SMTP_USERNAME: ${{ secrets.TEST_REPORT_SMTP_USERNAME }}
+          TEST_REPORT_SMTP_PASSWORD: ${{ secrets.TEST_REPORT_SMTP_PASSWORD }}
+          TEST_REPORT_EMAIL_FROM: ${{ secrets.TEST_REPORT_EMAIL_FROM }}
         run: python3 scripts/publish_daily_report.py --category ft --suite "$SUITE" --report-file "${REPORT_FILE:-}"
       - name: Upload test logs & evidence
         timeout-minutes: 2

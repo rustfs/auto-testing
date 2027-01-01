@@ -117,7 +117,7 @@ def classify_site_group_state(
         stale = [
             expected_sites[index]
             for index, snapshot in enumerate(snapshots)
-            if snapshot.get("serviceAccountAccessKey") not in (None, "")
+            if snapshot.get("serviceAccountFingerprint", snapshot.get("serviceAccountAccessKey")) not in (None, "")
             or snapshot.get("pendingOperation") is not None
             or snapshot.get("sites") not in (None, [])
             or _site_retry_state_is_degraded(snapshot.get("retryStats"))
@@ -145,7 +145,7 @@ def classify_site_group_state(
     peer_maps: list[dict[tuple[str, int], str]] = []
     service_accounts: list[str] = []
     for site_id, snapshot in zip(expected_sites, snapshots, strict=True):
-        service_account = snapshot.get("serviceAccountAccessKey")
+        service_account = snapshot.get("serviceAccountFingerprint", snapshot.get("serviceAccountAccessKey"))
         if not isinstance(service_account, str) or not service_account:
             return "malformed", f"{site_id} has no site-replication service account"
         service_accounts.append(service_account)

@@ -93,8 +93,8 @@ curl() {
   mv "${MOCK_STATUS_FILE}.next" "${MOCK_STATUS_FILE}"
   printf '%s %s %s\n' "${method}" "${host_header}" "${url}" >> "${MOCK_CALL_FILE}"
 
-  if [[ "${url}" == */rustfs/admin/v3/pools/list* ]]; then
-    body="${MOCK_POOL_BODY:-[]}"
+  if [[ "${url}" == */rustfs/admin/v5/pools\?view=DETAIL* ]]; then
+    body="$(jq -nc --argjson rows "${MOCK_POOL_BODY:-[]}" '{pools:$rows}')"
   elif [ "${status}" = "200" ]; then
     body='{"info":{"disks":[]}}'
   else
@@ -130,12 +130,12 @@ test_independent_routing_and_signing() {
   resolve_endpoints
 
   set_mock_statuses 200 200
-  admin_api GET /rustfs/admin/v3/storageinfo "" >/dev/null
-  proxy_api GET /rustfs/admin/v3/storageinfo "" >/dev/null
+  admin_api GET /rustfs/admin/v5/storage "view=DETAIL" >/dev/null
+  proxy_api GET /rustfs/admin/v5/storage "view=DETAIL" >/dev/null
 
-  grep -Fq 'Host: admin.test:9000 http://admin.test:9000/rustfs/admin/v3/storageinfo' "${MOCK_CALL_FILE}" \
+  grep -Fq 'Host: admin.test:9001 http://admin.test:9001/rustfs/admin/v5/storage?view=DETAIL' "${MOCK_CALL_FILE}" \
     || fail "admin request was not signed and sent with the direct authority"
-  grep -Fq 'Host: proxy.test:9000 http://proxy.test:9000/rustfs/admin/v3/storageinfo' "${MOCK_CALL_FILE}" \
+  grep -Fq 'Host: proxy.test:9001 http://proxy.test:9001/rustfs/admin/v5/storage?view=DETAIL' "${MOCK_CALL_FILE}" \
     || fail "proxy request was not signed and sent with the proxy authority"
 }
 
@@ -496,12 +496,14 @@ test_package_checksum_before_install() (
           cp "${pkg}" "${fixture}/installed"
         fi
       }
+      mkdir() { :; }
+      chown() { :; }
       if ! command -v sha256sum >/dev/null 2>&1; then
         sha256sum() { shasum -a 256 "$@"; }
         export -f sha256sum
       fi
       export fixture
-      export -f id systemctl curl dpkg
+      export -f id systemctl curl dpkg mkdir chown
       bash -c "${remote}"
     )
   }
@@ -674,36 +676,27 @@ test_hot_reload_expand_and_decommission_preserve_pid() (
   configure_proxy_stage() { :; }
   verify_pools() { :; }
   verify_pool_data_integrity() { printf 'verify %s\n' "$1" >> "${api_log}"; }
-  admin_api() {
-    local method="$1" path="$2" query="${3:-}" body="${4:-}"
-    printf '%s %s %s\n' "${method}" "${path}" "${body}" >> "${api_log}"
+  pool_action() {
+    local action="$1" payload="$2"
+    printf '%s %s\n' "${action}" "${payload}" >> "${api_log}"
     printf '200' > "${ADMIN_API_CODE_FILE}"
-    case "${path}" in
-      /rustfs/admin/v3/pools/maintenance/enter)
-        printf '{"active":true,"configLocked":true,"mode":"expand"}'
-        ;;
-      /rustfs/admin/v3/pools/config/check)
-        printf '{"valid":true,"canExitMaintenance":true}'
-        ;;
-      /rustfs/admin/v3/pools/preflight)
-        printf '{"ready":true,"readyForHotReload":true}'
-        ;;
-      /rustfs/admin/v3/pools/maintenance/exit)
-        printf '{"reloaded":true,"zeroDowntime":true,"newPoolCount":2}'
-        ;;
-      *)
-        printf '{}'
-        ;;
+    case "$action" in
+      enter) printf '{"active":true,"configLocked":true,"maintenanceId":"w","etag":"revision"}' ;;
+      check) printf '{"valid":true,"issues":[],"candidateVolumes":["a","b"],"etag":"t"}' ;;
+      preflight) printf '{"valid":true,"issues":[],"candidateVolumes":["a","b"],"planId":"sealed","etag":"t"}' ;;
+      reload) printf '{"active":false,"activeVolumes":["a","b"]}' ;;
+      abort) printf '{"active":false,"pendingCommit":false}' ;;
+      *) fail "unknown action $action" ;;
     esac
   }
 
   step5_expand_pool2 >/dev/null
   grep -Fxq 'verify step5-expand-pool2' "${api_log}" || fail "hot-reload expansion must verify object integrity"
   assert_eq "0" "$(wc -l < "${stop_log}" | tr -d ' ')" "hot-reload expand must never stop existing nodes"
-  grep -Fq 'POST /rustfs/admin/v3/pools/maintenance/enter' "${api_log}" || fail "missing maintenance/enter call"
-  grep -Fq 'POST /rustfs/admin/v3/pools/config/check' "${api_log}" || fail "missing config/check call"
-  grep -Fq 'POST /rustfs/admin/v3/pools/preflight' "${api_log}" || fail "missing preflight call"
-  grep -Fq 'POST /rustfs/admin/v3/pools/maintenance/exit' "${api_log}" || fail "missing maintenance/exit call"
+  grep -Fq 'enter {' "${api_log}" || fail "missing maintenance/enter call"
+  grep -Fq 'check {' "${api_log}" || fail "missing config/check call"
+  grep -Fq 'preflight {' "${api_log}" || fail "missing preflight call"
+  grep -Fq 'reload {' "${api_log}" || fail "missing maintenance/exit call"
 
   : > "${api_log}"
   hot_reload_transition "decommission" "${VOLUMES_AFTER_DECOMMISSION}" 2 "${NODES[1]} ${NODES[2]}" "" "${NODES[1]} ${NODES[2]}" >/dev/null
@@ -725,33 +718,24 @@ test_hot_reload_preflight_failure_aborts_maintenance() (
   write_rustfs_config() { :; }
   ensure_volume_dirs() { :; }
   start_and_wait_nodes() { :; }
-  admin_api() {
-    local method="$1" path="$2" query="${3:-}" body="${4:-}"
-    printf '%s %s %s\n' "${method}" "${path}" "${body}" >> "${api_log}"
+  pool_action() {
+    local action="$1" payload="$2"
+    printf '%s %s\n' "${action}" "${payload}" >> "${api_log}"
     printf '200' > "${ADMIN_API_CODE_FILE}"
-    case "${path}" in
-      /rustfs/admin/v3/pools/maintenance/enter)
-        printf '{"active":true,"configLocked":true}'
-        ;;
-      /rustfs/admin/v3/pools/config/check)
-        printf '{"valid":true,"canExitMaintenance":true}'
-        ;;
-      /rustfs/admin/v3/pools/preflight)
-        printf '{"ready":false,"readyForHotReload":false,"errors":["disk foreign cluster"]}'
-        ;;
-      /rustfs/admin/v3/pools/maintenance/exit)
-        printf '{"reloaded":false,"aborted":true}'
-        ;;
-      *)
-        printf '{}'
-        ;;
+    case "$action" in
+      enter) printf '{"active":true,"configLocked":true,"maintenanceId":"w","etag":"revision"}' ;;
+      check) printf '{"valid":true,"issues":[],"candidateVolumes":["a","b"],"etag":"t"}' ;;
+      preflight) printf '{"valid":false,"issues":[{"reason":"DISKS_OFFLINE"}]}' ;;
+      reload) printf '{"active":false,"activeVolumes":["a","b"]}' ;;
+      abort) printf '{"active":false,"pendingCommit":false}' ;;
+      *) fail "unknown action $action" ;;
     esac
   }
 
   if (hot_reload_transition "expand" "${VOLUMES_2}" 2 "${NODES[0]}" "${NODES[1]}" "${NODES[0]} ${NODES[1]}") >/dev/null 2>&1; then
     fail "hot_reload_transition must fail when preflight returns readyForHotReload=false"
   fi
-  grep -Fq 'POST /rustfs/admin/v3/pools/maintenance/exit {"apply":false}' "${api_log}" \
+  grep -Fq 'abort {"window":{"active":true,"configLocked":true,"maintenanceId":"w","etag":"revision"}}' "${api_log}" \
     || fail "preflight failure must abort maintenance with apply=false"
 )
 

@@ -5,6 +5,8 @@ from __future__ import annotations
 
 import copy
 from contextlib import redirect_stderr
+import hashlib
+import hmac
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import io
 import json
@@ -25,7 +27,7 @@ from unittest.mock import Mock, patch
 from scripts.validation_catalog import catalog_modules, validate_snapshot
 from scripts.validation_report import check_result
 from scripts.select_validation_cases import select_validation_cases, sweepable_cases
-from scripts.validation_scanner_usage.client import Client, Evidence, ProbeError, bucket_view, endpoint_url, run_command, sha256
+from scripts.validation_scanner_usage.client import Client, Evidence, ProbeError, bucket_view, canonical_sigv4_target, endpoint_url, run_command, sha256
 from scripts.validation_scanner_usage.contracts import CASES, assertion_id, catalog_module, select_cases
 from scripts.validation_scanner_usage.cycle import CycleTracker
 from scripts.validation_scanner_usage.helm_checkpoint import FIXTURE, FIXTURE_SHA256, check_snapshot
@@ -86,6 +88,9 @@ class FakeClient:
         self.pending = False
         self.observed = False
         self.malformed = False
+        self.leader_epoch = 1
+        self.reset_next_cycle = None
+        self.reset_requests = []
 
     def s3(self, operation, *arguments, endpoint_index=0):
         self.last_evidence = self.evidence.save("fake-s3", {"operation": operation, "arguments": list(map(str, arguments)),
@@ -134,10 +139,13 @@ class FakeClient:
             raise AssertionError(operation)
         return {}
 
-    def admin(self, path="/rustfs/admin/v3/datausageinfo", endpoint_index=0):
+    def admin(self, path="/rustfs/admin/v5/dataUsage?view=DETAIL", endpoint_index=0):
         if self.malformed:
             raise ProbeError("Admin returned invalid JSON")
-        value = {"scanner_cycle": self.serial, "scanner_epoch": 1, "usage_snapshot_complete": True,
+        if path == "/rustfs/admin/v5/scanner":
+            return {"name": "scanner", "etag": '"scanner-revision"'}
+        value = {"scanner_cycle": self.reset_next_cycle if self.reset_next_cycle is not None else self.serial,
+                 "scanner_epoch": self.leader_epoch, "usage_snapshot_complete": True,
                  "usage_snapshot_converged": not self.pending, "buckets_usage": {}}
         for bucket, rows in self.buckets.items():
             value["buckets_usage"][bucket] = {"objects_count": len({row["Key"] for row in rows}),
@@ -148,6 +156,23 @@ class FakeClient:
                 "usage_certification": None if self.observed else certificate(self.serial)}
         self.last_evidence = self.evidence.save("fake-admin", value)
         return value
+
+    def admin_post(self, path, body, endpoint_index=0):
+        if self.malformed:
+            raise ProbeError("Admin returned invalid JSON")
+        payload = json.loads(body)
+        assert path == "/rustfs/admin/v5/scanner:resetUsage" and payload["validateOnly"] is False
+        assert payload["etag"] == '"scanner-revision"' and payload["reason"] and payload["requestId"]
+        self.reset_requests.append((path, payload))
+        previous_cycle = self.reset_next_cycle if self.reset_next_cycle is not None else self.serial
+        self.leader_epoch += 1
+        self.reset_next_cycle = previous_cycle + 1
+        value = {"status": "reset", "mode": "full-rebuild", "usage_state": "bootstrap-pending",
+                 "leader_epoch": self.leader_epoch, "next_cycle": self.reset_next_cycle,
+                 "reset_paths": ["buckets/.usage.v2.json"]}
+        self.last_evidence = self.evidence.save("fake-admin-post", {"path": path, "body": payload, "response": value})
+        return {"name": "operations/scanner-reset-f8ebe75e-4751-4bd7-a5c6-6b638ca4001d", "done": True,
+                "metadata": {"state": "SUCCEEDED", "target": "scanner"}, "response": {"state": "COMPLETED", "reset": value}}
 
 
 class ValueContractTests(unittest.TestCase):
@@ -242,6 +267,51 @@ class ValueContractTests(unittest.TestCase):
                 bucket_view(snapshot({"objects_count": 1, "size": 8, "usage_value_state": state}), "bucket")
             self.assertEqual(error.exception.verdict, "FAIL")
 
+    def test_signed_admin_requests_canonicalize_path_and_query_separately(self):
+        self.assertEqual(canonical_sigv4_target("/rustfs/admin/v5/dataUsage?view=DETAIL&a=2&a=1"),
+                         ("/rustfs/admin/v5/dataUsage", "a=1&a=2&view=DETAIL"))
+        self.assertEqual(canonical_sigv4_target("/rustfs/admin/v5/dataUsage?view=DETAIL"),
+                         ("/rustfs/admin/v5/dataUsage", "view=DETAIL"))
+        captured = {}
+        class Response:
+            code = 200
+            headers = {"x-amz-request-id": "unit-request"}
+            def read(self, _limit):
+                return b'{"ok": true}'
+            def __enter__(self):
+                return self
+            def __exit__(self, *_exc):
+                return False
+        def fake_open(req, timeout=None):
+            captured["url"] = req.full_url
+            captured["headers"] = {key.lower(): value for key, value in req.header_items()}
+            return Response()
+        with tempfile.TemporaryDirectory() as directory:
+            client = Client(["http://data.invalid:9000"], ["http://example.invalid"], Evidence(directory), environment={
+                "RUSTFS_ACCESS_KEY": "unit-access", "RUSTFS_SECRET_KEY": "unit-secret"})
+            target = "/rustfs/admin/v5/dataUsage?view=DETAIL&a=2&a=1"
+            with patch.object(client.http, "open", side_effect=fake_open):
+                self.assertEqual(client.admin(target), {"ok": True})
+            self.assertEqual(captured["url"], "http://example.invalid" + target)
+            headers = captured["headers"]
+            stamp = headers["x-amz-date"]
+            day = stamp[:8]
+            payload = hashlib.sha256(b"").hexdigest()
+            signed = "host;x-amz-content-sha256;x-amz-date"
+            canonical = ("GET\n/rustfs/admin/v5/dataUsage\na=1&a=2&view=DETAIL\n"
+                         f"host:{headers['host']}\n"
+                         f"x-amz-content-sha256:{headers['x-amz-content-sha256']}\n"
+                         f"x-amz-date:{stamp}\n\n{signed}\n{payload}")
+            scope = f"{day}/us-east-1/s3/aws4_request"
+            message = "AWS4-HMAC-SHA256\n" + stamp + "\n" + scope + "\n" + hashlib.sha256(canonical.encode()).hexdigest()
+            key = ("AWS4unit-secret").encode()
+            for part in (day, "us-east-1", "s3", "aws4_request"):
+                key = hmac.new(key, part.encode(), hashlib.sha256).digest()
+            signature = hmac.new(key, message.encode(), hashlib.sha256).hexdigest()
+            self.assertEqual(
+                headers["authorization"],
+                f"AWS4-HMAC-SHA256 Credential=unit-access/{scope}, SignedHeaders={signed}, Signature={signature}")
+
     def test_signed_admin_requests_never_follow_redirects(self):
         received = []
         class RedirectHandler(BaseHTTPRequestHandler):
@@ -266,7 +336,7 @@ class ValueContractTests(unittest.TestCase):
             server.destination = "http://127.0.0.1/unused"
         origin = f"http://127.0.0.1:{servers[0].server_port}"
         with tempfile.TemporaryDirectory() as directory:
-            client = Client([origin], [], Evidence(directory), environment={
+            client = Client(["http://data.invalid:9000"], [origin], Evidence(directory), environment={
                 "RUSTFS_ACCESS_KEY": "unit-access", "RUSTFS_SECRET_KEY": "unit-secret", "AWS_SESSION_TOKEN": "unit-token"})
             for status in (301, 302, 303, 307, 308):
                 for destination in (origin + "/unexpected", f"http://127.0.0.1:{servers[1].server_port}/unexpected"):
@@ -276,9 +346,56 @@ class ValueContractTests(unittest.TestCase):
                         with self.assertRaisesRegex(ProbeError, f"HTTP {status}") as error:
                             client.admin()
                         self.assertEqual(error.exception.verdict, "FAIL")
-                        self.assertEqual(received, [(servers[0].server_port, "/rustfs/admin/v3/datausageinfo")])
+                        self.assertEqual(received, [(servers[0].server_port, "/rustfs/admin/v5/dataUsage?view=DETAIL")])
                         record = json.loads((Path(directory) / client.last_evidence).read_text())
-                        self.assertEqual((record["status"], record["url"]), (status, origin + "/rustfs/admin/v3/datausageinfo"))
+                        self.assertEqual((record["status"], record["url"]), (status, origin + "/rustfs/admin/v5/dataUsage?view=DETAIL"))
+
+    def test_signed_admin_post_includes_body_hash_and_content_type(self):
+        captured = {}
+        class Response:
+            code = 200
+            headers = {"x-amz-request-id": "unit-post"}
+            def read(self, _limit):
+                return b'{"status": "reset"}'
+            def __enter__(self):
+                return self
+            def __exit__(self, *_exc):
+                return False
+        def fake_open(req, timeout=None):
+            captured["method"] = req.get_method()
+            captured["data"] = req.data
+            captured["url"] = req.full_url
+            captured["headers"] = {key.lower(): value for key, value in req.header_items()}
+            return Response()
+        with tempfile.TemporaryDirectory() as directory:
+            client = Client(["http://data.invalid:9000"], ["http://example.invalid"], Evidence(directory), environment={
+                "RUSTFS_ACCESS_KEY": "unit-access", "RUSTFS_SECRET_KEY": "unit-secret"})
+            body = b'{"mode":"full-rebuild"}'
+            target = "/rustfs/admin/v5/scanner:resetUsage"
+            with patch.object(client.http, "open", side_effect=fake_open):
+                self.assertEqual(client.admin_post(target, body), {"status": "reset"})
+            self.assertEqual((captured["method"], captured["data"], captured["url"]),
+                             ("POST", body, "http://example.invalid" + target))
+            headers = captured["headers"]
+            self.assertEqual(headers["content-type"], "application/json")
+            stamp = headers["x-amz-date"]
+            day = stamp[:8]
+            payload = hashlib.sha256(body).hexdigest()
+            signed = "content-type;host;x-amz-content-sha256;x-amz-date"
+            canonical = ("POST\n" + target.replace(":", "%3A") + "\n\n"
+                         f"content-type:{headers['content-type']}\n"
+                         f"host:{headers['host']}\n"
+                         f"x-amz-content-sha256:{payload}\n"
+                         f"x-amz-date:{stamp}\n\n{signed}\n{payload}")
+            scope = f"{day}/us-east-1/s3/aws4_request"
+            message = "AWS4-HMAC-SHA256\n" + stamp + "\n" + scope + "\n" + hashlib.sha256(canonical.encode()).hexdigest()
+            key = ("AWS4unit-secret").encode()
+            for part in (day, "us-east-1", "s3", "aws4_request"):
+                key = hmac.new(key, part.encode(), hashlib.sha256).digest()
+            signature = hmac.new(key, message.encode(), hashlib.sha256).hexdigest()
+            self.assertEqual(
+                headers["authorization"],
+                f"AWS4-HMAC-SHA256 Credential=unit-access/{scope}, SignedHeaders={signed}, Signature={signature}")
 
 
 class RunnerTests(unittest.TestCase):
@@ -316,13 +433,18 @@ class RunnerTests(unittest.TestCase):
                     probe.observed.append({"scanner_cycle": cycle})
                     return {"state": state, "size": size, "count": 1, "certificate": certificate, "metadata_available": True}
 
-                with patch.object(probe, "seed"), patch.object(probe, "wait_usage") as settle, patch.object(probe, "sample", sample):
+                estimate = {"observed": {"objects": 1, "size": 48}}
+                with (patch.object(probe, "seed"), patch.object(probe, "wait_usage") as settle,
+                      patch.object(probe, "sample", sample),
+                      patch.object(probe, "snapshot_estimate", return_value=estimate)):
                     if carried_size != 48:
                         with self.assertRaisesRegex(ProbeError, "Carried counters changed"):
                             probe.freshness()
                         continue
                     probe.freshness()
-                self.assertEqual(evidence.save.call_args.args[1]["published_cycles"], [9, 10])
+                stored = evidence.save.call_args.args[1]
+                self.assertEqual(stored["published_cycles"], [9, 10])
+                self.assertEqual(stored["snapshot_estimates"], [estimate] * 5)
                 self.assertEqual([call.kwargs["endpoint_index"] for call in fixture.put.call_args_list], [0, 1, 0, 1, 0])
                 self.assertEqual(settle.call_count, 2)
 
@@ -352,7 +474,9 @@ class RunnerTests(unittest.TestCase):
                     return {"state": state, "certificate": cert, "count": 64, "size": 67552,
                             "metadata_available": True}
 
-                with patch.object(probe, "seed"), patch.object(probe, "wait_usage"), patch.object(probe, "sample", sample):
+                with (patch.object(probe, "seed"), patch.object(probe, "wait_usage"),
+                      patch.object(probe, "sample", sample),
+                      patch.object(probe, "snapshot_estimate", return_value={})):
                     with self.assertRaises(ProbeError) as error:
                         probe.freshness()
                 self.assertEqual(error.exception.verdict, verdict)
@@ -370,10 +494,219 @@ class RunnerTests(unittest.TestCase):
             probe.observed.append({"scanner_epoch": 1, "scanner_cycle": cycle})
             return {"state": state, "certificate": cert, "count": 1, "size": 8, "metadata_available": True}
 
-        with patch.object(probe, "seed"), patch.object(probe, "wait_usage"), patch.object(probe, "sample", sample):
+        with (patch.object(probe, "seed"), patch.object(probe, "wait_usage"),
+              patch.object(probe, "sample", sample),
+              patch.object(probe, "snapshot_estimate", return_value={})):
             with patch("scripts.validation_scanner_usage.runner.time.monotonic", side_effect=[0, 0, 0, 20]):
                 with self.assertRaisesRegex(ProbeError, "1 of 2") as error:
                     probe.freshness()
+        self.assertEqual(error.exception.verdict, "BLOCKED")
+        self.assertFalse(probe.passed)
+
+    @staticmethod
+    def snapshot_estimate_client(snapshot_value, account_value, paths):
+        def admin(path="/rustfs/admin/v5/dataUsage?view=DETAIL", endpoint_index=0):
+            paths.append(path)
+            if path == "/rustfs/admin/v5/dataUsage?view=DETAIL":
+                return copy.deepcopy(snapshot_value)
+            if path == "/rustfs/admin/v5/account/usage?view=DETAIL":
+                return copy.deepcopy(account_value)
+            raise AssertionError(path)
+        return SimpleNamespace(admin=admin)
+
+    @staticmethod
+    def snapshot_estimate_payloads():
+        snapshot_value = snapshot(
+            {"objects_count": 10, "size": 100, "usage_value_state": "carried",
+             "usage_certification": certificate(3)},
+            snapshot_view=True,
+            observed_buckets={"bucket": {
+                "objects": 25, "size": 250,
+                "completed_at": {"secs_since_epoch": 1800000001, "nanos_since_epoch": 500000000}}})
+        account_value = {"buckets": [{
+            "name": "bucket", "objects": 10, "size": 100, "usage_value_state": "carried",
+            "usage_updated_at": 1800000000000, "initial_scan": False,
+            "scan_progress": {"stage": "completed", "updated_at": 1800000001500,
+                              "objects": 25, "size": 250, "sources_observed": 2, "sources_total": 2,
+                              "partial": False, "converged": True}}]}
+        return snapshot_value, account_value
+
+    def test_snapshot_estimate_validates_separate_estimate_and_preserved_certification(self):
+        snapshot_value, account_value = self.snapshot_estimate_payloads()
+        paths = []
+        probe = PublicProbe(self.snapshot_estimate_client(snapshot_value, account_value, paths),
+                            Mock(), Mock(), options())
+        result = probe.snapshot_estimate("bucket")
+        self.assertEqual(result["observed"], {"objects": 25, "size": 250, "completed_at_ms": 1800000001500})
+        self.assertEqual(result["row"]["state"], "carried")
+        self.assertEqual(result["row"]["count"], 10)
+        self.assertEqual(result["account_progress"]["stage"], "completed")
+        self.assertEqual(paths, ["/rustfs/admin/v5/dataUsage?view=DETAIL",
+                                 "/rustfs/admin/v5/account/usage?view=DETAIL"])
+
+    def test_snapshot_estimate_requires_completed_consistent_account_progress(self):
+        cases = {
+            "missing_snapshot_view": (lambda s, a: s.pop("snapshot_view"), None, "UNSUPPORTED"),
+            "disabled_snapshot_view": (lambda s, a: s.update(snapshot_view=False), None, "FAIL"),
+            "malformed_observed_map": (lambda s, a: s.update(observed_buckets=[]), None, "FAIL"),
+            "malformed_objects": (lambda s, a: s["observed_buckets"]["bucket"].update(objects=True), None, "FAIL"),
+            "negative_size": (lambda s, a: s["observed_buckets"]["bucket"].update(size=-1), None, "FAIL"),
+            "bad_time": (lambda s, a: s["observed_buckets"]["bucket"].update(
+                completed_at={"secs_since_epoch": 1, "nanos_since_epoch": 10**9}), None, "FAIL"),
+            "zero_time": (lambda s, a: s["observed_buckets"]["bucket"].update(
+                completed_at={"secs_since_epoch": 0, "nanos_since_epoch": 0}), None, "FAIL"),
+            "observed_row": (lambda s, a: s["buckets_usage"]["bucket"].update(
+                usage_value_state="observed", usage_certification=None), None, "FAIL"),
+            "wrong_stage": (lambda s, a: a["buckets"][0]["scan_progress"].update(stage="scanning"), None, "FAIL"),
+            "partial_progress": (lambda s, a: a["buckets"][0]["scan_progress"].update(partial=True), None, "FAIL"),
+            "unconverged_progress": (lambda s, a: a["buckets"][0]["scan_progress"].update(converged=False), None, "FAIL"),
+            "incomplete_sources": (lambda s, a: a["buckets"][0]["scan_progress"].update(sources_observed=1), None, "FAIL"),
+            "zero_sources": (lambda s, a: a["buckets"][0]["scan_progress"].update(
+                sources_observed=0, sources_total=0), None, "FAIL"),
+            "zero_progress_time": (lambda s, a: a["buckets"][0]["scan_progress"].update(updated_at=0), None, "FAIL"),
+            "non_integer_progress_time": (lambda s, a: a["buckets"][0]["scan_progress"].update(updated_at="1"), None, "FAIL"),
+            "non_integer_progress_counters": (lambda s, a: a["buckets"][0]["scan_progress"].update(objects=True), None, "FAIL"),
+            "initial_scan_flag": (lambda s, a: a["buckets"][0].update(initial_scan=True), None, "FAIL"),
+            "replaced_objects": (lambda s, a: a["buckets"][0].update(objects=25), None, "FAIL"),
+            "replaced_size": (lambda s, a: a["buckets"][0].update(size=250), None, "FAIL"),
+            "unknown_state": (lambda s, a: a["buckets"][0].update(usage_value_state="observed"), None, "FAIL"),
+            "zero_requested_time": (lambda s, a: a["buckets"][0].update(usage_updated_at=0), None, "FAIL"),
+            "missing_buckets": (lambda s, a: a.pop("buckets"), None, "FAIL"),
+            "duplicate_bucket": (lambda s, a: a["buckets"].append(copy.deepcopy(a["buckets"][0])), None, "FAIL"),
+        }
+        for name, (mutate, _, verdict) in cases.items():
+            with self.subTest(name=name):
+                snapshot_value, account_value = self.snapshot_estimate_payloads()
+                mutate(snapshot_value, account_value)
+                paths = []
+                probe = PublicProbe(self.snapshot_estimate_client(snapshot_value, account_value, paths),
+                                    Mock(), Mock(), options())
+                with self.assertRaises(ProbeError) as error:
+                    probe.snapshot_estimate("bucket")
+                self.assertEqual(error.exception.verdict, verdict, name)
+
+    def test_snapshot_estimate_tolerates_a_publication_between_admin_reads(self):
+        snapshot_value, account_value = self.snapshot_estimate_payloads()
+        account_value["buckets"][0].update(
+            objects=11, size=110, usage_updated_at=1800000002000,
+            scan_progress={"stage": "completed", "updated_at": 1800000002500,
+                           "objects": 26, "size": 260, "sources_observed": 2, "sources_total": 2,
+                           "partial": False, "converged": True})
+        paths = []
+        probe = PublicProbe(self.snapshot_estimate_client(snapshot_value, account_value, paths),
+                            Mock(), Mock(), options())
+        result = probe.snapshot_estimate("bucket")
+        self.assertEqual(result["observed"], {"objects": 25, "size": 250, "completed_at_ms": 1800000001500})
+        self.assertEqual(result["account_progress"]["updated_at"], 1800000002500)
+
+    def test_snapshot_estimate_allows_carried_to_certified_transition_and_requires_monotonic_times(self):
+        snapshot_value, account_value = self.snapshot_estimate_payloads()
+        account_value["buckets"][0].update(
+            objects=12, size=120, usage_value_state="certified", usage_updated_at=1800000002000)
+        account_value["buckets"][0].pop("scan_progress")
+        paths = []
+        probe = PublicProbe(self.snapshot_estimate_client(snapshot_value, account_value, paths),
+                            Mock(), Mock(), options())
+        self.assertIsNone(probe.snapshot_estimate("bucket"))
+        self.assertEqual(paths, ["/rustfs/admin/v5/dataUsage?view=DETAIL",
+                                 "/rustfs/admin/v5/account/usage?view=DETAIL"])
+
+        cases = {
+            "certified_transition_same_certificate": lambda s, a: a["buckets"][0].update(
+                usage_value_state="certified", usage_updated_at=1800000000000, objects=12, size=120),
+            "certificate_time_backwards": lambda s, a: a["buckets"][0].update(
+                usage_updated_at=1799999999999),
+            "progress_time_backwards": lambda s, a: a["buckets"][0]["scan_progress"].update(
+                updated_at=1800000001499),
+        }
+        for name, mutate in cases.items():
+            with self.subTest(name=name):
+                snapshot_value, account_value = self.snapshot_estimate_payloads()
+                if name == "certified_transition_same_certificate":
+                    account_value["buckets"][0].pop("scan_progress")
+                mutate(snapshot_value, account_value)
+                probe = PublicProbe(self.snapshot_estimate_client(snapshot_value, account_value, []),
+                                    Mock(), Mock(), options())
+                with self.assertRaises(ProbeError) as error:
+                    probe.snapshot_estimate("bucket")
+                self.assertEqual(error.exception.verdict, "FAIL", name)
+
+    def test_snapshot_estimate_accepts_transitions_and_frozen_minimum_completion_time(self):
+        # certified -> carried with mark_carried preserving certificate time and totals.
+        snapshot_value, account_value = self.snapshot_estimate_payloads()
+        snapshot_value["buckets_usage"]["bucket"]["usage_value_state"] = "certified"
+        account_value["buckets"][0]["usage_value_state"] = "carried"
+        probe = PublicProbe(self.snapshot_estimate_client(snapshot_value, account_value, []),
+                            Mock(), Mock(), options())
+        result = probe.snapshot_estimate("bucket")
+        self.assertEqual(result["row"]["state"], "certified")
+        self.assertEqual(result["account_progress"]["stage"], "completed")
+
+        # Same-certificate omission (baseline race, companion timeout, or
+        # repopulation) is treated as no evidence rather than a false FAIL.
+        account_value["buckets"][0].pop("scan_progress")
+        paths = []
+        probe = PublicProbe(self.snapshot_estimate_client(snapshot_value, account_value, paths),
+                            Mock(), Mock(), options())
+        self.assertIsNone(probe.snapshot_estimate("bucket"))
+        self.assertEqual(paths, ["/rustfs/admin/v5/dataUsage?view=DETAIL",
+                                 "/rustfs/admin/v5/account/usage?view=DETAIL"])
+        snapshot_value, account_value = self.snapshot_estimate_payloads()
+        account_value["buckets"][0].pop("scan_progress")
+        probe = PublicProbe(self.snapshot_estimate_client(snapshot_value, account_value, []),
+                            Mock(), Mock(), options())
+        self.assertIsNone(probe.snapshot_estimate("bucket"))
+
+        # A newer carried certificate drops the estimate without a newer observation.
+        snapshot_value, account_value = self.snapshot_estimate_payloads()
+        account_value["buckets"][0].update(usage_updated_at=1800000002000, objects=11, size=110)
+        account_value["buckets"][0].pop("scan_progress")
+        probe = PublicProbe(self.snapshot_estimate_client(snapshot_value, account_value, []),
+                            Mock(), Mock(), options())
+        self.assertIsNone(probe.snapshot_estimate("bucket"))
+
+        # The minimum source completion time can stay frozen while newer counters publish.
+        snapshot_value, account_value = self.snapshot_estimate_payloads()
+        account_value["buckets"][0]["scan_progress"].update(objects=26, size=260)
+        probe = PublicProbe(self.snapshot_estimate_client(snapshot_value, account_value, []),
+                            Mock(), Mock(), options())
+        result = probe.snapshot_estimate("bucket")
+        self.assertEqual(result["observed"], {"objects": 25, "size": 250, "completed_at_ms": 1800000001500})
+        self.assertEqual((result["account_progress"]["objects"], result["account_progress"]["size"]), (26, 260))
+
+    def test_snapshot_estimate_requires_measured_row_and_present_estimate(self):
+        snapshot_value, account_value = self.snapshot_estimate_payloads()
+        for missing_row, missing_estimate in ((True, False), (False, True)):
+            with self.subTest(missing_row=missing_row, missing_estimate=missing_estimate):
+                value = copy.deepcopy(snapshot_value)
+                if missing_row:
+                    value["buckets_usage"] = {}
+                if missing_estimate:
+                    value["observed_buckets"] = {}
+                paths = []
+                probe = PublicProbe(self.snapshot_estimate_client(value, account_value, paths),
+                                    Mock(), Mock(), options())
+                self.assertIsNone(probe.snapshot_estimate("bucket"))
+                self.assertEqual(paths, ["/rustfs/admin/v5/dataUsage?view=DETAIL"])
+
+    def test_freshness_requires_a_separate_snapshot_estimate(self):
+        fixture = Mock()
+        fixture.create.return_value = "bucket"
+        fixture.oracle.return_value = ({"count": 1, "size": 48}, "listed")
+        probe = PublicProbe(Mock(), fixture, Mock(), options(poll_interval=0, freshness_samples=1))
+        frames = iter([(8, "certified", certificate(8)), (9, "carried", certificate(8))])
+
+        def sample(_bucket):
+            cycle, state, cert = next(frames)
+            probe.observed.append({"scanner_epoch": 1, "scanner_cycle": cycle})
+            return {"state": state, "certificate": cert, "count": 1, "size": 48,
+                    "metadata_available": True}
+
+        with (patch.object(probe, "seed"), patch.object(probe, "wait_usage"),
+              patch.object(probe, "sample", sample),
+              patch.object(probe, "snapshot_estimate", return_value=None)):
+            with self.assertRaisesRegex(ProbeError, "verified snapshot estimate") as error:
+                probe.freshness()
         self.assertEqual(error.exception.verdict, "BLOCKED")
         self.assertFalse(probe.passed)
 
@@ -707,14 +1040,14 @@ class RunnerTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as directory:
             environment = {"RUSTFS_ACCESS_KEY": "unit-access", "RUSTFS_SECRET_KEY": "unit-secret",
                            "HTTPS_PROXY": "http://proxy.invalid", "http_proxy": "http://proxy.invalid"}
-            client = Client(["http://example.invalid"], [], Evidence(directory), environment=environment)
+            client = Client(["http://data.invalid:9000"], ["http://example.invalid"], Evidence(directory), environment=environment)
             self.assertNotIn("HTTPS_PROXY", client.environment)
             self.assertNotIn("http_proxy", client.environment)
             self.assertEqual(client.environment["NO_PROXY"], "*")
 
     def test_failed_request_retains_service_code_without_credentials(self):
         with tempfile.TemporaryDirectory() as directory:
-            client = Client(["http://example.invalid"], [], Evidence(directory), environment={
+            client = Client(["http://data.invalid:9000"], ["http://example.invalid"], Evidence(directory), environment={
                 "RUSTFS_ACCESS_KEY": "unit-access-secret", "RUSTFS_SECRET_KEY": "unit-signing-secret"})
             response = {"command": ["aws"], "exit_code": 1, "timed_out": False, "duration_seconds": 1,
                         "stdout": "", "stderr": "An error occurred (ServiceUnavailable): unit-signing-secret unit-access-secret"}
@@ -728,12 +1061,92 @@ class RunnerTests(unittest.TestCase):
 
     def test_admin_timeout_is_infra_error_and_retains_evidence(self):
         with tempfile.TemporaryDirectory() as directory:
-            client = Client(["http://example.invalid"], [], Evidence(directory), environment={
+            client = Client(["http://data.invalid:9000"], ["http://example.invalid"], Evidence(directory), environment={
                 "RUSTFS_ACCESS_KEY": "unit-access", "RUSTFS_SECRET_KEY": "unit-secret"})
             with patch.object(client.http, "open", side_effect=TimeoutError("socket deadline")), self.assertRaises(ProbeError) as error:
                 client.admin()
             self.assertEqual(error.exception.verdict, "INFRA_ERROR")
             self.assertTrue((Path(directory) / client.last_evidence).is_file())
+
+
+    def test_usage_25_reset_recovery_public_probe_and_failures(self):
+        case, = select_cases("USAGE-25")
+        self.assertEqual(case.scenario, "reset-recovery")
+        result = self.run_case(case, convergence_timeout=0.5)
+        self.assertEqual(result["verdict"], "BLOCKED", result)
+        self.assertEqual([item["status"] for item in result["assertions"]], ["PASS", "BLOCKED"], result)
+        self.assertEqual(len(self.client.reset_requests), 1)
+        evidence_path, = (self.directory / "evidence" / case.id).glob("*-assertion.json")
+        evidence = json.loads(evidence_path.read_text())
+        self.assertEqual(evidence["reset"]["usage_state"], "bootstrap-pending")
+        self.assertEqual(evidence["reset"]["reset_paths"], ["buckets/.usage.v2.json"])
+        self.assertGreater(evidence["after_reset"]["scanner_epoch"], evidence["before_reset"]["scanner_epoch"])
+        self.assertGreaterEqual(evidence["after_reset"]["scanner_cycle"], evidence["reset"]["next_cycle"])
+        for mutation, expected in (
+            ("status", "did not report a bootstrap-pending reset"),
+            ("leader", "leader epoch above the previous"),
+            ("cycle", "cycle fence above the previous"),
+            ("primary", "primary usage slot"),
+            ("paths", "outside the scanner usage-state files"),
+            ("adopt", "did not publish at or above the reset leader epoch"),
+        ):
+            def configure(client, mutation=mutation):
+                original_post = client.admin_post
+                def admin_post(path, body, endpoint_index=0):
+                    receipt = original_post(path, body, endpoint_index)
+                    value = receipt["response"]["reset"]
+                    if mutation == "status":
+                        value["status"] = "accepted"
+                    elif mutation == "leader":
+                        value["leader_epoch"] = client.leader_epoch - 1
+                    elif mutation == "cycle":
+                        value["next_cycle"] = client.reset_next_cycle - 1
+                    elif mutation == "primary":
+                        value["reset_paths"] = ["buckets/.usage.json"]
+                    elif mutation == "paths":
+                        value["reset_paths"] = ["buckets/.usage.v2.json", "buckets/.other.json"]
+                    elif mutation == "adopt":
+                        client.leader_epoch = 1
+                        client.reset_next_cycle = 1
+                    return receipt
+                client.admin_post = admin_post
+            with self.subTest(mutation=mutation):
+                failed = self.run_case(case, configure=configure, convergence_timeout=0.2)
+                self.assertEqual(failed["assertions"][0]["status"], "FAIL", failed)
+                self.assertIn(expected, failed["reason"])
+
+    def test_usage_25_reset_recovery_ignores_stale_cache_and_unpublished_polls(self):
+        case, = select_cases("USAGE-25")
+        def configure(client):
+            original_post = client.admin_post
+            original_admin = client.admin
+            state = {"posts": 0, "polls": 0}
+            def admin_post(path, body, endpoint_index=0):
+                receipt = original_post(path, body, endpoint_index)
+                state["posts"] += 1
+                return receipt
+            def admin(path="/rustfs/admin/v5/dataUsage?view=DETAIL", endpoint_index=0):
+                if state["posts"] == 0:
+                    return original_admin(path, endpoint_index=endpoint_index)
+                state["polls"] += 1
+                if state["polls"] == 1:
+                    stale = original_admin(path, endpoint_index=endpoint_index)
+                    stale["scanner_epoch"] = 1
+                    stale["scanner_cycle"] = client.serial
+                    return stale
+                if state["polls"] == 2:
+                    return unpublished_snapshot()
+                return original_admin(path, endpoint_index=endpoint_index)
+            client.admin_post = admin_post
+            client.admin = admin
+        result = self.run_case(case, configure=configure, convergence_timeout=0.5)
+        self.assertEqual(result["assertions"][0]["status"], "PASS", result)
+        samples_path, = (self.directory / "evidence" / case.id).glob("*-usage-samples.json")
+        samples = json.loads(samples_path.read_text())
+        ignored = [row for row in samples if row.get("ignored_pre_reset")]
+        self.assertEqual([row["scanner_epoch"] for row in ignored[:2]], [1, None])
+        self.assertTrue(samples[-1]["view"]["converged"])
+        self.assertGreaterEqual(samples[-1]["scanner_epoch"], 2)
 
 
 class NativeTests(unittest.TestCase):
@@ -745,11 +1158,11 @@ class NativeTests(unittest.TestCase):
         self.name = "scanner::tests::usage_exact_fixture"
         self.ids = [assertion_id(self.case, index) for index in range(len(self.case.assertions))]
 
-    def manifest(self, *, missing=False, cleanup="PASS", zero=False, fail=False):
+    def manifest(self, *, missing=False, cleanup="PASS", zero=False, fail=False, evidence=None):
         binary = self.root / "native-test"
         output = ["running 1 test", f"test {self.name} ... ok"]
         output += ["usage_assertion: " + json.dumps({"case_id": self.case.design_id, "assertion_id": identifier,
-                    "status": "PASS", "evidence": {"test_double": True}}) for identifier in self.ids if not missing]
+                    "status": "PASS", "evidence": evidence or {"test_double": True}}) for identifier in self.ids if not missing]
         output += ["usage_cleanup: " + json.dumps({"case_id": self.case.design_id, "status": cleanup}),
                    "test result: ok. 1 passed; 0 failed; 0 ignored; 20 filtered out;"]
         if zero:
@@ -774,6 +1187,63 @@ class NativeTests(unittest.TestCase):
             with self.subTest(values=values), self.assertRaises(ProbeError) as error:
                 self.run_native(self.manifest(**values))
             self.assertEqual(error.exception.cleanup_status, "FAIL")
+
+    def test_recreation_requires_separate_exact_quota_and_prefix_tests(self):
+        self.case, = select_cases("USAGE-11")
+        for identifier, name, evidence, bad in (
+            ("USAGE-11-A03", "data_usage::tests::persisted_bucket_usage_rejects_stale_bucket_incarnation",
+             {"matching_bytes": 4096, "stale_bytes": None, "disk_lookup_failed": True, "after_corruption_bytes": None},
+             {"matching_bytes": True, "stale_bytes": 4096, "disk_lookup_failed": False, "after_corruption_bytes": 0}),
+            ("USAGE-11-A04", "prefix_usage::tests::bucket_prefix_usage_reads_live_disk_incarnation_and_fails_closed",
+             {"incarnation_changed": True, "previous_bytes": 42, "legacy_bytes": 99, "sets_reporting": 0, "objects": 0, "bytes": 0},
+             {"incarnation_changed": False, "previous_bytes": 0, "legacy_bytes": 0, "sets_reporting": 1, "objects": False, "bytes": 42}),
+        ):
+            self.name = name
+            self.ids = [identifier]
+            manifest = self.manifest(evidence=evidence)
+            self.assertEqual(self.run_native(manifest)[identifier]["native_evidence"], [evidence])
+            manifest["cases"]["USAGE-11"]["tests"][0]["test"] = name.split("::")[-1]
+            with self.assertRaisesRegex(ProbeError, "requires native test"):
+                self.run_native(manifest)
+            with self.assertRaisesRegex(ProbeError, "omitted required assertion evidence"):
+                self.run_native(self.manifest(missing=True))
+            for key, value in bad.items():
+                incomplete = dict(evidence)
+                del incomplete[key]
+                for row in (incomplete, {**evidence, key: value}):
+                    with self.subTest(identifier=identifier, row=row):
+                        with self.assertRaises(ProbeError) as error:
+                            evaluate_native_assertion(self.case, identifier, row)
+                        self.assertEqual(error.exception.verdict, "FAIL")
+
+    def test_recreation_preserves_certificates_and_accepts_only_full_source_observations(self):
+        self.case, = select_cases("USAGE-11")
+        self.name = "data_usage::tests::companion_projection::post_baseline_observation_only_companion_retains_certified_buckets_and_full_source_observations"
+        self.ids = ["USAGE-11-A05"]
+        retained = {"objects": 4, "bytes": 400, "timestamp_preserved": True, "converged": True,
+                    "complete": True, "certified": True, "hot_visible": False, "partial_visible": False}
+        evidence = {
+            "sets": 2, "incomplete_sources": 1, "complete_sources": 2, "incarnation_changed": True,
+            "missing_set": retained, "stale_identity": retained, "recreated": retained,
+            "observed_bytes": 5000, "observed": True, "display_bytes": 5400, "quota_bytes": 400,
+        }
+        manifest = self.manifest(evidence=evidence)
+        self.assertEqual(self.run_native(manifest)[self.ids[0]]["native_evidence"], [evidence])
+        manifest["cases"]["USAGE-11"]["tests"][0]["test"] = self.name.split("::")[-1]
+        with self.assertRaisesRegex(ProbeError, "requires native test"):
+            self.run_native(manifest)
+        with self.assertRaisesRegex(ProbeError, "omitted required assertion evidence"):
+            self.run_native(self.manifest(missing=True))
+        for field, value in evidence.items():
+            mutations = [{}] if isinstance(value, dict) else [not value if type(value) is bool else value + 1]
+            if isinstance(value, dict):
+                for key, original in value.items():
+                    mutations.append({k: v for k, v in value.items() if k != key})
+                    mutations.append({**value, key: not original if type(original) is bool else original + 1})
+            for replacement in mutations + [None]:
+                with self.subTest(field=field, replacement=replacement), self.assertRaises(ProbeError) as error:
+                    evaluate_native_assertion(self.case, self.ids[0], {**evidence, field: replacement})
+                self.assertEqual(error.exception.verdict, "FAIL")
 
     def test_native_child_stack_uses_a_default_and_preserves_the_callers_setting(self):
         for inherited, expected in ((None, "4194304"), ("8388608", "8388608")):
@@ -1026,12 +1496,12 @@ class RegistrationTests(unittest.TestCase):
                 results = [execute_case(case, directory, options(execution="native", endpoints=[]), PROVENANCE, client_factory=client)
                            for case in select_cases("all")]
                 client.assert_not_called()
-            self.assertEqual(len(results), 24)
+            self.assertEqual(len(results), 25)
             self.assertTrue(all(result["verdict"] == "BLOCKED" for result in results))
             self.assertTrue(all(result["profile"] == "native-test" and result["hit_count"] == 0 for result in results))
             self.assertTrue(all(result["cleanup_status"] == "PASS" for result in results))
             self.assertTrue(all(assertion["status"] == "BLOCKED" for result in results for assertion in result["assertions"]))
-            self.assertEqual(len(list((Path(directory) / "cases").glob("*.json"))), 24)
+            self.assertEqual(len(list((Path(directory) / "cases").glob("*.json"))), 25)
 
     def test_usage_rows_are_registered_without_rewriting_source_counts(self):
         catalog = json.loads((ROOT / "validation-cases.json").read_text())
@@ -1049,7 +1519,7 @@ class RegistrationTests(unittest.TestCase):
             [case["id"] for module in catalog_modules(catalog) for case in module["cases"]],
             source_and_local_ids,
         )
-        self.assertEqual(len(select_cases("all")), 24)
+        self.assertEqual(len(select_cases("all")), 25)
         self.assertEqual([case.number for case in select_cases("blackbox")], [1, 20])
         self.assertNotIn(CASES[0].id, [case for case, _ in sweepable_cases(catalog)])
         self.assertEqual(select_validation_cases(catalog, case=CASES[0].id), [(CASES[0].id, "scanner-usage-regressions")])
@@ -1072,8 +1542,38 @@ class RegistrationTests(unittest.TestCase):
                                   "--cases", "all", "--artifacts-dir", str(destination),
                                   "--candidate-manifest", str(Path(directory) / "not-a-manifest")], 10)
             self.assertEqual(result["exit_code"], 0, result)
-            self.assertEqual(len(json.loads(result["stdout"])["cases"]), 24)
+            self.assertEqual(len(json.loads(result["stdout"])["cases"]), 25)
             self.assertFalse(destination.exists())
+
+    def test_observations_cannot_change_quota_authority_even_with_a_pass_marker(self):
+        fixtures = [{"protocol": protocol, "primary_baseline": primary, "companion_size": size}
+                    for protocol in range(3)
+                    for primary, size in ((True, 0), (True, 1_000_000), (False, 1_000_000))]
+        cases = [
+            ("USAGE-08-A02", {"primary_buckets": 0, "legacy_bucket_sizes": 0, "quota_baseline_buckets": 0,
+                              "companion_buckets": 1, "partial": True},
+             [{"primary_buckets": 1}, {"legacy_bucket_sizes": 1}, {"quota_baseline_buckets": 1},
+              {"quota_baseline_buckets": False}, {"companion_buckets": 0}, {"partial": False}]),
+            ("USAGE-18-A03", {"admin_and_quota_byte_samples": [[250, 100], [250, 100]],
+                              "rejected_projected_writes": 2, "quota_memory_entries": 0,
+                              "persisted_canonical_unchanged": True},
+             [{"admin_and_quota_byte_samples": [[250, 100], [250, 250]]}, {"quota_memory_entries": 1},
+              {"rejected_projected_writes": 1}, {"persisted_canonical_unchanged": False}]),
+            ("USAGE-19-A02", {"validated_companion_fixtures": list(reversed(fixtures)), "legacy_primary_bytes": 1000,
+                              "durable_limit_bytes": 4096, "companion_only_legacy_admission": "UsageUnavailable"},
+             [{"validated_companion_fixtures": fixtures[:-1] + [fixtures[0]]},
+              {"validated_companion_fixtures": [dict(fixtures[0], protocol=False)] + fixtures[1:]},
+              {"legacy_primary_bytes": 0}, {"durable_limit_bytes": 1_000_000},
+              {"companion_only_legacy_admission": "Allowed"}]),
+        ]
+        for identifier, good, mutations in cases:
+            case, = select_cases(identifier.rsplit("-", 1)[0])
+            evaluate_native_assertion(case, identifier, good)
+            for bad in [dict(good, **mutation) for mutation in mutations] + [{"result": "PASS"}]:
+                with self.subTest(identifier=identifier, evidence=bad):
+                    with self.assertRaisesRegex(ProbeError, "quota isolation") as failure:
+                        evaluate_native_assertion(case, identifier, bad)
+                    self.assertEqual(failure.exception.verdict, "FAIL")
 
     def test_usage_24_contract_oracle_and_native_command_binding(self):
         case, = select_cases("USAGE-24")
@@ -1154,6 +1654,69 @@ class RegistrationTests(unittest.TestCase):
                                   native_manifest=manifest)
             self.assertEqual(result["verdict"], "PASS", result)
             self.assertEqual(result["assertions"][0]["native_evidence"][0]["hard_failures"], 0)
+
+    def test_usage_25_contract_oracle_and_native_command_binding(self):
+        case, = select_cases("USAGE-25")
+        self.assertEqual(case.id, "scanner.usage-25-usage-reset-recovery")
+        self.assertEqual(case.design_id, "USAGE-25")
+        expected_test = "scanner::tests::scanner_usage_state_reset_supersedes_bootstrap_marker_below_a_persisted_backup"
+        self.assertEqual(expected_native_test(case), expected_test)
+        self.assertEqual(NATIVE_TEST_BINDINGS["USAGE-25"]["crate"], "rustfs-scanner")
+        validate_native_binding(case, expected_test)
+        validate_native_binding(case, "scanner_usage_state_reset_supersedes_bootstrap_marker_below_a_persisted_backup")
+        with self.assertRaises(ProbeError) as mismatch:
+            validate_native_binding(case, "scanner::tests::other_reset_test")
+        self.assertEqual(mismatch.exception.verdict, "UNSUPPORTED")
+        good = {"cases": [{
+            "backup_epoch": 7, "leader_epoch": 8, "next_cycle": 42, "reset_above_backup": True,
+            "backup_removed": True, "usage_state": "bootstrap-pending", "startup_floor_epoch": 8,
+            "reset_paths": ["buckets/.usage.v2.json", "buckets/.usage.v2.json.bkp"],
+        }]}
+        evaluate_native_assertion(case, "USAGE-25-A02", good)
+        for evidence in (
+            {"cases": []},
+            {"cases": [dict(good["cases"][0], reset_above_backup=False)]},
+            {"cases": [dict(good["cases"][0], backup_removed=False)]},
+            {"cases": [dict(good["cases"][0], usage_state="certified")]},
+            {"cases": [dict(good["cases"][0], leader_epoch=7)]},
+            {"cases": [dict(good["cases"][0], startup_floor_epoch=7)]},
+            {"cases": [dict(good["cases"][0], reset_paths=["buckets/.usage.v2.json"])]},
+        ):
+            with self.subTest(evidence=evidence), self.assertRaises(ProbeError) as error:
+                evaluate_native_assertion(case, "USAGE-25-A02", evidence)
+            self.assertEqual(error.exception.verdict, "FAIL")
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            fake_bin = root / "rustfs-scanner"
+            payload = {"case_id": "USAGE-25", "assertion_id": "USAGE-25-A02", "status": "PASS", "evidence": good}
+            cleanup_payload = {"case_id": "USAGE-25", "status": "PASS"}
+            fake_bin.write_text(
+                f"#!{sys.executable}\nimport sys\n"
+                f"if '--list' in sys.argv:\n"
+                f"    print({(expected_test + ': test')!r})\n"
+                f"else:\n"
+                f"    print('running 1 test')\n"
+                f"    print({('test ' + expected_test + ' ... ok')!r})\n"
+                f"    print({('usage_assertion: ' + json.dumps(payload))!r})\n"
+                f"    print({('usage_cleanup: ' + json.dumps(cleanup_payload))!r})\n"
+                f"    print('test result: ok. 1 passed; 0 failed; 0 ignored; 0 filtered out;')\n"
+            )
+            fake_bin.chmod(0o700)
+            manifest = {
+                "schema_version": 1,
+                "source_commit": PROVENANCE["source_commit"],
+                "cases": {"USAGE-25": {"tests": [{
+                    "binary": str(fake_bin), "binary_sha256": sha256(fake_bin),
+                    "test": expected_test, "assertions": ["USAGE-25-A02"],
+                }]}},
+            }
+            def factory(*args, **kwargs):
+                self.client = FakeClient(*args, **kwargs)
+                return self.client
+            result = execute_case(case, root / "artifacts", options(convergence_timeout=0.2), PROVENANCE,
+                                  native_manifest=manifest, client_factory=factory)
+            self.assertEqual(result["verdict"], "PASS", result)
+            self.assertTrue(result["assertions"][1]["native_evidence"][0]["cases"][0]["backup_removed"])
 
 
 if __name__ == "__main__":

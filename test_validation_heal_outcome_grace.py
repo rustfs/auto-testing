@@ -403,7 +403,7 @@ class GraceProtocolTest(unittest.TestCase):
             tasks.append(clock.now); events.append(('task', clock.now))
             if len(tasks) == 1: return terminal(healthy_only=True)
             token = 'same' if mode == 'reused-token' else 'token-' + str(len(tasks))
-            admission = {'clientToken': token}; kwargs['admissions'].append(admission); admissions.append(admission)
+            admission = {'jobId': token}; kwargs['admissions'].append(admission); admissions.append(admission)
             if len(tasks) == 2:
                 if mode == 'late-original': clock.now = 1121
                 if mode == 'late-cleanup': clock.now = 1121; fleet.phase = 'clean'; return terminal(cleanup=True)

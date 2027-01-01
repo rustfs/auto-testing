@@ -3,12 +3,13 @@
 from __future__ import annotations
 
 from collections.abc import Callable, Sequence
-import json
 import re
 import time
-import urllib.error
-import urllib.request
 from urllib.parse import urlsplit
+from uuid import UUID
+
+from .expansion_v5 import ExpansionControl
+from .pool_v5 import plan_ready, required
 
 FORBIDDEN_DECOMMISSION_TEXTS = (
     ("Zero-Downtime Maintenance & Hot-Reload", False),
@@ -123,7 +124,7 @@ def diagnostic_messages(document) -> str:
             part = diagnostic_messages(item)
             if part:
                 messages.append(part)
-    for field in ("configCheck", "diff", "details"):
+    for field in ("configCheck", "diff", "details", "issues", "error"):
         if field in document:
             part = diagnostic_messages(document[field])
             if part:
@@ -199,6 +200,34 @@ def _dialog_button(page, name):
     return _button(dialog, name)
 
 
+ACTIONS = {
+    "maintenance/enter": "pools:enterMaintenance",
+    "config/check": "pools:checkConfig",
+    "preflight": "pools:preflightReload",
+    "reload": "pools:reload",
+}
+
+
+def _matches_submission(path, sent, submitted):
+    if not isinstance(submitted, dict):
+        return False
+    if "volumesSpec" in sent:
+        config = submitted.get("config") or {}
+        if config.get("source") != "INLINE" or not isinstance(config.get("pools"), list):
+            return False
+        if [pool.get("endpoints") for pool in config["pools"]] != [[v] for v in sent["volumesSpec"].split()]:
+            return False
+        sent = {k: v for k, v in sent.items() if k != "volumesSpec"}
+    if path in {"maintenance/enter", "reload"}:
+        try:
+            request = UUID(submitted["requestId"])
+        except (ValueError, KeyError, AttributeError, TypeError):
+            return False
+        if request.version != 4 or str(request) != submitted["requestId"]:
+            return False
+    return all(submitted.get(key) == value for key, value in sent.items())
+
+
 def _submit_response(
     page,
     path: str,
@@ -210,7 +239,7 @@ def _submit_response(
     def matching(response):
         return (
             _origin(response.url) == _origin(page.url)
-            and urlsplit(response.url).path == f"/rustfs/admin/v3/pools/{path}"
+            and urlsplit(response.url).path == f"/rustfs/admin/v5/{ACTIONS[path]}"
             and response.request.method == "POST"
         )
 
@@ -218,7 +247,7 @@ def _submit_response(
         click()
     response = pending.value
     submitted = response.request.post_data_json
-    if not isinstance(submitted, dict) or any(submitted.get(key) != value for key, value in sent.items()):
+    if not _matches_submission(path, sent, submitted):
         raise ValueError(f"Console submitted a different {path} request")
     try:
         result = response.json()
@@ -226,6 +255,19 @@ def _submit_response(
         result = {"message": response.text()} if not require_ok else None
     if require_ok and (not response.ok or not isinstance(result, dict)):
         raise RuntimeError(f"Console {path} request failed with HTTP {response.status}")
+    if response.ok and isinstance(result, dict):
+        if path == "reload":
+            if result.get("name") != f"operations/reload-pools-{submitted['requestId']}":
+                raise ValueError("Console received another reload operation")
+            result = dict(result, requestId=submitted["requestId"])
+        elif path == "preflight":
+            ready = (result.get("maintenanceActive") is True and result.get("etag") == submitted.get("etag")
+                     and plan_ready(result) and result["candidateVolumes"] == sent["volumesSpec"].split())
+            result = dict(result, readyForHotReload=ready)
+        elif path == "config/check":
+            valid = (result.get("valid") is True and result.get("issues") == []
+                     and result.get("candidateVolumes") == sent["volumesSpec"].split())
+            result = dict(result, canExitMaintenance=valid or result.get("canExitMaintenance") is True)
     return getattr(response, "status", 200 if response.ok else 400), result if isinstance(result, dict) else {}
 
 
@@ -292,7 +334,7 @@ def _check_invalid_candidate(
         page,
         "config/check",
         _button(page, "Check Configuration").click,
-        sent={"mode": "expand", "volumesSpec": invalid_volumes},
+        sent={"volumesSpec": invalid_volumes},
         require_ok=False,
     )
     if status == 200:
@@ -396,33 +438,29 @@ def _wait_for_console_preflight(
         time.sleep(poll_interval)
 
 
-def _abort_maintenance_request(
-    base: str,
-    access_key: str,
-    secret_key: str,
-    *,
-    mode: str = "expand",
-    timeout: float = 15.0,
-) -> tuple[int, str]:
-    """Submit a SigV4-signed maintenance/exit (apply=false) cleanup request to the Console origin."""
-    from botocore.auth import S3SigV4Auth
-    from botocore.awsrequest import AWSRequest
-    from botocore.credentials import Credentials
-
+def _management(base, access_key, secret_key):
+    if __package__ == "validation_pool":
+        from validation_v5 import Admin
+    else:
+        from ..validation_v5 import Admin
     scheme, netloc = _origin(base)
-    exit_url = f"{scheme}://{netloc}/rustfs/admin/v3/pools/maintenance/exit"
-    body = json.dumps({"mode": mode, "apply": False}).encode("utf-8")
-    headers = {"Content-Type": "application/json"}
-    aws_request = AWSRequest(method="POST", url=exit_url, data=body, headers=headers)
-    S3SigV4Auth(Credentials(access_key, secret_key), "s3", "us-east-1").add_auth(aws_request)
-    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
-    request = urllib.request.Request(exit_url, data=body, headers=dict(aws_request.headers), method="POST")
-    try:
-        reply = opener.open(request, timeout=timeout)
-    except urllib.error.HTTPError as error:
-        reply = error
-    with reply:
-        return reply.code, reply.read().decode("utf-8", errors="replace")
+    return ExpansionControl(Admin(f"{scheme}://{netloc}", access_key, secret_key, timeout=15).raw)
+
+
+def _abort_maintenance_request(control):
+    # A later window, even on the same host, belongs to another operator.
+    return control.control.abort(control.owned())
+
+
+def _verify_reload(control, before, plan, receipt):
+    control.control.wait_reload(receipt["requestId"], receipt, plan, 120)
+    live = control.status()
+    previous, current = int(required(before, "topologyGeneration")), int(required(live, "topologyGeneration"))
+    if live["active"] or live["activeVolumes"] != plan["candidateVolumes"] or current <= previous:
+        raise ValueError("Console did not publish the approved topology")
+    return dict(live, reloaded=True, maintenanceExited=True, previousGeneration=previous, newGeneration=current,
+                previousPoolCount=before["activePoolCount"], newPoolCount=live["activePoolCount"],
+                zeroDowntime=before["processPid"] == live["processPid"])
 
 
 def apply_via_console(
@@ -468,13 +506,16 @@ def apply_via_console(
                 checks["expandGeometryBefore"] = _check_expand_geometry(page, initial_pools)
 
             _button(page, "Enter Maintenance Mode").click()
+            control = _management(base, access_key, secret_key)
             entered = _submit(
                 page, "maintenance/enter", _dialog_button(page, "Enter Maintenance Mode").click,
-                sent={"mode": "expand"},
+                sent={"mode": "EXPAND"},
             )
-            if entered.get("active") is True:
+            if entered.get("active") is True and entered.get("mode") == "EXPAND":
+                required(entered, "maintenanceId")
+                control.entered = entered
                 maintenance_active = True
-            if entered.get("active") is not True or entered.get("configLocked") is not True:
+            if not maintenance_active or entered.get("configLocked") is not True:
                 raise ValueError("Console did not enter expansion maintenance with the topology locked")
 
             checks["rebalanceMaintenance"] = _check_rebalance_page(
@@ -488,17 +529,21 @@ def apply_via_console(
 
             prepare()
             page.locator("#target-volumes-expand").fill(target_volumes)
-            candidate = {"mode": "expand", "volumesSpec": target_volumes}
+            candidate = {"volumesSpec": target_volumes}
             config = _submit(page, "config/check", _button(page, "Check Configuration").click, sent=candidate)
             if config.get("valid") is not True or config.get("canExitMaintenance") is not True:
                 raise ValueError("Console candidate did not pass the configuration check")
-            _wait_for_console_preflight(page, candidate)
+            before = control.owned()
+            plan = _wait_for_console_preflight(page, dict(candidate, etag=required(config, "etag"),
+                                                           maintenanceId=entered["maintenanceId"]))
             _button(page, "Exit Maintenance & Hot-Reload").click()
             cutover_started = time.monotonic()
             result = _submit(
-                page, "maintenance/exit", _dialog_button(page, "Hot-Reload Now").click,
-                sent={**candidate, "apply": True},
+                page, "reload", _dialog_button(page, "Hot-Reload Now").click,
+                sent={"maintenanceId": entered["maintenanceId"], "planId": required(plan, "planId"),
+                      "etag": required(plan, "etag")},
             )
+            result = _verify_reload(control, before, plan, result)
             cutover_finished = time.monotonic()
             if result.get("maintenanceExited") is True:
                 maintenance_active = False
@@ -524,7 +569,7 @@ def apply_via_console(
                     if abort_maintenance is not None:
                         abort_maintenance()
                     else:
-                        _abort_maintenance_request(base, access_key, secret_key, mode="expand")
+                        _abort_maintenance_request(control)
                 except Exception:
                     pass
             raise

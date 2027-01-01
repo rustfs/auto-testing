@@ -115,7 +115,7 @@ def main():
               "binary_sha256": args.binary_sha256, "observed_at": utc_now()}
     try:
         client = Client([endpoint], [endpoint], evidence)
-        result["servers"] = observe(client.admin("/rustfs/admin/v3/info"), profile, args.case_id)
+        result["servers"] = observe(client.admin("/rustfs/admin/v5/cluster?view=DETAIL"), profile, args.case_id)
         result["status"] = "PASS"
     except (ProbeError, ValueError) as exc:
         result.update(status="FAIL", reason=str(exc))

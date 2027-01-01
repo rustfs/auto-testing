@@ -69,6 +69,10 @@ pub struct RunArgs {
     #[arg(long, value_delimiter = ',')]
     pub endpoints: Vec<String>,
 
+    /// Management port on each external S3 host for V5 spike diagnostics
+    #[arg(long, default_value_t = 9001, value_parser = clap::value_parser!(u16).range(1..))]
+    pub management_port: u16,
+
     /// S3 / Admin access key
     #[arg(long, env = "RUSTFS_ACCESS_KEY", default_value = "rustfsstresskey")]
     pub access_key: String,

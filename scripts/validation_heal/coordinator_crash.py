@@ -15,7 +15,6 @@ import secrets
 import signal
 import sys
 import time
-from urllib.parse import quote
 
 try:
     from .heal_probe import Probe, canonical, require, save
@@ -28,7 +27,7 @@ try:
     from .mrf_records import checkpoint, REFERENCE as MRF_REFERENCE
     from .shards import files
     from .scanner_repair import event_time
-    from .stop import validate_unknown_token
+    from .heal_probe import automatic_read, automatic_status
     from .unformatted import binding as lab_binding
     from .fleet_node import PROCESS_FIELDS
     from .execution_policy import require_reviewed_candidate_or_sweep
@@ -43,7 +42,7 @@ except ImportError:
     from mrf_records import checkpoint, REFERENCE as MRF_REFERENCE
     from shards import files
     from scanner_repair import event_time
-    from stop import validate_unknown_token
+    from heal_probe import automatic_read, automatic_status
     from execution_policy import require_reviewed_candidate_or_sweep
     from unformatted import binding as lab_binding
     from fleet_node import PROCESS_FIELDS
@@ -292,16 +291,16 @@ def interrupt_mrf(probe, fleet, window, binding, bucket, expected, obligations, 
         for owner, token, obligation in active_mrf_task(events, obligations, bindings, rejoin_time, target):
             if not progress["partial"] or list(mrf_replay.identity(obligation)) in progress["completeACKs"]: continue
             endpoint = "node" + str(fleet.nodes.index(owner) + 1)
-            path = "/rustfs/admin/v3/heal/" + quote(bucket, safe="") + "/" + quote(obligation["key"], safe="/")
-            observed = fleet.record("MRF-original-volatile-task-running", Probe(binding, endpoint).admin(path, [("clientToken", token)], b""))
+            observed = fleet.record("MRF-original-volatile-task-running",
+                                    automatic_read(Probe(binding, endpoint), token, bucket, obligation["key"]))
             require(observed.get("httpStatus") == 200 and isinstance(observed.get("response"), dict),
                     "MRF active source task lost its exact status before freeze")
-            if observed["response"].get("summary") == "running":
-                chosen = owner, token, obligation, endpoint, path
+            if automatic_status(observed["response"], token, bucket, obligation["key"])["summary"] == "running":
+                chosen = owner, token, obligation, endpoint
                 break
         require(chosen is not None or time.monotonic() < deadline, "NOT_OBSERVED: no active MRF coordinator with partial physical ACK replay")
         if chosen is None: time.sleep(.1)
-    owner, token, obligation, endpoint, path = chosen
+    owner, token, obligation, endpoint = chosen
     peers = processes(fleet, "MRF-processes-before-coordinator-freeze")
     process_identity = freeze(fleet, owner, peers)
     frozen = fleet.snapshot("MRF-frozen-coordinator-partial-scene")
@@ -328,8 +327,12 @@ def interrupt_mrf(probe, fleet, window, binding, bucket, expected, obligations, 
     fleet.wait_ready()
     restarted = processes(fleet, "MRF-processes-after-coordinator-restart")
     continuity_proof = continuity(peers, restarted, owner)
-    unknown = fleet.record("lost-volatile-MRF-token-refused", Probe(binding, endpoint).admin(path, [("clientToken", token)], b""))
-    validate_unknown_token(unknown, token)
+    unknown = fleet.record("lost-volatile-MRF-token-refused",
+                           automatic_read(Probe(binding, endpoint), token, bucket, obligation["key"]))
+    require(unknown.get("httpStatus") == 404 and not unknown.get("transportError")
+            and unknown["response"]["error"]["status"] == "NOT_FOUND"
+            and unknown["response"]["error"]["details"][0]["reason"] == "NOT_FOUND",
+            "original automatic task was not definitively absent on its owner")
     return {"branch": "mrf-coordinator-kill", "coordinator": owner, "targetKeptRunning": target,
         "volatileOriginalTaskId": token, "ackIdentity": list(mrf_replay.identity(obligation)),
         "originalResponsibilityId": original_owner["responsibilityId"], "partialPhysicalWindow": progress,

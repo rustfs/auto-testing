@@ -93,8 +93,11 @@ python3 "${ROOT}/scripts/validation_result.py" --case-id "${VALIDATION_CASE}" \
   --profile single-1disk --result-file "${artifacts}/cases/${VALIDATION_CASE}.json" \
   --verdict RUNNING --cleanup-status PENDING
 
+ENDPOINT="${RUSTFS_API_ENDPOINT:-${ENDPOINT_SINGLE_SINGLE}}"
+MANAGEMENT="${RUSTFS_ADMIN_ENDPOINT:-http://rustfs-node1:9001}"
+[ "${ENDPOINT%/}" != "${MANAGEMENT%/}" ] || die "OIDC requires a dedicated management listener"
 provider_active=1
-python3 -B "${ROOT}/scripts/validation_oidc.py" setup --directory "${TEST_TMP}" \
+python3 -B "${ROOT}/scripts/validation_oidc.py" setup --directory "${TEST_TMP}" --endpoint "${MANAGEMENT}" \
   > "${evidence}/provider-setup.log" 2>&1 || {
     cat "${evidence}/provider-setup.log"; exit 1;
   }
@@ -103,7 +106,6 @@ VALIDATION_OIDC_ORIGIN="${VALIDATION_OIDC_ISSUER%/realms/*}"
 VALIDATION_OIDC_CONFIG_URL="$(jq -er '.config_url' "${TEST_TMP}/oidc-state.json")"
 VALIDATION_OIDC_CLIENT_SECRET="$(jq -er '.client_secret' "${TEST_TMP}/oidc-state.json")"
 environment_active=1
-ENDPOINT="${RUSTFS_API_ENDPOINT:-${ENDPOINT_SINGLE_SINGLE}}"
 (env_setup single-single) > "${evidence}/setup.log" 2>&1 || {
   cat "${evidence}/setup.log"; exit 1;
 }

@@ -25,6 +25,7 @@ UTC = timezone.utc
 from pathlib import Path
 from typing import Any, Callable
 
+from site_v5 import SiteReplication, assert_status
 from case_plan import (
     BUCKET_CASE_IDS,
     SITE_CASE_IDS,
@@ -54,7 +55,7 @@ except ImportError as exc:  # pragma: no cover - dependency guidance
     ) from exc
 
 
-ADMIN_PREFIX = "/rustfs/admin/v3"
+ADMIN_PREFIX = "/rustfs/admin/v5"
 EXTRA_BUCKET_CASE_IDS = ("bucket-replication.delete-cancel-retry-convergence",)
 ALL_BUCKET_CASE_IDS = BUCKET_CASE_IDS + EXTRA_BUCKET_CASE_IDS
 INFRA_EXCEPTIONS = (ConnectTimeoutError, EndpointConnectionError, ReadTimeoutError)
@@ -91,6 +92,7 @@ def without_response_metadata(value: dict[str, Any]) -> dict[str, Any]:
 class Site:
     id: str
     endpoint: str
+    admin_endpoint: str
     access_key: str
     secret_key: str
 
@@ -204,8 +206,14 @@ class ReplicationHarness:
         self.expected_rc_binary_sha256 = os.environ.get(
             "RUSTFS_EXPECTED_RC_SHA256", ""
         ).lower()
-        self.site_a = Site("site-a", args.endpoint_a.rstrip("/"), args.access_key, args.secret_key)
-        self.site_b = Site("site-b", args.endpoint_b.rstrip("/"), args.access_key, args.secret_key)
+        self.site_a = Site(
+            "site-a", args.endpoint_a.rstrip("/"), args.admin_endpoint_a.rstrip("/"),
+            args.access_key, args.secret_key,
+        )
+        self.site_b = Site(
+            "site-b", args.endpoint_b.rstrip("/"), args.admin_endpoint_b.rstrip("/"),
+            args.access_key, args.secret_key,
+        )
         self.alias_a = f"rv-a-{safe_name(args.run_id)[-12:]}"
         self.alias_b = f"rv-b-{safe_name(args.run_id)[-12:]}"
         self.client_a = self.s3_client(self.site_a)
@@ -361,6 +369,8 @@ class ReplicationHarness:
                     site.endpoint,
                     site.access_key,
                     site.secret_key,
+                    "--admin-endpoint",
+                    site.admin_endpoint,
                     "--bucket-lookup",
                     "path",
                 ],
@@ -426,7 +436,8 @@ class ReplicationHarness:
         content_type: str | None = None,
         timeout: float = 30,
     ) -> tuple[int, dict[str, str], bytes]:
-        url = f"{site.endpoint}{urllib.parse.quote(path, safe='/-._~')}"
+        endpoint = site.admin_endpoint if path.startswith("/rustfs/admin/v5/") else site.endpoint
+        url = f"{endpoint}{urllib.parse.quote(path, safe='/-._~:')}"
         if query:
             url += f"?{query}"
         payload = body or b""
@@ -447,6 +458,14 @@ class ReplicationHarness:
                 return response.status, dict(response.headers.items()), response.read()
         except urllib.error.HTTPError as exc:
             return exc.code, dict(exc.headers.items()), exc.read()
+
+    def replication_metrics(self, site: Site, bucket: str) -> tuple[int, dict[str, str], bytes]:
+        return self.signed_request(
+            site,
+            "GET",
+            "/rustfs/admin/v5/replicationMetrics",
+            query=urllib.parse.urlencode({"bucket": bucket, "view": "DETAIL"}),
+        )
 
     def admin_request(
         self,
@@ -1782,12 +1801,7 @@ class ReplicationHarness:
             "status-list",
             ["bucket", "replication", "list", f"{self.alias_a}/{source}", "--force"],
         )
-        raw_status, raw_headers, raw_body = self.admin_request(
-            self.site_a,
-            "GET",
-            "replicationmetrics",
-            query=urllib.parse.urlencode({"bucket": source}),
-        )
+        raw_status, raw_headers, raw_body = self.replication_metrics(self.site_a, source)
         raw_document = {
             "httpStatus": raw_status,
             "headers": raw_headers,
@@ -1903,17 +1917,11 @@ class ReplicationHarness:
     # Site replication cases
     # ------------------------------------------------------------------
 
+    def site_api(self) -> SiteReplication:
+        return SiteReplication(self.admin_request, self.site_a, self.site_b)
+
     def site_info(self, site: Site) -> dict[str, Any]:
-        status, _, body = self.admin_request(site, "GET", "site-replication/info")
-        if status != 200:
-            raise AssertionError(
-                f"{site.id} site-replication info returned HTTP {status}: "
-                f"{body.decode(errors='replace')[:500]}"
-            )
-        parsed = self.json_body(body)
-        if not isinstance(parsed, dict):
-            raise AssertionError(f"{site.id} info is not an object")
-        return parsed
+        return self.site_api().info(site)
 
     def site_group_snapshot(self) -> tuple[str, str, dict[str, Any]]:
         info = {
@@ -2204,31 +2212,15 @@ class ReplicationHarness:
         return [self.save_json(case_id, "unconfigured-info.json", info)]
 
     def case_site_invalid_credentials(self, case_id: str) -> list[str]:
-        payload = [
-            {
-                "name": "site-b-invalid",
-                "endpoints": self.site_b.endpoint,
-                "accessKey": self.site_b.access_key,
-                "secretKey": "definitely-invalid-site-secret",
-            }
-        ]
-        status, headers, body = self.admin_request(
-            self.site_a,
-            "PUT",
-            "site-replication/add",
-            query="replicateILMExpiry=false",
-            payload=payload,
-        )
+        status, headers, body = self.site_api().add(invalid_secret="definitely-invalid-site-secret")
         self.secrets.add("definitely-invalid-site-secret")
         document = {
             "httpStatus": status,
             "headers": headers,
             "body": body.decode("utf-8", errors="replace"),
         }
-        if status < 400:
-            parsed = self.required_json_object(body, "invalid-credential site add")
-            if parsed.get("success") is not False:
-                raise AssertionError(f"site add with invalid credentials succeeded: {parsed}")
+        if b"definitely-invalid-site-secret" in body:
+            raise AssertionError("invalid credential echoed in response")
         info = {site.id: self.site_info(site) for site in (self.site_a, self.site_b)}
         state, reason = classify_site_group_state(
             info,
@@ -2266,22 +2258,7 @@ class ReplicationHarness:
         require_clean_initial_sync: bool,
     ) -> tuple[dict[str, Any], str]:
         self.site_group_mutation_attempted = True
-        peers = [
-            {
-                "name": site.id,
-                "endpoints": site.endpoint,
-                "accessKey": site.access_key,
-                "secretKey": site.secret_key,
-            }
-            for site in (self.site_a, self.site_b)
-        ]
-        status, headers, body = self.admin_request(
-            self.site_a,
-            "PUT",
-            "site-replication/add",
-            query="replicateILMExpiry=false",
-            payload=peers,
-        )
+        status, headers, body = self.site_api().add()
         if status != 200:
             raise AssertionError(
                 f"site-replication add HTTP {status}: {body.decode(errors='replace')[:500]}"
@@ -2292,42 +2269,27 @@ class ReplicationHarness:
             evidence_name,
             {"httpStatus": status, "headers": headers, "result": result},
         )
-        if result.get("success") is not True:
+        topology = result["response"]
+        progress = topology["addProgress"]
+        if (topology.get("enabled") is not True or progress.get("topologyCommitted") is not True
+                or progress.get("serviceAccountReady") is not True
+                or progress["joinedCount"] != 1 or progress["remoteCount"] != 1):
             raise AssertionError(f"site-replication add rejected: {result}")
-        if require_clean_initial_sync and result.get("initialSyncErrorMessage"):
+        if require_clean_initial_sync and progress["synchronizedCount"] != 1:
             raise AssertionError(f"site-replication initial sync was partial: {result}")
         return result, response_evidence
 
     def case_site_status_observability(self, case_id: str) -> list[str]:
-        query = (
-            "buckets=true&users=true&groups=true&policies=true&metrics=true&"
-            "peer-state=true&ilm-expiry-rules=true"
-        )
         status_documents: dict[str, Any] = {}
         for site in (self.site_a, self.site_b):
             status, _, body = self.admin_request(
-                site, "GET", "site-replication/status", query=query
+                site, "GET", "siteReplication/status"
             )
             if status != 200:
                 raise AssertionError(f"{site.id} status returned HTTP {status}")
             parsed = self.json_body(body)
             status_documents[site.id] = parsed
-            if parsed.get("enabled") is not True:
-                raise AssertionError(f"{site.id} status is not enabled")
-            sites = parsed.get("Sites") or parsed.get("sites")
-            if not isinstance(sites, dict) or len(sites) != 2:
-                raise AssertionError(f"{site.id} status omitted peer sites")
-            for bound in (
-                "MaxBuckets",
-                "MaxUsers",
-                "MaxGroups",
-                "MaxPolicies",
-                "MaxILMExpiryRules",
-            ):
-                if not isinstance(parsed.get(bound), int):
-                    raise AssertionError(f"{site.id} status omitted numeric {bound}")
-            if not isinstance(parsed.get("Metrics"), dict):
-                raise AssertionError(f"{site.id} status omitted Metrics scope")
+            assert_status(parsed)
         serialized = json.dumps(status_documents)
         if self.args.secret_key in serialized or "secretKey" in serialized:
             raise AssertionError("status response leaked credentials")
@@ -2485,13 +2447,7 @@ class ReplicationHarness:
         disable_evidence = ""
         try:
             enable_attempted = True
-            status, headers, body = self.admin_request(
-                self.site_a,
-                "PUT",
-                "site-replication/edit",
-                query="enableILMExpiryReplication=true",
-                payload={},
-            )
+            status, headers, body = self.site_api().change_ilm(True)
             enable_result = self.required_json_object(
                 body,
                 "enable ILM expiry replication",
@@ -2507,7 +2463,7 @@ class ReplicationHarness:
             )
             if (
                 status != 200
-                or enable_result.get("success") is not True
+                or enable_result.get("replicateIlmExpiry") is not True
             ):
                 raise AssertionError(
                     f"enable ILM expiry replication failed: HTTP {status} {body!r}"
@@ -2552,13 +2508,7 @@ class ReplicationHarness:
         finally:
             if enable_attempted:
                 try:
-                    status, headers, body = self.admin_request(
-                        self.site_a,
-                        "PUT",
-                        "site-replication/edit",
-                        query="disableILMExpiryReplication=true",
-                        payload={},
-                    )
+                    status, headers, body = self.site_api().change_ilm(False)
                     disable_result = self.required_json_object(
                         body,
                         "disable ILM expiry replication",
@@ -2574,7 +2524,7 @@ class ReplicationHarness:
                     )
                     if (
                         status != 200
-                        or disable_result.get("success") is not True
+                        or disable_result.get("replicateIlmExpiry") is not False
                     ):
                         raise AssertionError(
                             "disable ILM expiry replication failed: "
@@ -2934,17 +2884,11 @@ class ReplicationHarness:
         if not deployment_id:
             raise AssertionError("remote peer has no deployment ID")
         new_name = self.identity_name(case_id, "renamed-site")
-        peer["name"] = new_name
-        status, headers, body = self.admin_request(
-            self.site_a,
-            "PUT",
-            "site-replication/edit",
-            payload=peer,
-        )
+        status, headers, body = self.site_api().rename(peer, new_name)
         if status != 200:
             raise AssertionError(f"site peer edit returned HTTP {status}: {body!r}")
         parsed = self.json_body(body)
-        if parsed and parsed.get("success") is False:
+        if parsed.get("name") != peer["resource"] or parsed.get("displayName") != new_name:
             raise AssertionError(f"site peer edit was rejected: {parsed}")
 
         def probe() -> tuple[bool, Any]:
@@ -2975,111 +2919,7 @@ class ReplicationHarness:
     def case_site_resync(self, case_id: str) -> list[str]:
         info = self.site_info(self.site_a)
         peer = self.site_peer(info, self.site_b.endpoint)
-        responses: dict[str, Any] = {}
-        status, _, body = self.admin_request(
-            self.site_a,
-            "PUT",
-            "site-replication/resync/op",
-            query="operation=start",
-            payload=peer,
-        )
-        if status != 200:
-            raise AssertionError(f"site resync start returned HTTP {status}: {body!r}")
-        responses["start"] = self.json_body(body)
-        if not isinstance(responses["start"], dict):
-            raise AssertionError(f"site resync start was not an object: {responses['start']!r}")
-
-        def operation_id(document: dict[str, Any]) -> str:
-            for name in ("id", "operationId", "ID"):
-                value = document.get(name)
-                if value:
-                    return str(value)
-            return ""
-
-        resync_id = operation_id(responses["start"])
-
-        def read_status() -> tuple[int, dict[str, Any]]:
-            nonlocal resync_id
-            status_code, status_headers, status_body = self.admin_request(
-                self.site_a,
-                "PUT",
-                "site-replication/resync/op",
-                query="operation=status",
-                payload=peer,
-            )
-            if status_code != 200:
-                raise AssertionError(
-                    f"site resync status returned HTTP {status_code}: {status_body!r}"
-                )
-            document = self.required_json_object(status_body, "site resync status")
-            observed_id = operation_id(document)
-            if not observed_id:
-                raise AssertionError(f"site resync status omitted a durable ID: {document}")
-            if not resync_id:
-                resync_id = observed_id
-            elif observed_id != resync_id:
-                raise AssertionError(
-                    f"site resync status changed operation ID: {observed_id!r} != {resync_id!r}"
-                )
-            return status_code, {
-                "httpStatus": status_code,
-                "headers": status_headers,
-                "document": document,
-            }
-
-        _, initial_status = read_status()
-        responses["status"] = initial_status
-        initial_document = initial_status["document"]
-        terminal_states = {
-            "completed",
-            "complete",
-            "success",
-            "cancelled",
-            "canceled",
-        }
-        initial_state = str(
-            initial_document.get("state", initial_document.get("status", ""))
-        ).lower()
-        if not initial_state:
-            raise AssertionError(f"site resync status omitted a state: {initial_document}")
-        if initial_state == "failed":
-            raise AssertionError(f"site resync entered failed state: {initial_document}")
-
-        if initial_state not in terminal_states:
-            status, _, body = self.admin_request(
-                self.site_a,
-                "PUT",
-                "site-replication/resync/op",
-                query="operation=cancel",
-                payload=peer,
-            )
-            if status != 200:
-                raise AssertionError(f"site resync cancel returned HTTP {status}: {body!r}")
-            responses["cancel"] = self.json_body(body)
-            if not isinstance(responses["cancel"], dict):
-                raise AssertionError(f"site resync cancel was not an object: {responses['cancel']!r}")
-            cancel_id = operation_id(responses["cancel"])
-            if cancel_id and cancel_id != resync_id:
-                raise AssertionError(
-                    f"site resync cancel changed operation ID: {cancel_id!r} != {resync_id!r}"
-                )
-
-            def terminal_probe() -> tuple[bool, Any]:
-                _, detail = read_status()
-                document = detail["document"]
-                state = str(document.get("state", document.get("status", ""))).lower()
-                if state == "failed":
-                    raise AssertionError(f"site resync failed while awaiting terminal state: {document}")
-                return state in terminal_states, detail
-
-            responses["terminal"] = self.wait_until(
-                case_id,
-                "site resync terminal state after cancellation",
-                terminal_probe,
-            )
-        else:
-            responses["cancel"] = {"notRequired": True, "terminalState": initial_state}
-            responses["terminal"] = initial_status
+        responses = self.site_api().resync(peer)
         return [self.save_json(case_id, "site-resync.json", responses)]
 
     def case_site_outage_recovery(self, case_id: str) -> list[str]:
@@ -3221,9 +3061,7 @@ class ReplicationHarness:
                 "service-account rotation refuses initial "
                 f"{state} control-plane state: {reason}"
             )
-        status, headers, body = self.admin_request(
-            self.site_a, "POST", "site-replication/rotate-svc-acct"
-        )
+        status, headers, body = self.site_api().rotate()
         result = self.required_json_object(body, "service account rotation")
         response_evidence = self.save_json(
             case_id,
@@ -3232,7 +3070,7 @@ class ReplicationHarness:
         )
         if status != 200:
             raise AssertionError(f"service account rotation returned HTTP {status}: {body!r}")
-        if result.get("success") is not True:
+        if result["response"].get("state") != "ROTATED":
             raise AssertionError(f"service account rotation was incomplete: {result}")
 
         settled = self.wait_site_group_active(case_id)
@@ -3247,12 +3085,7 @@ class ReplicationHarness:
         return evidence
 
     def case_site_remove_all(self, case_id: str) -> list[str]:
-        status, headers, body = self.admin_request(
-            self.site_a,
-            "PUT",
-            "site-replication/remove",
-            payload={"all": True},
-        )
+        status, headers, body = self.site_api().remove()
         response_text = body.decode("utf-8", errors="replace")
         response_evidence = self.save_json(
             case_id,
@@ -3262,7 +3095,7 @@ class ReplicationHarness:
         if status != 200:
             raise AssertionError(f"site remove-all returned HTTP {status}: {body!r}")
         result = self.required_json_object(body, "site remove-all")
-        if result.get("errorDetail") or str(result.get("status", "")).lower() == "partial":
+        if result["response"].get("enabled") is not False or result["response"].get("removalProtocol") != "DURABLE_ALL_PEERS_V2":
             raise AssertionError(f"site remove-all was partial: {result}")
         info = self.wait_site_group_disabled(case_id)
         bucket = self.bucket_name(case_id, "removed")
@@ -3781,7 +3614,9 @@ def parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--module", choices=("bucket", "site"), required=True)
     parser.add_argument("--endpoint-a", default=os.environ.get("RUSTFS_REPLICATION_ENDPOINT_A"))
+    parser.add_argument("--admin-endpoint-a", default=os.environ.get("RUSTFS_REPLICATION_ADMIN_ENDPOINT_A"))
     parser.add_argument("--endpoint-b", default=os.environ.get("RUSTFS_REPLICATION_ENDPOINT_B"))
+    parser.add_argument("--admin-endpoint-b", default=os.environ.get("RUSTFS_REPLICATION_ADMIN_ENDPOINT_B"))
     parser.add_argument("--access-key", default=os.environ.get("RUSTFS_ACCESS_KEY"))
     parser.add_argument("--secret-key", default=os.environ.get("RUSTFS_SECRET_KEY"))
     parser.add_argument("--region", default=os.environ.get("RUSTFS_REGION", "us-east-1"))
@@ -3816,13 +3651,18 @@ def parse_args() -> argparse.Namespace:
     selection_mode_was_explicit = args.selection_mode is not None
     if not args.endpoint_a or not args.endpoint_b or not args.access_key or not args.secret_key:
         parser.error("both endpoints and the administrator access/secret keys are required")
+    if not args.admin_endpoint_a or not args.admin_endpoint_b:
+        parser.error("both management endpoints are required")
     endpoint_identities: list[tuple[str, int]] = []
-    for endpoint in (args.endpoint_a, args.endpoint_b):
+    for endpoint in (args.endpoint_a, args.endpoint_b, args.admin_endpoint_a, args.admin_endpoint_b):
         identity = _site_endpoint_identity(endpoint)
         if identity is None:
             parser.error("replication endpoints must be absolute HTTP(S) URLs")
+        parsed = urllib.parse.urlsplit(endpoint)
+        if parsed.username is not None or parsed.query or parsed.fragment or parsed.path not in ("", "/"):
+            parser.error("replication endpoints must be HTTP(S) origins without credentials")
         endpoint_identities.append(identity)
-    if len(set(endpoint_identities)) != 2:
+    if len(set(endpoint_identities)) != len(endpoint_identities):
         parser.error("replication endpoints must be distinct")
     if args.timeout <= 0 or args.poll_interval <= 0 or args.negative_window <= 0:
         parser.error("timing values must be positive")

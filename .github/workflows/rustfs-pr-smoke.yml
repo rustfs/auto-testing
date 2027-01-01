@@ -15,7 +15,10 @@ on:
       - scripts/validation_retention/**
       - scripts/validation_range/**
       - scripts/validation_transport/**
+      - scripts/validation_runtime/**
       - scripts/validation_heal/mount_restart.sh
+      - scripts/run-heal-pressure-regressions.sh
+      - scripts/validation_heal/committed_delete_backup.sh
       - scripts/perf_gate/**
       - rustfs-scanner-all-in-one-test.sh
       - rustfs-scanner-perf-gate.sh
@@ -23,6 +26,8 @@ on:
       - test_perf_gate.py
       - scripts/publish_daily_report.py
       - scripts/test_publish_daily_report.py
+      - scripts/test_report_delivery.py
+      - scripts/test_test_report_delivery.py
   workflow_dispatch:
     inputs:
       smoke_image:
@@ -37,6 +42,16 @@ on:
         default: false
       multipart_completion_metrics:
         description: Verify completion metrics on a Gateway candidate
+        type: boolean
+        required: false
+        default: false
+      nofile_limit_case:
+        description: Verify startup raises the RLIMIT_NOFILE soft limit to the hard limit
+        type: boolean
+        required: false
+        default: false
+      small_cluster_metrics:
+        description: Verify cluster-scope storage metrics from non-first nodes below the reporter threshold
         type: boolean
         required: false
         default: false
@@ -79,7 +94,11 @@ jobs:
           bash -n scripts/validation_range/warm_range_purge.sh
           bash -n scripts/validation_transport/h2_peer_bootstrap.sh
           bash -n scripts/validation_transport/upload_part_etag_case.sh
+          bash -n scripts/validation_runtime/nofile_limit_case.sh
+          bash -n scripts/validation_runtime/cluster_storage_metrics_case.sh
           bash -n scripts/validation_heal/mount_restart.sh
+          bash -n scripts/run-heal-pressure-regressions.sh
+          bash -n scripts/validation_heal/committed_delete_backup.sh
           bash -n scripts/run_validation_case.sh \
             rustfs-scanner-all-in-one-test.sh \
             scripts/validation_scanner_all_in_one/run_case.sh \
@@ -96,7 +115,7 @@ jobs:
             test_validation_ilm.py \
             test_validation_replication.py \
             test_rustfs_performance_testing.py
-          python3 -B -m unittest -v scripts.test_publish_daily_report
+          python3 -B -m unittest -v scripts.test_publish_daily_report scripts.test_test_report_delivery
           (cd scripts && python3 -B -m unittest -v test_functional_dispatch.py test_prepare_functional_package.py)
 
       - name: Verify smoke topology and performance gate dry-run contracts
@@ -127,6 +146,20 @@ jobs:
           RUSTFS_SMOKE_IMAGE: ${{ inputs.smoke_image }}
           RUSTFS_EXPECT_COMPLETION_METRICS: ${{ inputs.multipart_completion_metrics }}
         run: scripts/validation_transport/upload_part_etag_case.sh "$RUSTFS_SMOKE_IMAGE"
+
+      - name: Verify startup raises RLIMIT_NOFILE soft limit
+        if: ${{ inputs.nofile_limit_case }}
+        env:
+          RUSTFS_SMOKE_IMAGE: ${{ inputs.smoke_image }}
+          TMPDIR: ${{ runner.temp }}
+        run: scripts/validation_runtime/nofile_limit_case.sh "$RUSTFS_SMOKE_IMAGE"
+
+      - name: Verify small-cluster cluster-scope storage metrics
+        if: ${{ inputs.small_cluster_metrics }}
+        env:
+          RUSTFS_SMOKE_IMAGE: ${{ inputs.smoke_image }}
+          TMPDIR: ${{ runner.temp }}
+        run: scripts/validation_runtime/cluster_storage_metrics_case.sh "$RUSTFS_SMOKE_IMAGE"
 
       - name: Verify LIST admission while a slow GET holds its slot
         env:

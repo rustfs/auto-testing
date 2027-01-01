@@ -126,12 +126,12 @@ ssh() {
 
     def test_head_bucket_region_output_does_not_report_an_mrf_leak(self):
         # The CLI printed this successful result starting with RustFS #10147.
-        # A bucket in the v3 task report can be perfectly healthy.
+        # A bucket in an old task report can be perfectly healthy.
         script = r'''
 RUSTFS_HEAL_SCRIPT_SOURCE_ONLY=1 source "$HEAL_SCRIPT"
-HEAL_CLIENT_TOKEN=token
+HEAL_CLIENT_TOKEN=12345678-1234-4567-8901-123456789abc
 NODES=(a b c d)
-admin_api() { echo '{"summary":"finished","items":[{"type":"bucket","bucket":"test-10mb"}],"progress":{"objectsFailed":0}}'; }
+admin_api() { echo '{"name":"healJobs/12345678-1234-4567-8901-123456789abc","items":[{"type":"bucket","bucket":"test-10mb"}],"progress":{"state":"SUCCEEDED","objectsFailed":"0","executionComplete":true,"coverageComplete":true}}'; }
 admin_api_code() { echo 200; }
 node_used_gb() { echo 15; }
 verify_data_readable() { return 0; }
@@ -248,11 +248,53 @@ mrf_verify_deleted_fixture
             self.assertIn("fixture busy", busy.stderr)
             self.assertFalse((fixture / "calls").exists())
 
+    def test_v5_pool_evidence_requires_complete_operations(self):
+        pools = {"snapshotEtag": "revision", "decommissionStatus": {"state": "AVAILABLE"},
+                 "pools": [{"name": "pools/primary", "state": "CONFIGURED"}]}
+        for changes, success in [({}, True), ({"nextPageToken": "more"}, False),
+                                 ({"decommissionStatus": {"state": "UNKNOWN"}}, False),
+                                 ({"pools": [{"state": "CONFIGURED", "decommission": {}}]}, False)]:
+            with self.subTest(changes=changes):
+                result = subprocess.run(
+                    ["bash", "-c", 'RUSTFS_HEAL_SCRIPT_SOURCE_ONLY=1 source "$1"; DRY_RUN=0; '
+                     'RUSTFS_VERIFY_POOLS_ATTEMPTS=1; fixture=$2; '
+                     'admin_api() { [[ "$*" == "GET /rustfs/admin/v5/pools view=OPERATIONS" ]] && echo "$fixture"; }; '
+                     'admin_api_code() { echo 200; }; verify_pools 1',
+                     "test", str(ROOT / "rustfs_heal_test.sh"), json.dumps({**pools, **changes})],
+                    capture_output=True, text=True, timeout=10,
+                )
+                self.assertEqual(result.returncode == 0, success, result.stderr)
+                if success:
+                    self.assertIn("pools/primary state=CONFIGURED", result.stdout)
+
+    def test_v5_requires_the_admitted_job_and_complete_measured_outcome(self):
+        job = "12345678-1234-4567-8901-123456789abc"
+        ok = dict(state="SUCCEEDED", objectsFailed="0", coverageComplete=True, executionComplete=True)
+        for name, changes, success in [
+            (job, {}, True),
+            (job, {"objectsFailed": None}, False),
+            (job, {"objectsFailed": "1"}, False),
+            (job, {"objectsFailed": 0}, False),
+            (job, {"executionComplete": False}, False),
+            (job, {"coverageComplete": False}, False),
+            (job, {"state": "finished"}, False),
+            (job[:-1] + "d", {}, False),
+        ]:
+            with self.subTest(name=name, changes=changes):
+                body = json.dumps({"name": f"healJobs/{name}", "progress": {**ok, **changes}})
+                result = subprocess.run(
+                    ["bash", "-c", 'RUSTFS_HEAL_SCRIPT_SOURCE_ONLY=1 source "$1"; '
+                     'HEAL_CLIENT_TOKEN=$2; read_heal_progress "$3"; [[ $summary == SUCCEEDED ]]',
+                     "test", str(ROOT / "rustfs_heal_test.sh"), job, body],
+                    capture_output=True, text=True, timeout=10,
+                )
+                self.assertEqual(result.returncode == 0, success, result.stderr)
+
     def test_step6_and_step7_reject_stopped_nongrowth_and_residue(self):
         base = f'RUSTFS_HEAL_SCRIPT_SOURCE_ONLY=1 source "{ROOT / "rustfs_heal_test.sh"}"\n'
         common = '''
 DRY_RUN=0
-HEAL_CLIENT_TOKEN=tok123
+HEAL_CLIENT_TOKEN=12345678-1234-4567-8901-123456789abc
 API_ENDPOINT="http://rustfs-node1:9000"
 NODES=(vm000 vm001 vm002 vm003)
 OUTAGE_NODE_INDEX=2
@@ -264,7 +306,7 @@ verify_data_readable() { return 0; }
         # 1) step6 rejects summary=stopped
         stopped = subprocess.run(
             ["bash", "-c", base + common + '''
-admin_api() { printf '{"summary":"stopped","progress":{"objectsFailed":0}}'; }
+admin_api() { printf '{"name":"healJobs/12345678-1234-4567-8901-123456789abc","progress":{"state":"CANCELLED","objectsFailed":"0"}}'; }
 node_used_gb() { echo 10; }
 step6_monitor_heal
 '''],
@@ -275,7 +317,7 @@ step6_monitor_heal
         # 2) step6 rejects non-growing disk usage on outage node
         nongrowth = subprocess.run(
             ["bash", "-c", base + common + '''
-admin_api() { printf '{"summary":"finished","progress":{"objectsFailed":0}}'; }
+admin_api() { printf '{"name":"healJobs/12345678-1234-4567-8901-123456789abc","progress":{"state":"SUCCEEDED","objectsFailed":"0","executionComplete":true,"coverageComplete":true}}'; }
 node_used_gb() { echo 10; }
 step6_monitor_heal
 '''],
@@ -287,7 +329,7 @@ step6_monitor_heal
         # 3) step7 rejects summary=stopped
         step7_stopped = subprocess.run(
             ["bash", "-c", base + common + '''
-admin_api() { printf '{"summary":"stopped","progress":{"objectsFailed":0}}'; }
+admin_api() { printf '{"name":"healJobs/12345678-1234-4567-8901-123456789abc","progress":{"state":"CANCELLED","objectsFailed":"0"}}'; }
 node_used_gb() { echo 15; }
 step7_analyze_results
 '''],
@@ -299,7 +341,7 @@ step7_analyze_results
         with tempfile.TemporaryDirectory() as directory:
             step7_residue = subprocess.run(
                 ["bash", "-c", base + common + f'''
-admin_api() {{ printf '{{"summary":"finished","progress":{{"objectsFailed":0}},"items":[{{"bucket":"b1"}}]}}'; }}
+admin_api() {{ printf '{{"name":"healJobs/12345678-1234-4567-8901-123456789abc","progress":{{"state":"SUCCEEDED","objectsFailed":"0","executionComplete":true,"coverageComplete":true}},"items":[{{"bucket":"b1"}}]}}'; }}
 node_used_gb() {{ echo 15; }}
 mrf_verify_deleted_fixture() {{ return 0; }}
 ssh() {{ printf '/data/rustfs1/mnmd/b1/obj/xl.meta.bkp\\n'; }}
@@ -314,7 +356,7 @@ step7_analyze_results
             ssh_log = Path(directory) / "ssh.log"
             step7_receipt = subprocess.run(
                 ["bash", "-c", base + common + f'''
-admin_api() {{ printf '{{"summary":"finished","progress":{{"objectsFailed":0}},"items":[{{"bucket":"b1"}}]}}'; }}
+admin_api() {{ printf '{{"name":"healJobs/12345678-1234-4567-8901-123456789abc","progress":{{"state":"SUCCEEDED","objectsFailed":"0","executionComplete":true,"coverageComplete":true}},"items":[{{"bucket":"b1"}}]}}'; }}
 node_used_gb() {{ echo 15; }}
 mrf_verify_deleted_fixture() {{ return 0; }}
 ssh() {{ printf '%s\\n' "${{*: -1}}" >> "{ssh_log}"; printf '/data/rustfs1/mnmd/b1/obj/dir/xl.meta.overwrite-aborted\\n'; }}
@@ -335,7 +377,7 @@ class MrfIdentityTests(unittest.TestCase):
     other_source = "c17bc73c-b5cf-431e-9688-d82602f12c5f"
     owner = "a" * 64
     peer = "b" * 64
-    route = "/rustfs/admin/v4/heal/mrf/cluster/responsibilities"
+    route = "/rustfs/admin/v5"
 
     def setUp(self):
         tmp = tempfile.TemporaryDirectory()
@@ -358,7 +400,10 @@ class MrfIdentityTests(unittest.TestCase):
                 page = {"contractVersion": 1, "topologyFingerprint": "f" * 64,
                         "expectedNodes": 2, "pageComplete": case.complete, "nextCursor": None}
                 code = 200
-                if url.path == case.route:
+                if parse_qs(url.query).get("view") != ["DETAIL"]:
+                    self.send_error(400)
+                    return
+                if url.path == f"{case.route}/healResponsibilities":
                     second = parse_qs(url.query).get("cursor") == ["second"]
                     owner = case.owner if second else case.peer
                     page["nextCursor"] = None if second else "second"
@@ -366,7 +411,7 @@ class MrfIdentityTests(unittest.TestCase):
                     rows = case.rows if second else [dict(case.row, bucket="unrelated")]
                     reply = {"result": "list", "snapshot": {"contractVersion": 2, "nodeLocal": True,
                                                              "responsibilities": rows}}
-                elif url.path == f"{case.route}/{case.owner}/{case.responsibility}":
+                elif url.path == f"{case.route}/nodes/{case.owner}/healResponsibilities/{case.responsibility}":
                     owner = case.owner
                     code = case.status
                     reply = {"result": "get", "observation": {"contractVersion": 1, **case.lookup}}

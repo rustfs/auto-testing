@@ -3,12 +3,16 @@
 
 from __future__ import annotations
 
+import argparse
+import base64
+import hashlib
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
 from pathlib import Path
 import sys
 import threading
 import unittest
+from unittest.mock import patch
 import urllib.parse
 import xml.etree.ElementTree as ET
 from typing import Any, Mapping
@@ -82,22 +86,24 @@ def _make_handler(state: _MockEnterpriseState, role: str):
             q = dict(urllib.parse.parse_qsl(sp.query, keep_blank_values=True))
             return sp.path, bucket, key, q
 
+        def do_PATCH(self):
+            path, _, _, query = self._parse()
+            doc = json.loads(self._read_body())
+            name = path.removeprefix("/rustfs/admin/v5/")
+            if (role != "admin" or not name.startswith("buckets/") or not name.endswith("/quota")
+                    or query.get("updateMask") != "limitBytes,reservationProtocol" or not query.get("requestId")
+                    or doc.get("name") != name or doc.get("etag") != "quota-revision" or doc.get("reservationProtocol") != 2):
+                return self._err(400, "InvalidRequest")
+            with state.lock:
+                bucket = name.split("/")[1]
+                state.quotas[bucket] = int(doc["limitBytes"])
+                state.usage.setdefault(bucket, 0)
+            self._send(200, json.dumps(dict(doc, mode="HARD", reloadState="COMPLETE")).encode())
+
         def do_PUT(self):
             full_path, bucket, key, q = self._parse()
             body = self._read_body()
             with state.lock:
-                # Admin Quota v2
-                if full_path == "/rustfs/admin/v3/set-bucket-quota":
-                    b = q["bucket"]
-                    state.quotas[b] = int(json.loads(body.decode())["quota"])
-                    state.usage.setdefault(b, 0)
-                    self._send(200)
-                    return
-                if full_path.startswith("/rustfs/admin/v3/notification/targets/"):
-                    state.targets.add(full_path.rsplit("/", 1)[-1])
-                    self._send(200)
-                    return
-
                 # S3 Tables CreateTableBucket / CreateTable
                 if full_path == "/buckets":
                     name = json.loads(body.decode())["name"]
@@ -116,6 +122,11 @@ def _make_handler(state: _MockEnterpriseState, role: str):
                 # Bucket-level operations
                 if not key:
                     if "versioning" in q:
+                        if bucket.startswith("stor138-"):
+                            checksum = base64.b64encode(hashlib.md5(body).digest()).decode("ascii")
+                            if self.headers.get("Content-MD5") != checksum:
+                                self._err(400, "InvalidRequest")
+                                return
                         self._send(200)
                         return
                     if "notification" in q:
@@ -163,6 +174,24 @@ def _make_handler(state: _MockEnterpriseState, role: str):
                         return
                     if key.endswith("/") and state.usage[bucket] + eff_size > limit and state.defect == "stor138_slash_bypass":
                         self._send(200)
+                        return
+                    if key == "exp/2048/00000000.bin" and len(body) == 2 and role == "peer":
+                        if state.defect == "stor138_return_503":
+                            self._err(503, "ServiceUnavailable")
+                            return
+                        if state.defect == "stor138_return_extra":
+                            self._send(200)
+                            return
+                        if state.defect == "stor138_return_corrupt":
+                            state.objects[bucket][key][-1]["body"] = body
+                    if key == "extra.bin" and state.defect == "stor138_extra_byte":
+                        self._send(200)
+                        return
+                    if key == "extra.bin" and state.defect == "stor138_wrong_rejection":
+                        self._err(503, "SlowDown")
+                        return
+                    if key == "extra.bin" and state.defect == "stor138_not_quota":
+                        self._err(400, "InvalidRequest")
                         return
                     if key == "reclaimed-shard.bin" and state.defect == "stor138_no_reclaim":
                         self._err(507, "QuotaExceeded")
@@ -246,10 +275,24 @@ def _make_handler(state: _MockEnterpriseState, role: str):
                         return
                     self._send(200, b"{}")
                     return
-                if full_path == "/rustfs/admin/v3/site-replication/remove":
-                    st = "pending_remove" if state.defect == "site109_pending_remove" else "removed"
-                    self._send(200, json.dumps({"status": st}).encode())
-                    return
+                if role == "admin" and full_path == "/rustfs/admin/v5/notificationTargets":
+                    if q.get("targetId") != "webhook:bad-target" or not q.get("requestId"):
+                        return self._err(400, "InvalidRequest")
+                    state.targets.add(q["targetId"])
+                    return self._send(200, b'{"name":"notificationTargets/webhook:bad-target","etag":"new","enabled":true}')
+                if role == "admin" and full_path == "/rustfs/admin/v5/siteReplication:removeSites":
+                    doc = json.loads(body)
+                    plan = {"removalProtocol": "DURABLE_ALL_PEERS_V2", "etag": "pair", "planId": "plan"}
+                    preview = doc["validateOnly"]
+                    if (doc.get("etag") != "pair" or doc["sites"] != [state.members[1]["name"]]
+                            or (not preview and doc.get("planId") != "plan")):
+                        return self._err(400, "InvalidRequest")
+                    prefix = "validate-remove" if preview else "remove"
+                    if not preview:
+                        state.removed = state.defect != "site109_pending_remove"
+                    op = {"name": f"operations/{prefix}-replication-sites-{doc['requestId']}",
+                          "metadata": {"state": "SUCCEEDED"}, "done": True, "response": plan}
+                    return self._send(200, json.dumps(op).encode())
                 if "uploads" in q:
                     uid = state.next_id("u")
                     state.parts[uid] = {}
@@ -301,9 +344,16 @@ def _make_handler(state: _MockEnterpriseState, role: str):
                     )
                     self._send(200, f"<ListPartsResult>{entries}</ListPartsResult>".encode())
                     return
-                if full_path == "/rustfs/admin/v3/info":
-                    self._send(200, b'{"status":"ok"}')
-                    return
+                if role == "admin" and full_path.startswith("/rustfs/admin/v5/buckets/") and full_path.endswith("/quota"):
+                    name = full_path.removeprefix("/rustfs/admin/v5/")
+                    return self._send(200, json.dumps({"name": name, "etag": "quota-revision"}).encode())
+                if role == "admin" and full_path == "/rustfs/admin/v5/cluster":
+                    return self._send(200, b'{"deploymentId":"cluster"}')
+                if role == "admin" and full_path == "/rustfs/admin/v5/siteReplication" and q == {"view": "HEALTH"}:
+                    status = {"name": "siteReplication", "enabled": not state.removed, "etag": "pair",
+                              "sites": [] if state.removed else state.members, "healthStatus": {"state": "NOT_CONFIGURED" if state.removed else "HEALTHY"},
+                              "operationSummary": {"pendingRetries": "0", "failedRetries": "0"}}
+                    return self._send(200, json.dumps(status).encode())
                 if full_path.startswith("/buckets/"):
                     tb = full_path.split("/")[2]
                     if role == "peer" and state.defect == "tbl111_peer_unaware":
@@ -385,6 +435,9 @@ def _make_handler(state: _MockEnterpriseState, role: str):
         def do_HEAD(self):
             _, bucket, key, _ = self._parse()
             with state.lock:
+                if state.defect == "stor138_extra_published" and key == "extra.bin":
+                    self._send(200)
+                    return
                 if state.defect == "stor138_published_on_failure" and key == "mpu-over.bin":
                     self._send(200)
                     return
@@ -407,12 +460,14 @@ def _make_handler(state: _MockEnterpriseState, role: str):
                     state.parts.pop(q["uploadId"], None)
                     self._send(204)
                     return
-                if full_path.startswith("/rustfs/admin/v3/notification/targets/"):
+                if role == "admin" and full_path == "/rustfs/admin/v5/notificationTargets/webhook:bad-target":
+                    if q.get("etag") != "new" or not q.get("requestId"):
+                        return self._err(409, "InvalidRequest")
                     if state.defect == "evt110_delete_target_500":
-                        self._err(500, "InternalError")
+                        self._send(500, b'{"error":{"status":"INTERNAL"}}')
                         return
                     state.targets.discard(full_path.rsplit("/", 1)[-1])
-                    self._send(204)
+                    self._send(200, b"{}")
                     return
                 if full_path.startswith("/tables/"):
                     parts = full_path.strip("/").split("/")
@@ -474,6 +529,35 @@ class _MockTelemetryHook:
     def trigger_action(self, action: str, params: Mapping[str, Any] | None = None) -> dict[str, Any]:
         p = dict(params or {})
         with self.state.lock:
+            if action == "stop_quota_peer":
+                return {"offline": "peer"}
+            if action == "rejoin_quota_peer":
+                return {"ready": "peer" if self.state.defect != "stor138_no_return" else None}
+            if action == "stop_other_quota_node":
+                if self.state.defect == "stor138_return_lost_seed":
+                    self.state.objects[p["bucket"]].pop("exp/4096/00000000.bin")
+                return {"offline": "other" if self.state.defect != "stor138_same_node" else "peer"}
+            if action == "restore_quota_nodes":
+                return {"restored": self.state.defect != "stor138_return_not_restored"}
+            if action == "pause_quota_put":
+                if self.state.defect != "stor138_live_reclaimed":
+                    self.state.usage[p["bucket"]] += p["size"]
+                return {"paused": p["phase"] if self.state.defect != "stor138_missed_pause" else None}
+            if action == "interrupt_quota_put":
+                bucket = p["bucket"]
+                if p["phase"] == "published":
+                    self.state.objects[bucket][p["key"]] = [{"body": b"I" * p["size"]}]
+                    if self.state.defect == "stor138_lost_charge":
+                        self.state.usage[bucket] -= p["size"]
+                elif self.state.defect != "stor138_stranded":
+                    self.state.usage[bucket] -= p["size"]
+                if self.state.defect == "stor138_corrupt_published":
+                    self.state.objects[bucket][p["key"]][-1]["body"] = b"Z" * p["size"]
+                if self.state.defect == "stor138_lost_seed":
+                    self.state.objects[bucket].pop("retained.bin")
+                if self.state.defect == "stor138_unexpected_publication":
+                    self.state.objects[bucket][p["key"]] = [{"body": b"I" * p["size"]}]
+                return {"restarted": self.state.defect != "stor138_no_restart"}
             if action == "inject_table_rename_crash":
                 if self.state.defect == "tbl109_wedged_503":
                     self.state.table_buckets[p["table_bucket"]]["rename_locked"] = True
@@ -486,18 +570,30 @@ class _MockTelemetryHook:
 
 
 class StorageEnterpriseRegressionsTests(unittest.TestCase):
-    def _run_case(self, case_id: str, defect: str | None = None):
+    def _run_case(
+        self, case_id: str, defect: str | None = None, interruption: str | None = None, *, rejoin: bool = False
+    ):
         state = _MockEnterpriseState(defect=defect)
         srvs = {}
         threads = []
-        for role in ("primary", "peer", "site2", "generic"):
+        for role in ("primary", "peer", "site2", "generic", "admin", "admin2"):
             srv = ThreadingHTTPServer(("127.0.0.1", 0), _make_handler(state, role))
             t = threading.Thread(target=srv.serve_forever, kwargs={"poll_interval": 0.05}, daemon=True)
             t.start()
             srvs[role] = srv
             threads.append(t)
         try:
+            state.removed = False
+            state.members = [
+                {"name": f"replicationSites/00000000-0000-4000-8000-{i:012d}", "etag": "site", "displayName": role,
+                 "s3Endpoint": f"http://127.0.0.1:{srvs[role].server_port}",
+                 "adminEndpoint": f"http://127.0.0.1:{srvs[admin].server_port}",
+                 "state": "ENABLED", "options": {"replicateIlmExpiry": True}}
+                for i, (role, admin) in enumerate((("primary", "admin"), ("site2", "admin2")), 1)
+            ]
             ctx = mod.EnterpriseContext(
+                admin_endpoint=state.members[0]["adminEndpoint"],
+                site2_admin_endpoint=state.members[1]["adminEndpoint"],
                 client=SigV4Client(f"http://127.0.0.1:{srvs['primary'].server_port}", "ak", "sk"),
                 peer_client=SigV4Client(f"http://127.0.0.1:{srvs['peer'].server_port}", "ak", "sk"),
                 site2_client=SigV4Client(f"http://127.0.0.1:{srvs['site2'].server_port}", "ak", "sk"),
@@ -505,6 +601,8 @@ class StorageEnterpriseRegressionsTests(unittest.TestCase):
                 telemetry=_MockTelemetryHook(state),
                 flat_object_count=25,
                 bulk_delete_count=20,
+                stor138_interruption=interruption,
+                stor138_rejoin=rejoin,
             )
             _, fn = mod.CASES[case_id]
             return fn(ctx)
@@ -521,6 +619,75 @@ class StorageEnterpriseRegressionsTests(unittest.TestCase):
             with self.subTest(case=cid):
                 res = self._run_case(cid)
                 self.assertIsInstance(res, dict)
+
+    def test_interruption_needs_a_distinct_peer(self):
+        parser = argparse.ArgumentParser()
+        mod._extra_args(parser)
+        client = SigV4Client("http://127.0.0.1:9000", "ak", "sk")
+        self.assertIsNone(mod._build_ctx(parser.parse_args([]), client).stor138_interruption)
+        args = parser.parse_args(["--stor138-interruption", "reserved", "--peer-endpoint", client.endpoint + "/"])
+        ctx = mod._build_ctx(args, client)
+        self.assertEqual(ctx.stor138_interruption, "reserved")
+        with patch.object(client, "request", side_effect=AssertionError("unexpected request")), self.assertRaisesRegex(
+            CaseFailed, "distinct peer"
+        ):
+            mod.case_stor_138(ctx)
+
+    def test_quota_rejoin(self):
+        result = self._run_case("STOR-138", rejoin=True)
+        self.assertIs(result["rejoin"], True)
+
+    def test_quota_rejoin_is_opt_in_and_needs_a_distinct_peer(self):
+        parser = argparse.ArgumentParser()
+        mod._extra_args(parser)
+        client = SigV4Client("http://127.0.0.1:9000", "ak", "sk")
+        self.assertFalse(mod._build_ctx(parser.parse_args([]), client).stor138_rejoin)
+        ctx = mod._build_ctx(parser.parse_args(["--stor138-rejoin"]), client)
+        self.assertTrue(ctx.stor138_rejoin)
+        with patch.object(client, "request", side_effect=AssertionError("unexpected request")), self.assertRaisesRegex(
+            CaseFailed, "distinct peer"
+        ):
+            mod.case_stor_138(ctx)
+
+    def test_quota_rejoin_rejects_incomplete_recovery(self):
+        for defect in (
+            "stor138_no_return",
+            "stor138_same_node",
+            "stor138_return_503",
+            "stor138_return_extra",
+            "stor138_return_corrupt",
+            "stor138_return_lost_seed",
+            "stor138_return_not_restored",
+        ):
+            with self.subTest(defect=defect):
+                with self.assertRaises(CaseFailed):
+                    self._run_case("STOR-138", defect, rejoin=True)
+
+    def test_quota_interruption(self):
+        for phase in ("reserved", "started", "published"):
+            with self.subTest(phase=phase):
+                result = self._run_case("STOR-138", interruption=phase)
+                self.assertEqual(result["interruption"], phase)
+
+    def test_quota_interruption_rejects_incomplete_recovery(self):
+        for phase, defect in (
+            ("reserved", "stor138_missed_pause"),
+            ("reserved", "stor138_no_restart"),
+            ("reserved", "stor138_live_reclaimed"),
+            ("reserved", "stor138_stranded"),
+            ("started", "stor138_stranded"),
+            ("started", "stor138_unexpected_publication"),
+            ("started", "stor138_extra_byte"),
+            ("started", "stor138_extra_published"),
+            ("started", "stor138_wrong_rejection"),
+            ("started", "stor138_not_quota"),
+            ("published", "stor138_corrupt_published"),
+            ("published", "stor138_lost_charge"),
+            ("published", "stor138_lost_seed"),
+        ):
+            with self.subTest(phase=phase, defect=defect):
+                with self.assertRaises(CaseFailed):
+                    self._run_case("STOR-138", defect, phase)
 
     def test_mutations_fail_every_enterprise_oracle(self):
         mutations = [

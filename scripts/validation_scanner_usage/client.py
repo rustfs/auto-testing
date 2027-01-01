@@ -69,6 +69,20 @@ class Evidence:
         return name
 
 
+def sigv4_quote(value):
+    return parse.quote(value, safe="-_.~")
+
+
+def canonical_sigv4_target(target):
+    """Split a request target into its canonical SigV4 URI and sorted query."""
+    parts = parse.urlsplit(target)
+    canonical_uri = parse.quote(parts.path or "/", safe="/-_.~")
+    parameters = sorted((sigv4_quote(name), sigv4_quote(value))
+                        for name, value in parse.parse_qsl(parts.query, keep_blank_values=True))
+    canonical_query = "&".join(f"{name}={value}" for name, value in parameters)
+    return canonical_uri, canonical_query
+
+
 def endpoint_url(value):
     message = "endpoint must be an HTTP(S) origin without credentials, query or path"
     try:
@@ -95,11 +109,18 @@ class NoSignedRedirects(request.HTTPRedirectHandler):
         return None
 
 
+def management_url(endpoint):
+    parsed = parse.urlsplit(endpoint_url(endpoint))
+    if parsed.port != 9000:
+        raise ProbeError("An explicit management endpoint is required for a custom S3 port", "BLOCKED")
+    return parsed._replace(netloc=parsed.netloc.rsplit(":", 1)[0] + ":9001").geturl()
+
+
 class Client:
     def __init__(self, endpoints, admin_endpoints, evidence, *, aws_bin="aws", timeout=30,
                  region="us-east-1", environment=None):
         self.endpoints = [endpoint_url(value) for value in endpoints]
-        self.admin_endpoints = [endpoint_url(value) for value in admin_endpoints] or self.endpoints
+        self.admin_endpoints = [endpoint_url(value) for value in admin_endpoints] or [management_url(url) for url in self.endpoints]
         self.evidence = evidence
         self.aws_bin = aws_bin
         self.timeout = timeout
@@ -128,7 +149,7 @@ class Client:
         return text
 
     def s3(self, operation, *arguments, endpoint_index=0):
-        command = [self.aws_bin, "--endpoint-url", self.endpoints[endpoint_index], "--no-cli-pager",
+        command = [self.aws_bin, "--endpoint-url", self.endpoints[endpoint_index],
                    "--region", self.region, "--cli-connect-timeout", str(max(1, int(self.timeout))),
                    "--cli-read-timeout", str(max(1, int(self.timeout))), "s3api", operation, *map(str, arguments)]
         result = run_command(command, self.timeout, self.environment)
@@ -153,17 +174,29 @@ class Client:
             raise ProbeError(f"S3 {operation} returned a non-object response")
         return value
 
-    def admin(self, path="/rustfs/admin/v3/datausageinfo", endpoint_index=0):
+    def admin(self, path="/rustfs/admin/v5/dataUsage?view=DETAIL", endpoint_index=0):
+        return self._admin("GET", path, b"", None, endpoint_index)
+
+    def admin_post(self, path, body, endpoint_index=0):
+        return self._admin("POST", path, bytes(body), "application/json", endpoint_index)
+
+    def _admin(self, method, path, body, content_type, endpoint_index):
+        if not path.startswith("/rustfs/admin/v5/") or self.admin_endpoints[endpoint_index] in self.endpoints:
+            raise ProbeError("Expected V5 on a distinct management listener", "BLOCKED")
         url = self.admin_endpoints[endpoint_index] + path
         now = datetime.now(timezone.utc)
         stamp, day = now.strftime("%Y%m%dT%H%M%SZ"), now.strftime("%Y%m%d")
         host = parse.urlsplit(url).netloc
-        payload = hashlib.sha256(b"").hexdigest()
+        payload = hashlib.sha256(body).hexdigest()
         headers = {"host": host, "x-amz-content-sha256": payload, "x-amz-date": stamp}
+        if content_type is not None:
+            headers["content-type"] = content_type
         if self.session:
             headers["x-amz-security-token"] = self.session
         signed = ";".join(sorted(headers))
-        canonical = "GET\n" + path + "\n\n" + "".join(f"{key}:{headers[key]}\n" for key in sorted(headers))
+        canonical_uri, canonical_query = canonical_sigv4_target(path)
+        canonical = method + "\n" + canonical_uri + "\n" + canonical_query + "\n"
+        canonical += "".join(f"{key}:{headers[key]}\n" for key in sorted(headers))
         canonical += "\n" + signed + "\n" + payload
         scope = f"{day}/{self.region}/s3/aws4_request"
         message = "AWS4-HMAC-SHA256\n" + stamp + "\n" + scope + "\n" + hashlib.sha256(canonical.encode()).hexdigest()
@@ -175,7 +208,8 @@ class Client:
         started = time.monotonic()
         try:
             try:
-                response = self.http.open(request.Request(url, headers=headers), timeout=self.timeout)
+                response = self.http.open(request.Request(url, data=body or None, headers=headers, method=method),
+                                          timeout=self.timeout)
             except error.HTTPError as exc:
                 response = exc
             with response:
@@ -187,7 +221,7 @@ class Client:
                 "url": url, "collected_at": utc_now(), "duration_seconds": time.monotonic() - started,
                 "error": self._redact(str(exc))})
             raise ProbeError("Admin request failed or timed out; inspect " + self.last_evidence) from exc
-        record = {"url": url, "status": status, "request_id": request_id,
+        record = {"url": url, "method": method, "status": status, "request_id": request_id,
                   "collected_at": utc_now(), "duration_seconds": time.monotonic() - started}
         if len(raw) > 8 * 1024 * 1024:
             record["error"] = "response exceeded the 8 MiB evidence limit"

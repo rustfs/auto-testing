@@ -303,7 +303,7 @@ def run_branch(args, topology, nodes, branch):
             except Exception as capture: result["failureEvidenceError"] = str(capture)
     finally:
         for path, token in active:
-            try: fleet.record("stop-unresolved", probe.admin(path, [("clientToken", token), ("forceStop", "true")], b""))
+            try: fleet.record("stop-unresolved", probe.admin(path, [("jobId", token), ("cancel", "true")], b""))
             except Exception as exc: fleet.record("stop-error", {"error": str(exc)})
         if context:
             try: fleet.stop(); fleet.start()
