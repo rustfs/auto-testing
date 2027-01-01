@@ -601,6 +601,7 @@ EOF
     if [ -n "${KMS_DEFAULT_KEY_ID}" ]; then
       rc admin kms key create local --name "${KMS_DEFAULT_KEY_ID}" --json >/dev/null 2>&1 ||
         rc admin kms key status local "${KMS_DEFAULT_KEY_ID}" --json | jq -e '.state == "ENABLED"' >/dev/null ||
+        kms_create_cluster_default_key ||
         die "configured KMS default key is unavailable"
     fi
   fi
@@ -951,6 +952,40 @@ kms_backend_configure_body() {
      + (if ($address | startswith("http://")) then {allow_insecure_dev_defaults: true} else {} end)'
 }
 
+kms_create_cluster_default_key() {
+  # Admin V5 does not offer key creation on a deployment with more than one
+  # node, and rc speaks V5 only. The management listener still serves V3.
+  [ "${CURRENT_TOPOLOGY}" = "${TOPO_MULTI_MULTI}" ] || return 1
+  local management
+  management="$(kms_management_endpoint)"
+  API_ENDPOINT="${management}" historical_kms_api POST /rustfs/admin/v3/kms/keys "" \
+    "$(jq -cn --arg name "${KMS_DEFAULT_KEY_ID}" '{tags: {name: $name}}')" >/dev/null
+  [ "$(admin_api_code)" = "200" ]
+}
+
+kms_control_refused() {
+  # usage: kms_control_refused METHOD RESOURCE REQUEST_BODY
+  # A deployment with more than one node does not offer the KMS controls that
+  # act on a single node. Succeeds only when the server does not advertise
+  # METHOD, refuses the call, and keeps KMS running. An advertised method is
+  # not called, so the caller goes on with its usual checks.
+  local method="$1" resource="$2" request="$3" body code waited=0
+  # The list is empty while a peer cannot be reached, for example just after a
+  # restart. That says nothing about the method.
+  until body="$(admin_api GET apiCapabilities)"; [ "$(admin_api_code)" = "200" ] && jq -e '.methods | length > 0' <<< "${body}" >/dev/null; do
+    [ "${waited}" -lt 60 ] || { echo "no advertised methods after ${waited}s: HTTP $(admin_api_code): ${body}"; return 1; }
+    sleep 3; waited=$((waited+3))
+  done
+  jq -e --arg method "${method}" '.methods | index($method) == null' <<< "${body}" >/dev/null || return 1
+  body="$(admin_api POST "${resource}" "" "${request}")"; code="$(admin_api_code)"
+  [ "${code}" = "412" ] && jq -e '.error.status == "FAILED_PRECONDITION"' <<< "${body}" >/dev/null || {
+    echo "${method} is not advertised, yet ${resource} -> HTTP ${code}: ${body}"; return 1; }
+  body="$(admin_api GET kms)"
+  [ "$(admin_api_code)" = "200" ] && jq -e '.state == "RUNNING"' <<< "${body}" >/dev/null || {
+    echo "KMS is not running after the refused ${resource}: ${body}"; return 1; }
+  echo "note: this deployment does not offer ${method}; ${resource} was refused and KMS kept running"
+}
+
 kms_configure_backend() {
   # usage: kms_configure_backend LABEL
   local cfg
@@ -967,6 +1002,7 @@ kms_apply_configuration() {
 }
 
 test_kms102() {
+  kms_control_refused ConfigureKms kms:configure "$(kms_backend_configure_body)" && return 2
   # stop first (ignored if already stopped) so configure -> start is observable
   rc_run admin kms stop local --yes || true
   local body code
@@ -1647,7 +1683,7 @@ test_kms107() {
   local -a workers=()
   read -r -a workers <<<"$(topology_nodes "${CURRENT_TOPOLOGY}")"
   # Persist an explicit configuration even when KMS-107 runs by itself.
-  test_kms102 || return 1
+  test_kms102 || return $?
   # Remote exit status: 0 sealed marker found, 1 configuration present without
   # the marker, 3 no persisted configuration on this host.
   for host in "${workers[@]}"; do
@@ -1703,10 +1739,13 @@ CHECK_CONFIG
 
 test_kms108() {
   local body code node="${NODES[0]}"
-  rc_run admin kms stop local --yes || true
-  kms_configure_backend configure || return 1
-  body="$(admin_api POST kms:start "")"; code="$(admin_api_code)"
-  [ "${code}" = "200" ] || { echo "start -> HTTP ${code}: ${body}"; return 1; }
+  # Without a configuration API, KMS has to come back from the environment.
+  if ! kms_control_refused ConfigureKms kms:configure "$(kms_backend_configure_body)"; then
+    rc_run admin kms stop local --yes || true
+    kms_configure_backend configure || return 1
+    body="$(admin_api POST kms:start "")"; code="$(admin_api_code)"
+    [ "${code}" = "200" ] || { echo "start -> HTTP ${code}: ${body}"; return 1; }
+  fi
   service_action restart "${node}" || return 1
   wait_endpoint_ready || { echo "endpoint not ready after restart"; return 1; }
   local waited=0
@@ -1760,6 +1799,7 @@ test_kms109() {
   local stop_request first
   body="$(admin_api GET kms)"
   stop_request="$(jq -ce --arg id "$(python3 -c 'import uuid; print(uuid.uuid4())')" '{etag,requestId:$id}' <<< "${body}")" || return 1
+  kms_control_refused StopKms kms:stop "${stop_request}" && return 0
   first="$(admin_api POST kms:stop "" "${stop_request}")"
   [ "$(admin_api_code)" = 200 ] && jq -e '.state == "CONFIGURED"' <<< "${first}" >/dev/null || return 1
   body="$(admin_api POST kms:stop "" "${stop_request}")"
@@ -2672,10 +2712,7 @@ test_kms503() {
     echo "note: login tokens exist on the Vault backend only"
     return 2
   fi
-  if [ "${CURRENT_TOPOLOGY}" = "${TOPO_MULTI_MULTI}" ]; then
-    echo "note: this topology configures KMS from the environment, which refuses configuration writes"
-    return 2
-  fi
+  kms_control_refused ConfigureKms kms:configure "$(kms_backend_configure_body)" && return 2
   local bucket="kms503-${RANDOM}-$$" rc=0 key
   new_bucket "${bucket}" || return 1
   kms503_run "${bucket}" || rc=1
