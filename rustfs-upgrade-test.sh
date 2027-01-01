@@ -352,6 +352,7 @@ RUSTFS_KMS_BACKUP_DIR=/var/lib/rustfs/kms-backup
 RUSTFS_ADDRESS="${RUSTFS_ADDRESS}"
 RUSTFS_CONSOLE_ADDRESS="${RUSTFS_CONSOLE_ADDRESS}"
 RUSTFS_CONSOLE_ENABLE=${RUSTFS_CONSOLE_ENABLE}
+RUSTFS_ADMIN_LEGACY_ON_S3=false
 RUSTFS_OBS_LOGGER_LEVEL=${RUSTFS_OBS_LOGGER_LEVEL}
 RUSTFS_OBS_LOG_DIRECTORY="${RUSTFS_OBS_LOG_DIRECTORY}"
 EOF
@@ -1058,7 +1059,21 @@ canonical_query() {
   done | LC_ALL=C sort | paste -sd '&' -
 }
 
-admin_api() {
+target_admin() {
+  local resource="$2"
+  printf '000' > "${ADMIN_API_CODE_FILE}"
+  if [ "${DRY_RUN}" -eq 1 ]; then
+    printf '200' > "${ADMIN_API_CODE_FILE}"
+    return 0
+  fi
+  RUSTFS_V5_ENDPOINT="${API_ENDPOINT%:*}:${RUSTFS_CONSOLE_ADDRESS##*:}" \
+    RUSTFS_ACCESS_KEY="${ACCESS_KEY}" RUSTFS_SECRET_KEY="${SECRET_KEY}" RUSTFS_REGION="${REGION}" \
+    "${UPGRADE_PYTHON}" "${SCRIPT_DIR}/scripts/validation_v5.py" \
+    "$1" "${resource}" "" "${ADMIN_API_CODE_FILE}" </dev/null
+}
+
+# Seed only the pinned pre-upgrade package with its own historical protocol.
+baseline_admin() {
   local method="$1" path="$2" query="${3:-}" body="${4:-}"
   local amz_date date_stamp host_port
   local canonical_headers signed_headers canonical_request string_to_sign
@@ -1431,17 +1446,17 @@ seed_golden() {
 
   # UPG-201 user with a scoped policy.
   local out code
-  out="$(admin_api PUT "/rustfs/admin/v3/add-user?accessKey=upguser" "" "{\"secretKey\":\"upgsecret\",\"status\":\"enabled\"}")"; code="$(admin_api_code)"
+  out="$(baseline_admin PUT "/rustfs/admin/v3/add-user?accessKey=upguser" "" "{\"secretKey\":\"upgsecret\",\"status\":\"enabled\"}")"; code="$(admin_api_code)"
   [ "${code}" = "200" ] || die "seed: add-user upguser: ${out}"
-  out="$(admin_api PUT "/rustfs/admin/v3/add-canned-policy?name=upgpolicy" "" "{\"Version\":\"2012-10-17\",\"Statement\":[{\"Effect\":\"Allow\",\"Action\":[\"s3:GetObject\",\"s3:ListBucket\"],\"Resource\":[\"arn:aws:s3:::upg-plain\",\"arn:aws:s3:::upg-plain/*\"]}]}")"; code="$(admin_api_code)"
+  out="$(baseline_admin PUT "/rustfs/admin/v3/add-canned-policy?name=upgpolicy" "" "{\"Version\":\"2012-10-17\",\"Statement\":[{\"Effect\":\"Allow\",\"Action\":[\"s3:GetObject\",\"s3:ListBucket\"],\"Resource\":[\"arn:aws:s3:::upg-plain\",\"arn:aws:s3:::upg-plain/*\"]}]}")"; code="$(admin_api_code)"
   [ "${code}" = "200" ] || die "seed: add policy: ${out}"
-  out="$(admin_api POST /rustfs/admin/v3/idp/builtin/policy/attach "" "{\"policies\":[\"upgpolicy\"],\"user\":\"upguser\"}")"; code="$(admin_api_code)"
+  out="$(baseline_admin POST /rustfs/admin/v3/idp/builtin/policy/attach "" "{\"policies\":[\"upgpolicy\"],\"user\":\"upguser\"}")"; code="$(admin_api_code)"
   [ "${code}" = "200" ] || die "seed: attach policy: ${out}"
   golden_set "creds:user" "upguser|upgsecret"
   log "seeded IAM user"
 
   # UPG-202 service account.
-  out="$(admin_api PUT /rustfs/admin/v3/add-service-accounts "" "{\"targetUser\":\"${ACCESS_KEY}\"}")"; code="$(admin_api_code)"
+  out="$(baseline_admin PUT /rustfs/admin/v3/add-service-accounts "" "{\"targetUser\":\"${ACCESS_KEY}\"}")"; code="$(admin_api_code)"
   [ "${code}" = "200" ] || die "seed: add service account: ${out}"
   local sa_ak sa_sk
   sa_ak="$(printf '%s' "${out}" | jq -r '.credentials.accessKey')"
@@ -1516,7 +1531,7 @@ seed_golden() {
   aws_run s3api put-bucket-lifecycle-configuration --bucket upg-ctrl \
     --lifecycle-configuration '{"Rules":[{"ID":"expire-logs-365d","Filter":{"Prefix":"logs/"},"Status":"Enabled","Expiration":{"Days":365}}]}'
   assert_aws_ok || die "seed: upg-ctrl lifecycle"
-  out="$(admin_api PUT /rustfs/admin/v3/quota/upg-ctrl "" '{"quota":1073741824,"quota_type":"HARD"}')"; code="$(admin_api_code)"
+  out="$(baseline_admin PUT /rustfs/admin/v3/quota/upg-ctrl "" '{"quota":1073741824,"quota_type":"HARD"}')"; code="$(admin_api_code)"
   [ "${code}" = "200" ] || die "seed: upg-ctrl quota: ${out}"
   log "seeded bucket control-plane state (policy, tags, lifecycle, quota)"
 
@@ -1630,13 +1645,13 @@ verify_identity_user() {
   aws_run_as "${user}" "${secret}" -- s3api put-object --bucket upg-plain --key denied --body "${TEST_TMP}/plain.bin"
   assert_aws_fails || { echo "pre-upgrade user policy boundary lost after upgrade"; return 1; }
   # The policy itself and its attachment must survive the upgrade.
-  out="$(admin_api GET /rustfs/admin/v3/list-canned-policies "")"; code="$(admin_api_code)"
-  [ "${code}" = "200" ] || { echo "list-canned-policies -> HTTP ${code}: ${out}"; return 1; }
-  printf '%s' "${out}" | jq -e 'has("upgpolicy")' >/dev/null \
+  out="$(target_admin GET policies/upgpolicy)"; code="$(admin_api_code)"
+  [ "${code}" = "200" ] || { echo "get policy -> HTTP ${code}: ${out}"; return 1; }
+  printf '%s' "${out}" | jq -e '.name == "policies/upgpolicy" and (.etag | length > 0)' >/dev/null \
     || { echo "pre-upgrade policy upgpolicy missing after upgrade: ${out}"; return 1; }
-  out="$(admin_api GET "/rustfs/admin/v3/user-info?accessKey=${user}" "")"; code="$(admin_api_code)"
+  out="$(target_admin GET "users/${user}")"; code="$(admin_api_code)"
   [ "${code}" = "200" ] || { echo "user-info -> HTTP ${code}: ${out}"; return 1; }
-  printf '%s' "${out}" | grep -q "upgpolicy" \
+  printf '%s' "${out}" | jq -e --arg user "users/${user}" '.name == $user and (.policies | index("policies/upgpolicy") != null)' >/dev/null \
     || { echo "policy upgpolicy no longer attached to ${user} after upgrade: ${out}"; return 1; }
 }
 
@@ -1646,7 +1661,7 @@ verify_identity_sa() {
   sa_ak="${creds%%|*}"; sa_sk="${creds#*|}"
   aws_run_as "${sa_ak}" "${sa_sk}" -- s3 ls; assert_aws_ok || { echo "pre-upgrade service account failed after upgrade"; return 1; }
   local out code
-  out="$(admin_api DELETE "/rustfs/admin/v3/delete-service-account?accessKey=${sa_ak}")"; code="$(admin_api_code)"
+  out="$(target_admin DELETE "serviceAccounts/${sa_ak}")"; code="$(admin_api_code)"
   [ "${code}" = "200" ] || { echo "delete-service-account -> HTTP ${code}: ${out}"; return 1; }
   aws_run_as "${sa_ak}" "${sa_sk}" -- s3 ls; assert_aws_fails || { echo "deleted service account still works"; return 1; }
 }
@@ -1689,10 +1704,10 @@ verify_config_persisted() {
 
 verify_kms_config() {
   local body code
-  body="$(admin_api GET /rustfs/admin/v3/kms/status "")"; code="$(admin_api_code)"
+  body="$(target_admin GET kms)"; code="$(admin_api_code)"
   [ "${code}" = "200" ] || { echo "KMS status -> HTTP ${code}: ${body}"; return 1; }
-  printf '%s' "${body}" | grep -qiE 'running|ready|ok|healthy' || { echo "KMS not running after upgrade: ${body}"; return 1; }
-  rc_run admin kms key list local --json
+  printf '%s' "${body}" | jq -e '.name == "kms" and .state == "RUNNING"' >/dev/null || { echo "KMS not running after upgrade: ${body}"; return 1; }
+  RC_ADMIN_ENDPOINT_local="${API_ENDPOINT%:*}:${RUSTFS_CONSOLE_ADDRESS##*:}" rc_run admin kms key list local --json
   assert_rc_ok || return 1
   local kid
   kid="$(golden_get "kms:upg-key")"
@@ -1836,9 +1851,9 @@ verify_bucket_control_plane() {
   printf '%s' "${AWS_OUT}" | jq -e '.Rules | any(.ID == "expire-logs-365d" and .Status == "Enabled" and .Expiration.Days == 365)' >/dev/null \
     || { echo "bucket lifecycle rule expire-logs-365d missing after upgrade: ${AWS_OUT}"; return 1; }
 
-  out="$(admin_api GET /rustfs/admin/v3/quota/upg-ctrl "")"; code="$(admin_api_code)"
+  out="$(target_admin GET buckets/upg-ctrl/quota)"; code="$(admin_api_code)"
   [ "${code}" = "200" ] || { echo "get-bucket-quota -> HTTP ${code}: ${out}"; return 1; }
-  printf '%s' "${out}" | grep -q '1073741824' \
+  printf '%s' "${out}" | jq -e '.name == "buckets/upg-ctrl/quota" and .mode == "HARD" and .limitBytes == "1073741824"' >/dev/null \
     || { echo "bucket quota 1073741824 missing after upgrade: ${out}"; return 1; }
 }
 

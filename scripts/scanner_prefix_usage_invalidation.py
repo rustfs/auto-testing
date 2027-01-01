@@ -87,9 +87,11 @@ def assert_converged_and_monotonic(
 
 @contextmanager
 def four_disk_scanner_rustfs(binary: Path, access_key: str, secret_key: str, root: Path):
-    with socket.socket() as listener:
+    with socket.socket() as listener, socket.socket() as management:
         listener.bind((HOST, 0))
         port = listener.getsockname()[1]
+        management.bind((HOST, 0))
+        admin_port = management.getsockname()[1]
     volumes = []
     for idx in range(4):
         disk = root / f"disk-{idx}"
@@ -102,7 +104,8 @@ def four_disk_scanner_rustfs(binary: Path, access_key: str, secret_key: str, roo
         "no_proxy": "*",
         "RUSTFS_UNSAFE_BYPASS_DISK_CHECK": "true",
         "RUSTFS_CONSOLE_ENABLE": "false",
-        "RUSTFS_CONSOLE_ADDRESS": f"{HOST}:0",
+        "RUSTFS_CONSOLE_ADDRESS": f"{HOST}:{admin_port}",
+        "RUSTFS_ADMIN_LEGACY_ON_S3": "false",
         "RUSTFS_OBS_LOG_DIRECTORY": str(root / "logs"),
         "RUSTFS_OBS_LOGGER_LEVEL": "warn",
         "RUSTFS_SCANNER_ENABLED": "true",
@@ -142,7 +145,7 @@ def four_disk_scanner_rustfs(binary: Path, access_key: str, secret_key: str, roo
             time.sleep(0.2)
         else:
             raise RuntimeError("RustFS readiness deadline expired")
-        yield port
+        yield port, admin_port
     finally:
         stop_process(process)
 
@@ -156,8 +159,8 @@ def fetch_prefix_usage(
     *,
     conn: HTTPConnection | None = None,
 ) -> dict:
-    path = f"/rustfs/admin/v3/usage/{bucket}"
-    query = [("prefix", prefix)]
+    path = f"/rustfs/admin/v5/buckets/{bucket}/usage"
+    query = [("prefix", prefix), ("view", "DETAIL")]
     if conn is None:
         status, body = signed_request(port, access_key, secret_key, "GET", path, query)
     else:
@@ -166,6 +169,11 @@ def fetch_prefix_usage(
         conn.request("GET", target, headers=headers)
         response = conn.getresponse()
         status, body = response.status, response.read()
+    if status == 200:
+        result = json.loads(body)
+        if result.get("name") != f"buckets/{bucket}/usage" or not isinstance(result.get("detail"), dict):
+            raise ValueError("missing scoped V5 prefix detail")
+        body = json.dumps(result["detail"]).encode()
     return verify_prefix_usage_response(status, body, expected_bucket=bucket, expected_prefix=prefix)
 
 
@@ -188,8 +196,10 @@ def wait_for_bucket_usage(
     try:
         while time.monotonic() < deadline:
             try:
-                headers = sigv4_headers(f"{HOST}:{port}", access_key, secret_key, "GET", "/rustfs/admin/v3/datausageinfo")
-                conn.request("GET", "/rustfs/admin/v3/datausageinfo", headers=headers)
+                path = "/rustfs/admin/v5/dataUsage"
+                query = [("view", "DETAIL")]
+                headers = sigv4_headers(f"{HOST}:{port}", access_key, secret_key, "GET", path, query)
+                conn.request("GET", f"{path}?{canonical_query(query)}", headers=headers)
                 response = conn.getresponse()
                 body = response.read()
             except (OSError, HTTPException):
@@ -247,7 +257,7 @@ def exercise(binary: Path) -> dict:
 
     with tempfile.TemporaryDirectory(prefix="rustfs-prefix-usage-9566-") as directory:
         root = Path(directory)
-        with four_disk_scanner_rustfs(binary, access_key, secret_key, root) as port:
+        with four_disk_scanner_rustfs(binary, access_key, secret_key, root) as (port, admin_port):
             status, body = signed_request(port, access_key, secret_key, "PUT", f"/{BUCKET}")
             if status != 200:
                 raise ValueError(f"CreateBucket failed with HTTP {status}: {body.decode('utf-8', 'replace')}")
@@ -266,7 +276,7 @@ def exercise(binary: Path) -> dict:
 
             # Step 1: Wait for initial certified scan and warm the 30-second prefix usage cache.
             cycle1, _ = wait_for_bucket_usage(
-                port,
+                admin_port,
                 access_key,
                 secret_key,
                 expected_size=len(PAYLOAD_A1) + len(PAYLOAD_B1),
@@ -276,7 +286,7 @@ def exercise(binary: Path) -> dict:
                 phase="initial-scan",
             )
             warm_time = time.monotonic()
-            initial = fetch_prefix_usage(port, access_key, secret_key)
+            initial = fetch_prefix_usage(admin_port, access_key, secret_key)
             assert_converged_and_monotonic(
                 [initial],
                 expected_size=len(PAYLOAD_A1),
@@ -300,7 +310,7 @@ def exercise(binary: Path) -> dict:
                 raise ValueError(f"PutObject {OBJ_A2} failed with HTTP {status}: {body.decode('utf-8', 'replace')}")
 
             cycle2, _ = wait_for_bucket_usage(
-                port,
+                admin_port,
                 access_key,
                 secret_key,
                 expected_size=len(PAYLOAD_A1) + len(PAYLOAD_A2) + len(PAYLOAD_B1),
@@ -315,7 +325,7 @@ def exercise(binary: Path) -> dict:
                     f"post-put scan exceeded 30s cache TTL ({grow_elapsed:.2f}s), cannot prove invalidation beat TTL"
                 )
             second_warm_time = time.monotonic()
-            post_put_samples = concurrent_prefix_samples(port, access_key, secret_key)
+            post_put_samples = concurrent_prefix_samples(admin_port, access_key, secret_key)
             assert_converged_and_monotonic(
                 post_put_samples,
                 expected_size=len(PAYLOAD_A1) + len(PAYLOAD_A2),
@@ -330,7 +340,7 @@ def exercise(binary: Path) -> dict:
                 raise ValueError(f"DeleteObject {OBJ_A1} failed with HTTP {status}: {body.decode('utf-8', 'replace')}")
 
             wait_for_bucket_usage(
-                port,
+                admin_port,
                 access_key,
                 secret_key,
                 expected_size=len(PAYLOAD_A2) + len(PAYLOAD_B1),
@@ -344,7 +354,7 @@ def exercise(binary: Path) -> dict:
                 raise TimeoutError(
                     f"post-delete scan exceeded 30s cache TTL ({shrink_elapsed:.2f}s), cannot prove invalidation beat TTL"
                 )
-            post_delete_samples = concurrent_prefix_samples(port, access_key, secret_key)
+            post_delete_samples = concurrent_prefix_samples(admin_port, access_key, secret_key)
             assert_converged_and_monotonic(
                 post_delete_samples,
                 expected_size=len(PAYLOAD_A2),
@@ -354,7 +364,7 @@ def exercise(binary: Path) -> dict:
             )
 
             # Sibling prefix beta/ stays exact.
-            beta = fetch_prefix_usage(port, access_key, secret_key, prefix="beta/")
+            beta = fetch_prefix_usage(admin_port, access_key, secret_key, prefix="beta/")
             if beta["usage"]["size"] != len(PAYLOAD_B1) or beta["usage"]["objects"] != 1:
                 raise ValueError(f"sibling prefix beta/ drifted: {beta}")
 

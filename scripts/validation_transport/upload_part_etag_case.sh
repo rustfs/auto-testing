@@ -29,10 +29,12 @@ trap cleanup EXIT
 # These credentials only exist inside this disposable localhost fixture.
 access_key=multipartetag
 secret_key=multipartetag-local-fixture
-container=$(docker run --detach --publish 127.0.0.1::9000 --volume /data \
+container=$(docker run --detach --publish 127.0.0.1::9000 -p 127.0.0.1::9001 --volume /data \
   --env RUSTFS_ACCESS_KEY="$access_key" --env RUSTFS_SECRET_KEY="$secret_key" \
-  --env RUSTFS_CONSOLE_ENABLE=false "$image")
+  --env RUSTFS_CONSOLE_ENABLE=false \
+    -e RUSTFS_CONSOLE_ADDRESS=0.0.0.0:9001 -e RUSTFS_ADMIN_LEGACY_ON_S3=false "$image")
 endpoint="http://$(docker port "$container" 9000/tcp)"
+management="http://$(docker port "$container" 9001/tcp)/rustfs/admin/v5"
 
 s3() {
   curl --noproxy '*' --silent --show-error --max-time 30 \
@@ -53,12 +55,12 @@ if [[ "$ready" != true ]]; then
 fi
 
 completion_counts() {
-  s3 --fail "$endpoint/rustfs/admin/v3/realtime?types=512&by-host=true&n=1" |
+  s3 --fail "$management/metricSamples?view=DETAIL" |
     jq -e '
-      if .errors != [] or (.aggregated.http.requests | type) != "array" then
+      if (.http.requests | type) != "array" then
         error("missing HTTP request counters")
       else
-        [.aggregated.http.requests[] | select(.method == "POST" and .outcome == "2xx")] |
+        [.http.requests[] | select(.method == "POST" and .outcome == "2xx")] |
         [([.[] | select(.operation == "s3:CompleteMultipartUpload") | .total] | add // 0),
          ([.[] | select(.operation == "unknown") | .total] | add // 0)]
       end'

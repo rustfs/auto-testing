@@ -43,14 +43,17 @@ CASE = 'heal.race-multipart-complete-abort'
 def observe_status(probe, fleet, path, token, reference):
     with probe.status_observation() as measured:
         require(measured is not None, 'G05 warm/race status requires its original keepalive session')
-        request_value = {'path': path, 'query': [('clientToken', token)], 'method': 'POST', 'body': '',
+        current = path.startswith('heal/')
+        request_value = {'path': f'/rustfs/admin/v5/healJobs/{token}' if current else path,
+                         'query': [('view', 'EXECUTION')] if current else [('clientToken', token)],
+                         'method': 'GET' if current else 'POST', 'body': '',
                          'statusObservation': {'sessionId': measured['sessionId'], 'sequence': measured['sequence']}}
         with observation_phase(measured, 'requestPersistence'):
             fleet.record('G05-status-request', request_value)
             request_file = f'{fleet.sequence:05d}-G05-status-request.json'
         with observation_phase(measured, 'requestEvidenceHash'):
             request_sha = hashlib.sha256((fleet.evidence / request_file).read_bytes()).hexdigest()
-        value = probe.admin(path, [('clientToken', token)], b'', observation=measured)
+        value = probe.admin(path, [('jobId' if current else 'clientToken', token)], b'', observation=measured)
         value['requestSha256'] = request_sha
         with observation_phase(measured, 'responsePersistence'):
             fleet.record('G05-status-response', value)
@@ -170,7 +173,7 @@ def wait_terminal(probe, fleet, path, token, reference):
 
 
 def observe_terminal(probe, fleet, path, token, reference):
-    value = fleet.record('G05-original-terminal-status', probe.admin(path, [('clientToken', token)], b''))
+    value = fleet.record('G05-original-terminal-status', probe.admin(path, [('jobId', token)], b''))
     require(value.get('httpStatus') == 200 and isinstance(value.get('response'), dict)
             and value['response'].get('summary') in {'running', 'finished', 'stopped'}
             and canonical(value['response'].get('settings')) == canonical(reference['effective']),
@@ -341,9 +344,9 @@ def run_branch(args, topology, nodes, branch):
         fleet.start(); observe_io(fleet, branch)
         require(physical_content(damaged) == physical_content(fleet.snapshot('attribution-before-START')),
                 'G05 missing shards changed before original manual admission')
-        path = '/rustfs/admin/v3/heal/' + quote(bucket, safe='')
+        path = 'heal/' + quote(bucket, safe='')
         start = fleet.record('original-Admin-start', probe.admin(path, [], json.dumps(reference['requested']).encode()))
-        token = start.get('response', {}).get('clientToken') if isinstance(start.get('response'), dict) else None
+        token = start.get('response', {}).get('jobId') if isinstance(start.get('response'), dict) else None
         require(start.get('httpStatus') == 200 and isinstance(token, str) and str(uuid.UUID(token)) == token,
                 'G05 admission lacks one original canonical token')
         with probe.status_session(token, path) as transport:

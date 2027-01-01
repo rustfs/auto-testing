@@ -107,15 +107,15 @@ bucket_exists() { return 1; }
 aws_wait_ep() { [[ "$*" == *"--version-id data"* ]]; }
 wait_for_delete_marker() { [ "$CASE_MODE" != missing ]; }
 site2_admin_api() {
-  case "$2" in
-    */add-canned-policy)
+  case "$1:$2" in
+    POST:policies|PATCH:policies/*)
       if [ -e "$TEST_TMP/denied" ]; then
         jq -e '.Statement | length == 1' <<<"$4" >/dev/null && echo cleanup-policy >&2
       else
         jq -er '.Statement[1].Action[0]' <<<"$4" >"$TEST_TMP/denied"
       fi ;;
-    */remove-user) echo removed-user >&2 ;;
-    */remove-canned-policy) echo removed-policy >&2 ;;
+    DELETE:users/*) echo removed-user >&2 ;;
+    DELETE:policies/*) echo removed-policy >&2 ;;
   esac
 }
 signed_code() { echo 200; }
@@ -288,6 +288,94 @@ python3() { printf '%s %s\n' "${RUSTFS_ACCESS_KEY}:${RUSTFS_SECRET_KEY}" "$*"; r
 
 
 class SiteReplicationTests(unittest.TestCase):
+    def test_signed_target_body_is_sent_on_stdin(self):
+        script = r'''
+source "$1/rustfs-replication-test.sh"
+ACCESS_KEY=fixture
+SECRET_KEY=fixture-secret
+curl() {
+  [[ "$*" != *fixture-secret* && "$*" == *"--data-binary @-"* ]] || return 1
+  [ "$(cat)" = '{"secretKey":"fixture-secret"}' ] || return 1
+  printf 200
+}
+signed_request http://localhost PUT /rustfs/admin/v3/set-remote-target "bucket=b1" '{"secretKey":"fixture-secret"}'
+[ "$(signed_code)" = 200 ]
+curl() {
+  [[ "$*" != *--data-binary* && "$*" == *"-X GET"* ]] || return 1
+  printf 200
+}
+signed_request http://localhost GET /rustfs/admin/v3/list-remote-targets "bucket=b1"
+[ "$(signed_code)" = 200 ]
+'''
+        result = subprocess.run(["bash", "-c", script, "_", str(ROOT)], capture_output=True, text=True, timeout=10)
+        self.assertEqual(result.returncode, 0, result.stderr)
+
+    def test_combined_target_update_checks_original_ownership_and_readback(self):
+        script = r'''
+source "$1/rustfs-replication-test.sh"
+endpoint_host_prefix() { echo node; }
+SITE2_HOSTPORT=peer:19000
+SITE2_ENDPOINT=http://peer:19000
+ACCESS_KEY=fixture
+SECRET_KEY=fixture-secret
+new_versioned_bucket() { printf '%s' "$2" > "$TEST_TMP/src"; }
+rm_bucket_force() { [ "$2" = "$(cat "$TEST_TMP/src")" ] && echo cleaned; }
+node1_admin_api() {
+  echo 200 > "$SIGNED_CODE_FILE"
+  if [ "$1:$2" = GET:siteReplication ]; then
+    echo '{"sites":[{"deploymentID":"site-b","endpoint":"http://peer:19000"}]}'
+    return
+  fi
+  local src endpoint=peer:19000
+  src="$(cat "$TEST_TMP/src")"
+  case "$1:$2" in
+    POST:replicationTargets|PATCH:replicationTargets)
+      jq -e '.type == "replication" and .targetbucket == "site103-b1" and .secure == false
+          and .skipTlsVerify == false and (has("insecureTLS") | not)
+          and .credentials == {accessKey:"fixture",secretKey:"fixture-secret"}' <<<"$4" >/dev/null || return 1
+      if [ "$1:$3" = "POST:bucket=$src" ]; then
+        jq -e '.endpoint == "node2:9000" and (has("arn") | not)' <<<"$4" >/dev/null || return 1
+      else
+        [ "$1:$3" = "PATCH:bucket=$src&update=true&creds=true&tls=true" ] || return 1
+        if [ -f "$TEST_TMP/updated" ]; then
+          jq -e '.arn == "arn:target" and .endpoint == "node2:9000"' <<<"$4" >/dev/null || return 1
+          touch "$TEST_TMP/rejected"
+          [ "$CASE" != accepted-peer ] || { echo '{"arn":"arn:target"}'; return; }
+          echo 400 > "$SIGNED_CODE_FILE"
+          [ "$CASE" != malformed ] || { echo 'InvalidRequest fixture-secret'; return; }
+          echo '{"error":{"status":"INVALID_ARGUMENT","details":[{"reason":"SITE_MANAGED_REPLICATION_TARGET"}]}}'
+          return
+        fi
+        jq -e '.arn == "arn:target" and .endpoint == "peer:19000" and .bindSite == "replicationSites/site-b"' <<<"$4" >/dev/null || return 1
+        touch "$TEST_TMP/updated"
+        [ "$CASE" != rejected-ordinary ] || { echo 400 > "$SIGNED_CODE_FILE"; echo fixture-secret; return; }
+        [ "$CASE" != changed-arn ] || { echo '{"arn":"arn:wrong"}'; return; }
+      fi
+      echo '{"arn":"arn:target"}' ;;
+    GET:replicationTargets)
+      [ "$3" = "bucket=$src" ] || return 1
+      if [ -f "$TEST_TMP/rejected" ]; then
+        [ "$CASE" != persisted-rejection ] || endpoint=node2:9000
+      else
+        [ "$CASE" != ignored-update ] || endpoint=node2:9000
+      fi
+      jq -nc --arg ep "$endpoint" --arg fingerprint "$(printf %s fixture | openssl dgst -sha256 -r | awk '{print $1}')" \
+          '[{arn:"arn:target",source:{bucket:"site103-b1",endpoint:("http://"+$ep)},
+            options:{deploymentId:"site-b",hasCredentials:true,accessKeyFingerprint:$fingerprint,skipTlsVerify:false}}]' ;;
+    *) return 1 ;;
+  esac
+}
+check_combined_target_update site103-b1
+'''
+        for case in ("success", "rejected-ordinary", "changed-arn", "ignored-update",
+                     "accepted-peer", "malformed", "persisted-rejection"):
+            with self.subTest(case=case):
+                result = subprocess.run(["bash", "-c", script, "_", str(ROOT)],
+                                        env={**os.environ, "CASE": case}, capture_output=True, text=True, timeout=10)
+                self.assertNotIn("fixture-secret", result.stdout + result.stderr)
+                self.assertIn("cleaned", result.stdout)
+                self.assertEqual(result.returncode == 0, case == "success", result.stdout + result.stderr)
+
     SITE101_HARNESS = r"""
 API_ENDPOINT=http://first
 SITE2_ENDPOINT=http://second
@@ -295,7 +383,10 @@ SITE1_NAME=site1
 SITE2_NAME=site2
 endpoint_host_prefix() { echo site; }
 site_add_payload() { echo '{}'; }
-signed_request() { echo '{"success":true}'; }
+node1_admin_api() {
+  [ "$1:$2" = POST:siteReplication:addSites ] || return 1
+  echo '{"done":true,"metadata":{"state":"SUCCEEDED"}}'
+}
 signed_code() { echo 200; }
 admin_api() { echo "$FIRST"; }
 site2_admin_api() { echo "$SECOND"; }
@@ -304,7 +395,7 @@ site2_admin_api() { echo "$SECOND"; }
 
     def run_site101(self, first, second):
         source = (ROOT / "rustfs-replication-test.sh").read_text()
-        case = source[source.index("test_site101() {"):source.index("\n# admin_wait_user")]
+        case = source[source.index("test_site101() {"):source.index("\n# Poll the named user")]
         return subprocess.run(
             ["bash", "-c", self.SITE101_HARNESS + case + "\ntest_site101"],
             env={**os.environ, "FIRST": first, "SECOND": second},

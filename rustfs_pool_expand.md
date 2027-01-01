@@ -16,17 +16,14 @@ independent proxy probe, but it is never used as a silent failover path.
 1. Downloads the RustFS `.deb` package on all nodes (a release tag, or a
    direct URL such as a nightly/R2 package).
 2. Installs it (`dpkg -i`).
-3. Starts the first pool and verifies it via
-   `GET /rustfs/admin/v3/pools/list`.
-4. Writes data with `warp` and monitors storage usage
-   (`GET /rustfs/admin/v3/storageinfo`) until the threshold.
-5. Expands to a second pool (nodes started in parallel).
-6. Starts rebalance (`POST /rustfs/admin/v3/rebalance/start`) and waits for
-   **all** pools to report `Completed`.
-7. (3-pool mode) Expands to a third pool, rebalances again.
-8. (optional) Decommissions pool 0
-   (`POST /rustfs/admin/v3/pools/decommission`), with automatic clear + retry
-   on failure, and waits for `decommissionInfo.complete == true`.
+3. Starts the first pool and checks the V5 pool inventory.
+4. Writes data with `warp` and monitors V5 storage usage until the threshold.
+5. Expands to a second pool with parallel node starts.
+6. Starts rebalance and waits for all pools to finish.
+7. In three-pool mode, expands to a third pool and rebalances again.
+8. Optionally decommissions pool 0 and checks the V5 operation through completion.
+
+For this script, `--admin-endpoint` identifies the active node's base URL, including its S3 port for data cleanup. Management requests use the same host with `RUSTFS_POOL_MANAGEMENT_PORT` (default `9001`). Set `RUSTFS_POOL_MANAGEMENT_ENDPOINT` to override the full management URL. For a separate management proxy, use `RUSTFS_POOL_MANAGEMENT_PROXY_ENDPOINT`.
 
 When an assertion fails, the script prints a per-pool summary **and the full
 JSON response** (pool state, progress, failure counters, `waitingReason`,

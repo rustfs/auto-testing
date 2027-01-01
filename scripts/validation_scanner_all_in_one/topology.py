@@ -15,6 +15,7 @@ SCRIPTS_DIR = ROOT / "scripts"
 if str(SCRIPTS_DIR) not in sys.path:
     sys.path.insert(0, str(SCRIPTS_DIR))
 
+from urllib.parse import urlsplit
 from scripts.validation_scanner_usage.client import endpoint_url
 
 DEFAULT_NODES: tuple[str, ...] = ("vm000", "vm001", "vm002", "vm003")
@@ -162,6 +163,19 @@ def build_bucket_plan(run_prefix: str | None = None) -> BucketWorkloadPlan:
     )
 
 
+def _admin_origin(data: str, bound: str | None, default_port: int) -> str:
+    source = urlsplit(data)
+    if bound:
+        admin = endpoint_url(bound)
+    else:
+        if source.port is None:
+            raise ValueError("an explicit management endpoint is required")
+        admin = source._replace(netloc=source.netloc.rsplit(":", 1)[0] + f":{default_port}").geturl()
+    if admin == data:
+        raise ValueError("a distinct management endpoint is required")
+    return admin
+
+
 def build_topology(
     profile: str = "all-in-one-4x4-rep2-tier",
     *,
@@ -169,6 +183,8 @@ def build_topology(
     site_a_endpoints: list[str] | tuple[str, ...] | None = None,
     site_a_admin_endpoints: list[str] | tuple[str, ...] | None = None,
     site_b_endpoint: str | None = None,
+    site_b_admin_endpoint: str | None = None,
+    tier_admin_endpoint: str | None = None,
     warm_tier_endpoint: str | None = None,
     ssh_user: str = "azureuser",
     run_prefix: str | None = None,
@@ -191,7 +207,9 @@ def build_topology(
             endpoint_url(u)
             for u in (site_a_endpoints or [f"http://{smoke_nodes[0]}:9000"])
         )
-        a_admin = tuple(endpoint_url(u) for u in (site_a_admin_endpoints or a_urls))
+        a_admin = tuple(endpoint_url(u) for u in site_a_admin_endpoints) if site_a_admin_endpoints else tuple(
+            _admin_origin(u, None, 9001) for u in a_urls
+        )
         b_url = endpoint_url(site_b_endpoint or f"http://{smoke_nodes[0]}:19000")
         tier_url = endpoint_url(warm_tier_endpoint or f"http://{smoke_nodes[0]}:19001")
         site_a = SiteEndpointSpec(
@@ -210,7 +228,7 @@ def build_topology(
             disks_per_node=2,
             port=19000,
             endpoints=(b_url,),
-            admin_endpoints=(b_url,),
+            admin_endpoints=(_admin_origin(b_url, site_b_admin_endpoint, 19002),),
             volume_template="/tmp/rustfs-smoke/site-b/disk{1...2}",
             env={
                 "RUSTFS_SCANNER_ENABLED": "true",
@@ -224,7 +242,7 @@ def build_topology(
             disks_per_node=1,
             port=19001,
             endpoints=(tier_url,),
-            admin_endpoints=(tier_url,),
+            admin_endpoints=(_admin_origin(tier_url, tier_admin_endpoint, 19003),),
             volume_template="/tmp/rustfs-smoke/warm-tier/disk1",
             env={"RUSTFS_SCANNER_ENABLED": "false"},
         )
@@ -245,7 +263,9 @@ def build_topology(
             endpoint_url(u)
             for u in (site_a_endpoints or ["http://127.0.0.1:9000"])
         )
-        a_admin = tuple(endpoint_url(u) for u in (site_a_admin_endpoints or a_urls))
+        a_admin = tuple(endpoint_url(u) for u in site_a_admin_endpoints) if site_a_admin_endpoints else tuple(
+            _admin_origin(u, None, 9001) for u in a_urls
+        )
         b_url = endpoint_url(site_b_endpoint or "http://127.0.0.1:19000")
         tier_url = endpoint_url(warm_tier_endpoint or "http://127.0.0.1:19001")
         configured_nodes = tuple(nodes) if nodes else tuple(
@@ -267,7 +287,7 @@ def build_topology(
             disks_per_node=2,
             port=19000,
             endpoints=(b_url,),
-            admin_endpoints=(b_url,),
+            admin_endpoints=(_admin_origin(b_url, site_b_admin_endpoint, 19002),),
             volume_template="configured-endpoint",
             env={"RUSTFS_SCANNER_ENABLED": "true"},
         )
@@ -277,7 +297,7 @@ def build_topology(
             disks_per_node=1,
             port=19001,
             endpoints=(tier_url,),
-            admin_endpoints=(tier_url,),
+            admin_endpoints=(_admin_origin(tier_url, tier_admin_endpoint, 19003),),
             volume_template="configured-endpoint",
             env={"RUSTFS_SCANNER_ENABLED": "false"},
         )
@@ -304,7 +324,9 @@ def build_topology(
             endpoint_url(u)
             for u in (site_a_endpoints or [f"http://{node}:9000" for node in a_nodes])
         )
-        a_admin = tuple(endpoint_url(u) for u in (site_a_admin_endpoints or a_urls))
+        a_admin = tuple(endpoint_url(u) for u in site_a_admin_endpoints) if site_a_admin_endpoints else tuple(
+            _admin_origin(u, None, 9001) for u in a_urls
+        )
         rep2_host = a_nodes[0]
         tier_host = a_nodes[2]
         b_url = endpoint_url(site_b_endpoint or f"http://{rep2_host}:19000")
@@ -325,7 +347,7 @@ def build_topology(
             disks_per_node=4,
             port=19000,
             endpoints=(b_url,),
-            admin_endpoints=(b_url,),
+            admin_endpoints=(_admin_origin(b_url, site_b_admin_endpoint, 19002),),
             volume_template="/data/rustfs-rep2/disk{1...4}",
             env={
                 "RUSTFS_SCANNER_ENABLED": "true",
@@ -341,7 +363,7 @@ def build_topology(
             disks_per_node=1,
             port=19001,
             endpoints=(tier_url,),
-            admin_endpoints=(tier_url,),
+            admin_endpoints=(_admin_origin(tier_url, tier_admin_endpoint, 19003),),
             volume_template="/data/rustfs-warm-tier/disk1",
             env={"RUSTFS_SCANNER_ENABLED": "false"},
         )

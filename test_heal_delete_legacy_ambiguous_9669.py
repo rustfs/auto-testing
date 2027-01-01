@@ -260,11 +260,13 @@ class HarnessScriptContractTests(unittest.TestCase):
         source = DOCKER_RUNNER.read_text(encoding="utf-8")
         for expected in (
             "RUSTFS_STORAGE_CLASS_STANDARD=EC:3",
-            "/rustfs/admin/v4/heal/mrf/cluster/responsibilities",
-            "/rustfs/admin/v4/heal/mrf/cluster/responsibilities/actions",
-            "/rustfs/admin/v3/heal/",
-            "acceptUnverifiedRisk",
-            "recheck",
+            "/rustfs/admin/v5",
+            "/healResponsibilities?view=DETAIL",
+            "nodes/$owner_node_id/healResponsibilities/$rid",
+            "/healJobs?requestId=",
+            "view=EXECUTION",
+            ":acceptUnverifiedRisk",
+            ":recheck",
             "blocked_delete_legacy_ambiguous",
             "xl.meta.bkp",
             "validate_heal_storage_repair_op_logs",

@@ -98,6 +98,7 @@ VALIDATION_TESTING_COMMIT=""
 VALIDATION_OBJECT_CLEANUP_STATUS=PASS
 VALIDATION_BINARY_SHA256=""
 ENDPOINT=""
+ADMIN_ENDPOINT="${RUSTFS_ADMIN_ENDPOINT:-http://rustfs-node1:9001}"
 VOLUMES=""
 S3_BULK_RESULTS_DIR="${RUSTFS_S3_BULK_RESULTS_DIR:-}"
 S3_BULK_PROFILE="compatibility"
@@ -212,6 +213,7 @@ RUSTFS_NOTIFY_WEBHOOK_ENDPOINT_PRIMARY=${NOTIFY_WEBHOOK_ENDPOINT}
 RUSTFS_ADDRESS="${RUSTFS_ADDRESS}"
 RUSTFS_CONSOLE_ADDRESS="${RUSTFS_CONSOLE_ADDRESS}"
 RUSTFS_CONSOLE_ENABLE=${RUSTFS_CONSOLE_ENABLE}
+RUSTFS_ADMIN_LEGACY_ON_S3=false
 RUSTFS_OBS_LOGGER_LEVEL=${RUSTFS_OBS_LOGGER_LEVEL}
 RUSTFS_OBS_LOG_DIRECTORY="${RUSTFS_OBS_LOG_DIRECTORY}"
 EOF
@@ -412,7 +414,7 @@ EOF
     # Retry credential initialization after the node readiness probe succeeds.
     local rc_attempts="${RC_ALIAS_RETRIES:-24}" rc_delay="${RC_ALIAS_RETRY_DELAY:-5}" rc_try=1
     while :; do
-      if rc alias set local "${ENDPOINT}" "${ACCESS_KEY}" "${SECRET_KEY}" >/dev/null 2>&1; then
+      if rc alias set local "${ENDPOINT}" "${ACCESS_KEY}" "${SECRET_KEY}" --admin-endpoint "$ADMIN_ENDPOINT" >/dev/null 2>&1; then
         break
       fi
       if [ "${rc_try}" -ge "${rc_attempts}" ]; then
@@ -677,6 +679,11 @@ assert_aws_fails_with() {
 # when we need custom headers such as conditional writes). Uses the S3
 # UNSIGNED-PAYLOAD marker. Prints the HTTP status code.
 # usage: s3_signed_curl <method> <path> [-H <header>...] [--data <file>] [--presign]
+admin_signed_curl() {
+  [[ $2 == /rustfs/admin/v5/* && ${ADMIN_ENDPOINT%/} != "${ENDPOINT%/}" ]] || return 1
+  ENDPOINT="${ADMIN_ENDPOINT%/}" s3_signed_curl "$@"
+}
+
 s3_signed_curl() {
   S3_ACCESS_KEY="${ACCESS_KEY}" S3_SECRET_KEY="${SECRET_KEY}" \
     python3 - "${ENDPOINT}" "${REGION}" "${TEST_TMP}/curl.out" "$@" <<'PY_SIGN'
@@ -704,8 +711,17 @@ amz_date = args.amz_date or datetime.datetime.now(datetime.timezone.utc).strftim
 date_stamp = amz_date[:8]
 scope = f'{date_stamp}/{args.region}/s3/aws4_request'
 headers = {'host': urlsplit(args.endpoint).netloc}
+payload_hash = 'UNSIGNED-PAYLOAD'
+if args.path.startswith('/rustfs/admin/v5/'):
+    if args.presign:
+        parser.error('admin requests require signed headers')
+    body = b''
+    if args.data:
+        with open(args.data, 'rb') as source:
+            body = source.read()
+    payload_hash = hashlib.sha256(body).hexdigest()
 if not args.presign:
-    headers.update({'x-amz-content-sha256': 'UNSIGNED-PAYLOAD', 'x-amz-date': amz_date})
+    headers.update({'x-amz-content-sha256': payload_hash, 'x-amz-date': amz_date})
 for header in args.headers:
     name, separator, value = header.partition(':')
     name = name.strip().lower()
@@ -731,7 +747,7 @@ canonical_query = '&'.join(f'{key}={value}' for key, value in sorted(
     (quote(key, safe='~'), quote(value, safe='~')) for key, value in query
 ))
 canonical_request = '\n'.join([
-    args.method, path, canonical_query, canonical_headers, signed_headers, 'UNSIGNED-PAYLOAD',
+    args.method, path, canonical_query, canonical_headers, signed_headers, payload_hash,
 ])
 string_to_sign = '\n'.join([
     'AWS4-HMAC-SHA256', amz_date, scope, hashlib.sha256(canonical_request.encode()).hexdigest(),
@@ -1097,11 +1113,11 @@ S3_COMPAT_REGRESSION_ENTRIES=(
   "S3C-1417:ConditionalMpuCopyAndHeaders:test_s3c1417"
   "S3C-1418:LargeXlMetaOver16MiBListing:test_s3c1418"
   "S3C-1419:KilledMultipartAbortable:test_s3c1419"
-  "S3C-1421:ZeroByteSuffixRange416:test_s3c1421"
+  "S3C-1421:ZeroBytePositiveSuffixRange200:test_s3c1421"
   "S3C-1422:SseCChecksumMpuAndCrossPartRange:test_s3c1422"
   "S3C-1423:BatchDeleteUnorderedDuplicateIdempotent:test_s3c1423"
   "S3C-1424:ListObjectsV2FoldedPrefixStartAfter:test_s3c1424"
-  "S3C-1425:EmptyAndInvalidRangeReturns416:test_s3c1425"
+  "S3C-1425:EmptyAndInvalidRangeSemantics:test_s3c1425"
   "S3C-1426:ListObjectsV1DelimiterDeleteMarkers:test_s3c1426_regression"
   "S3C-1427:GetPartActiveAndCompleted:test_s3c1427"
   "S3C-1428:TableListCommonPrefixPagination:test_s3c1428"
@@ -2272,7 +2288,8 @@ test_s3c306() (
 
 test_s3c401() {
   new_bucket "s3c401-b1" || return 1
-  local i method key
+  local i method key mixed='[]'
+  local -a mixed_keys=(dir/a/one dir/b dir/c/two)
   printf 'user object, not internal metadata\n' > "${TEST_TMP}/s3c401-source"
   for i in a b c d e; do
     aws_run s3api put-object --bucket "s3c401-b1" --key "obj-${i}" --body "${TEST_TMP}/s3c401-source"
@@ -2284,12 +2301,24 @@ test_s3c401() {
     aws_run s3api put-object --bucket "s3c401-b1" --key "${key}" --body "${TEST_TMP}/s3c401-source"
     assert_aws_ok || return 1
   done
+  # A prefetched object between two plain directories must not shift the
+  # metadata batch or hide the following subtree (rustfs/rustfs#10978).
+  for key in "${mixed_keys[@]}"; do
+    printf '%s\n' "${key}" > "${TEST_TMP}/s3c401-mixed" || return 1
+    aws_run s3api put-object --bucket "s3c401-b1" --key "${key}" --body "${TEST_TMP}/s3c401-mixed"
+    assert_aws_ok "seed ${key}" || return 1
+    mixed="$(jq -ec --arg key "${key}" --argjson prior "${mixed}" '
+      .ETag | strings | select(length > 0) | $prior + [{Key: $key, ETag: .}]
+    ' <<< "${AWS_OUT}")" || { echo "missing PUT ETag for ${key}"; return 1; }
+  done
   for method in list-objects list-objects-v2; do
     aws_run s3api "${method}" --bucket "s3c401-b1"
     assert_aws_ok || return 1
-    printf '%s' "${AWS_OUT}" | jq -e '
-      [.Contents[]?.Key] == ["nested/xl.meta.txt","obj-a","obj-b","obj-c","obj-d","obj-e","xl.meta.txt"]
-    ' >/dev/null || { echo "${method} omitted or misordered user keys: ${AWS_OUT}"; return 1; }
+    jq -e --argjson mixed "${mixed}" '
+      ($mixed | length) as $n |
+      (.Contents[:$n] | map({Key, ETag})) == $mixed and
+      (.Contents[$n:] | map(.Key)) == ["nested/xl.meta.txt","obj-a","obj-b","obj-c","obj-d","obj-e","xl.meta.txt"]
+    ' <<< "${AWS_OUT}" >/dev/null || { echo "${method} returned incorrect keys, order or ETags: ${AWS_OUT}"; return 1; }
   done
   for key in xl.meta.txt nested/xl.meta.txt; do
     aws_run s3api get-object --bucket "s3c401-b1" --key "${key}" "${TEST_TMP}/s3c401-download"
@@ -2297,7 +2326,7 @@ test_s3c401() {
     cmp -s "${TEST_TMP}/s3c401-source" "${TEST_TMP}/s3c401-download" \
       || { echo "user key ${key} content mismatch"; return 1; }
   done
-  for key in obj-a obj-b obj-c obj-d obj-e xl.meta.txt nested/xl.meta.txt; do
+  for key in obj-a obj-b obj-c obj-d obj-e xl.meta.txt nested/xl.meta.txt "${mixed_keys[@]}"; do
     aws_run s3api delete-object --bucket "s3c401-b1" --key "${key}"
     assert_aws_ok || return 1
   done
@@ -3386,6 +3415,22 @@ test_s3c1003() {
   code="$(curl -s -o ${TEST_TMP}/s3c-presign-dl -w '%{http_code}' "${url}")"
   [ "${code}" = "200" ] || { echo "presigned GET returned ${code}"; return 1; }
   cmp -s "${TEST_TMP}/s3c-presign-dl" "${TEST_TMP}/s3c-v" || { echo "presigned download MD5 mismatch"; return 1; }
+
+  # Keep the key ASCII to isolate the UTF-8 response override (rustfs/rustfs#10940).
+  local disposition='attachment; filename=RCHY2601_３歳未満の子を養育する旨の申出書.xlsx'
+  code="$(s3_signed_curl GET "/s3c1003-b1/f?response-content-disposition=${disposition}" --presign)" || return 1
+  [ "${code}" = "200" ] || { echo "presigned GET with UTF-8 filename returned ${code}"; return 1; }
+  LC_ALL=C awk -v expected="${disposition}" '
+    tolower($0) ~ /^content-disposition:/ {
+      sub(/^[^:]+:[ \t]*/, "")
+      sub(/\r$/, "")
+      count++
+      value = $0
+    }
+    END { exit !(count == 1 && value == expected) }
+  ' "${TEST_TMP}/curl.out.hdr" || { echo "UTF-8 Content-Disposition mismatch"; return 1; }
+  cmp -s "${TEST_TMP}/curl.out" "${TEST_TMP}/s3c-v" || { echo "UTF-8 filename download body mismatch"; return 1; }
+
   # tampered param -> 403
   local tampered
   tampered="${url/&X-Amz-Expires=/&X-Amz-Expires=99999}"
@@ -3398,17 +3443,20 @@ test_s3c1003() {
 test_s3c1004() {
   new_bucket "s3c1004-b1" || return 1
   make_test_file ${TEST_TMP}/s3c-v 512
-  local signed_fields policy amz_date credential sig bad_sig code
-  signed_fields="$(S3_ACCESS_KEY="${ACCESS_KEY}" S3_SECRET_KEY="${SECRET_KEY}" \
-    python3 - "s3c1004-b1" "post/f" "${REGION}" <<'PY_POST'
+
+  _s3c1004_sign_post() {
+    local obj_key="$1" age_min="$2" ttl_min="$3"
+    S3_ACCESS_KEY="${ACCESS_KEY}" S3_SECRET_KEY="${SECRET_KEY}" \
+      python3 - "s3c1004-b1" "${obj_key}" "${REGION}" "${age_min}" "${ttl_min}" <<'PY_POST'
 import base64, datetime, hashlib, hmac, json, os, sys
 
 bucket, key, region = sys.argv[1], sys.argv[2], sys.argv[3]
+age_min, ttl_min = int(sys.argv[4]), int(sys.argv[5])
 ak, sk = os.environ["S3_ACCESS_KEY"], os.environ["S3_SECRET_KEY"]
-now = datetime.datetime.now(datetime.timezone.utc)
-amz_date = now.strftime("%Y%m%dT%H%M%SZ")
+signed_at = datetime.datetime.now(datetime.timezone.utc) - datetime.timedelta(minutes=age_min)
+amz_date = signed_at.strftime("%Y%m%dT%H%M%SZ")
 date_stamp = amz_date[:8]
-exp = (now + datetime.timedelta(hours=1)).strftime("%Y-%m-%dT%H:%M:%SZ")
+exp = (signed_at + datetime.timedelta(minutes=ttl_min)).strftime("%Y-%m-%dT%H:%M:%SZ")
 credential = f"{ak}/{date_stamp}/{region}/s3/aws4_request"
 doc = {
     "expiration": exp,
@@ -3429,7 +3477,10 @@ sig = hmac.new(k, policy_b64.encode("ascii"), hashlib.sha256).hexdigest()
 bad_sig = sig[:-1] + ("0" if sig[-1] != "0" else "1")
 print(f"{policy_b64}\t{amz_date}\t{credential}\t{sig}\t{bad_sig}")
 PY_POST
-  )" || { rm_bucket "s3c1004-b1"; return 1; }
+  }
+
+  local signed_fields policy amz_date credential sig bad_sig code
+  signed_fields="$(_s3c1004_sign_post "post/f" 0 60)" || { rm_bucket "s3c1004-b1"; return 1; }
   IFS=$'\t' read -r policy amz_date credential sig bad_sig <<<"${signed_fields}"
 
   code="$(curl -s -o "${TEST_TMP}/post.out" -w '%{http_code}' \
@@ -3452,7 +3503,70 @@ PY_POST
   [ "$(md5_of_file "${TEST_TMP}/post-dl")" = "$(md5_of_file "${TEST_TMP}/s3c-v")" ] \
     || { echo "POST uploaded object MD5 mismatch"; rm_bucket "s3c1004-b1"; return 1; }
 
+  # Regression (#10856): aged SigV4 POST form (signed 60 min ago, policy valid 6 h) must succeed
+  signed_fields="$(_s3c1004_sign_post "post/aged" 60 360)" || { rm_bucket "s3c1004-b1"; return 1; }
+  IFS=$'\t' read -r policy amz_date credential sig bad_sig <<<"${signed_fields}"
+  code="$(curl -s -o "${TEST_TMP}/post-aged.out" -w '%{http_code}' \
+    -F "key=post/aged" \
+    -F "policy=${policy}" \
+    -F "x-amz-algorithm=AWS4-HMAC-SHA256" \
+    -F "x-amz-credential=${credential}" \
+    -F "x-amz-date=${amz_date}" \
+    -F "x-amz-signature=${sig}" \
+    -F "file=@${TEST_TMP}/s3c-v" "${ENDPOINT}/s3c1004-b1")"
+  if [ "${code}" != "204" ] && [ "${code}" != "201" ]; then
+    echo "aged unexpired SigV4 POST policy upload (#10856) failed with HTTP ${code}: $(head -c 300 "${TEST_TMP}/post-aged.out")"
+    rm_bucket "s3c1004-b1"
+    return 1
+  fi
+  aws_run s3api get-object --bucket "s3c1004-b1" --key post/aged "${TEST_TMP}/post-aged-dl"
+  assert_aws_ok || { rm_bucket "s3c1004-b1"; return 1; }
+  [ "$(md5_of_file "${TEST_TMP}/post-aged-dl")" = "$(md5_of_file "${TEST_TMP}/s3c-v")" ] \
+    || { echo "aged POST uploaded object MD5 mismatch"; rm_bucket "s3c1004-b1"; return 1; }
+
+  # Negative (#10856): expired POST policy (signed 20 min ago, 5 min TTL) must be rejected with 403 and not stored
+  signed_fields="$(_s3c1004_sign_post "post/expired" 20 5)" || { rm_bucket "s3c1004-b1"; return 1; }
+  IFS=$'\t' read -r policy amz_date credential sig bad_sig <<<"${signed_fields}"
+  code="$(curl -s -o "${TEST_TMP}/post-exp.out" -w '%{http_code}' \
+    -F "key=post/expired" \
+    -F "policy=${policy}" \
+    -F "x-amz-algorithm=AWS4-HMAC-SHA256" \
+    -F "x-amz-credential=${credential}" \
+    -F "x-amz-date=${amz_date}" \
+    -F "x-amz-signature=${sig}" \
+    -F "file=@${TEST_TMP}/s3c-v" "${ENDPOINT}/s3c1004-b1")"
+  if [ "${code}" != "403" ]; then
+    echo "expired SigV4 POST policy upload expected HTTP 403, got ${code}: $(head -c 300 "${TEST_TMP}/post-exp.out")"
+    rm_bucket "s3c1004-b1"
+    return 1
+  fi
+  aws_run s3api head-object --bucket "s3c1004-b1" --key post/expired
+  if [ "${AWS_CODE}" -eq 0 ]; then
+    echo "expired SigV4 POST policy upload persisted object post/expired"
+    rm_bucket "s3c1004-b1"
+    return 1
+  fi
+
+  # Negative (#10856): future-dated POST form (+20 min ahead) must stay rejected with 403 RequestTimeTooSkewed
+  signed_fields="$(_s3c1004_sign_post "post/future" -20 60)" || { rm_bucket "s3c1004-b1"; return 1; }
+  IFS=$'\t' read -r policy amz_date credential sig bad_sig <<<"${signed_fields}"
+  code="$(curl -s -o "${TEST_TMP}/post-future.out" -w '%{http_code}' \
+    -F "key=post/future" \
+    -F "policy=${policy}" \
+    -F "x-amz-algorithm=AWS4-HMAC-SHA256" \
+    -F "x-amz-credential=${credential}" \
+    -F "x-amz-date=${amz_date}" \
+    -F "x-amz-signature=${sig}" \
+    -F "file=@${TEST_TMP}/s3c-v" "${ENDPOINT}/s3c1004-b1")"
+  if [ "${code}" != "403" ] || ! grep -qiE 'RequestTimeTooSkewed' "${TEST_TMP}/post-future.out"; then
+    echo "future-skewed SigV4 POST policy upload expected 403 RequestTimeTooSkewed, got HTTP ${code}: $(head -c 300 "${TEST_TMP}/post-future.out")"
+    rm_bucket "s3c1004-b1"
+    return 1
+  fi
+
   # Negative: tampered SigV4 POST signature must be rejected with HTTP 403
+  signed_fields="$(_s3c1004_sign_post "post/f" 0 60)" || { rm_bucket "s3c1004-b1"; return 1; }
+  IFS=$'\t' read -r policy amz_date credential sig bad_sig <<<"${signed_fields}"
   code="$(curl -s -o "${TEST_TMP}/post-bad.out" -w '%{http_code}' \
     -F "key=post/f" \
     -F "policy=${policy}" \
@@ -3694,13 +3808,15 @@ test_s3c1203() {
     assert_aws_ok || return 1
   done
   # A distinct bucket on this endpoint is sufficient for the disabled configuration.
-  S3C_AK="${ACCESS_KEY}" S3C_SK="${SECRET_KEY}" jq -n --arg ep "${ENDPOINT#*://}" --arg dst "${dst}" \
-    --argjson secure "$([[ "${ENDPOINT}" == https://* ]] && echo true || echo false)" \
-    '{endpoint:$ep, credentials:{accessKey:env.S3C_AK, secretKey:env.S3C_SK}, targetbucket:$dst, secure:$secure, type:"replication"}' > "${request}" || return 1
-  code="$(s3_signed_curl PUT "/rustfs/admin/v3/set-remote-target?bucket=${src}" -H 'Content-Type: application/json' --data "${request}")"
-  rm -f "${request}"
-  [ "${code}" = 200 ] || { echo "register replication target returned HTTP ${code}"; return 1; }
-  arn="$(jq -er 'strings | select(startswith("arn:"))' "${TEST_TMP}/curl.out")" || return 1
+  local targets="/rustfs/admin/v5/buckets/$src/replicationTargets" revision target_path
+  S3C_AK="$ACCESS_KEY" S3C_SK="$SECRET_KEY" jq -n --arg endpoint "${ENDPOINT%/}" --arg dst "$dst" \
+    '{source:{provider:"S3",endpoint:$endpoint,bucket:$dst}, credentials:{accessKey:env.S3C_AK, secretKey:env.S3C_SK}}' > "$request" || return 1
+  code="$(admin_signed_curl POST "$targets" -H 'Content-Type: application/json' --data "$request")"
+  rm -f "$request"
+  [ "$code" = 200 ] || { echo "register replication target returned HTTP $code"; return 1; }
+  arn="$(jq -er --arg dst "$dst" --arg src "$src" '
+    select(.source.bucket == $dst and .name == ("buckets/" + $src + "/replicationTargets/" + .arn))
+    | .arn | strings | select(startswith("arn:"))' "$TEST_TMP/curl.out")" || return 1
   config="$(jq -nc --arg arn "${arn}" '{Role:$arn, Rules:[{ID:"s3c1203", Status:"Disabled", Priority:1, Filter:{Prefix:""}, DeleteMarkerReplication:{Status:"Disabled"}, Destination:{Bucket:$arn}}]}')" || return 1
   aws_run s3api put-bucket-replication --bucket "${src}" --replication-configuration "${config}"
   assert_aws_ok || return 1
@@ -3710,11 +3826,14 @@ test_s3c1203() {
   assert_aws_ok || return 1
   aws_run s3api get-bucket-replication --bucket "${src}"
   assert_aws_fails_with ReplicationConfigurationNotFound || return 1
-  code="$(s3_signed_curl GET "/rustfs/admin/v3/list-remote-targets?bucket=${src}")"
-  [ "${code}" = 200 ] && jq -e 'type == "array"' "${TEST_TMP}/curl.out" >/dev/null || return 1
-  if jq -e --arg arn "${arn}" 'any(.[]; .arn == $arn)' "${TEST_TMP}/curl.out" >/dev/null; then
-    code="$(s3_signed_curl DELETE "/rustfs/admin/v3/remove-remote-target?bucket=${src}&arn=${arn}")"
-    [[ "${code}" = 200 || "${code}" = 204 ]] || return 1
+  code="$(admin_signed_curl GET "$targets")"
+  [ "$code" = 200 ] && jq -e '(.nextPageToken // "") == "" and (.replicationTargets | type == "array")' "$TEST_TMP/curl.out" >/dev/null || return 1
+  if jq -e --arg arn "$arn" 'any(.replicationTargets[]; .arn == $arn)' "$TEST_TMP/curl.out" >/dev/null; then
+    revision="$(jq -er --arg arn "$arn" --arg dst "$dst" '.replicationTargets[] | select(.arn == $arn and .source.bucket == $dst)
+      | .etag | strings | select(length > 0) | @uri' "$TEST_TMP/curl.out")" || return 1
+    target_path="$(jq -nr --arg arn "$arn" '$arn|@uri')" || return 1
+    code="$(admin_signed_curl DELETE "$targets/$target_path?etag=$revision")"
+    [[ "$code" = 200 || "$code" = 204 ]] || return 1
   fi
   aws_run s3api delete-bucket --bucket "${dst}"
   assert_aws_ok || return 1
@@ -3804,7 +3923,7 @@ test_s3c1206() (
       assert_aws_ok || return 1
     fi
     if [ "${tier_owned}" -eq 1 ]; then
-      rc_run ilm tier remove "${tier}" local --force
+      rc_run ilm tier remove "${tier}" local
       assert_rc_ok || return 1
       rc_run rm --recursive --force "local/${dst}/"
       assert_rc_ok || return 1
@@ -3838,8 +3957,12 @@ test_s3c1206() (
   tier_owned=1
   rc_run ilm rule add "local/${src}" --storage-class "${tier}" --transition-days 0
   assert_rc_ok || return 1
-  code="$(s3_signed_curl POST "/rustfs/admin/v3/ilm/transition/run?bucket=${src}")"
-  [[ "${code}" = 200 || "${code}" = 201 || "${code}" = 202 ]] || { echo "transition returned HTTP ${code}"; return 1; }
+  local transition="$TEST_TMP/transition.json" request_id
+  request_id="$(python3 -c 'import uuid; print(uuid.uuid4())')" || return 1
+  jq -n --arg src "$src" '{bucket:$src, mode:"ASYNC"}' > "$transition" || return 1
+  code="$(admin_signed_curl POST "/rustfs/admin/v5/transitionJobs?requestId=$request_id" -H 'Content-Type: application/json' --data "$transition")"
+  [[ "$code" = 200 || "$code" = 202 ]] || { echo "transition returned HTTP $code"; return 1; }
+  jq -e '(.name | startswith("transitionJobs/")) and (.progress.state | IN("RUNNING","SUCCEEDED"))' "$TEST_TMP/curl.out" >/dev/null || return 1
   deadline=$((SECONDS+120))
   while :; do
     aws_run s3api head-object --bucket "${src}" --key f

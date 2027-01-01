@@ -31,7 +31,7 @@
 | 用例 ID | 适用拓扑 / 模式 | 验证断言说明 |
 | --- | --- | --- |
 | `UPG-111` | 全拓扑（默认开启） | WORM 对象锁（`COMPLIANCE` 合规期、`GOVERNANCE` 治理期、`LegalHold=ON` 法律保留）升级后元数据不丢失，且带/不带 `x-amz-bypass-governance-retention` 的版本删除严格拦截（`403 AccessDenied`） |
-| `UPG-304` | 全拓扑（默认开启） | 桶控制面状态跨升级持久化：Bucket Policy JSON、Bucket Tagging、Object Tagging、Lifecycle/ILM 过期规则与 Admin v3 硬配额（Quota）精确一致 |
+| `UPG-304` | 全拓扑（默认开启） | 桶控制面状态跨升级持久化：Bucket Policy JSON、Bucket Tagging、Object Tagging、Lifecycle/ILM 过期规则与硬配额（Quota, V5 on current nodes and Admin v3 on historical nodes）精确一致 |
 | `UPG-501` | `multi-multi` (`rolling-ha*`) | 逐节点滚动升级 `N1 -> N2` 进入 **50/50 混合版本集群**，持续后台 HA 探针验证 `zero_downtime_availability_pct = 100%`、零 HTTP `5xx`、并记录 P50/P95/P99 延迟 |
 | `UPG-502` | `multi-multi` (`rolling-ha*`) | 锁定 50/50 `OLD + NEW` 混合状态下验证：(1) `OLD` 发起并上传 Part 1 的未完成分片 `inflight_mpu_old` 在 `NEW`(`N1`) 上传 Part 2 并 `CompleteMultipartUpload`，随后从 `OLD`(`N3`) 全量校验 `SHA-256`；(2) `NEW`(`N1`) 发起分片并由 `OLD`(`N4`) 完成校验；(3) `NEW`(`N2`) 写入对象后立即在 `OLD`(`N3`) 读取并执行 `If-Match` CAS 条件更新（验证 `PeerDisk` + `RemoteLocker` 跨版本线协议兼容） |
 | `UPG-503` | `multi-multi` (`rolling-ha*`) | 升级 `N3` 至 `NEW` 期间注入突发 `SIGKILL` (`kill -9`)，验证存活 3/4 节点零中断承接后台流量，`N3` 恢复并升级 `N4` 达成 **`100% NEW`** 后，全量校验所有 `OLD` 种子、混合窗口对象、WORM 锁、SSE（`SSE-S3`/`SSE-C`/`SSE-KMS`）及桶控制面状态 |
@@ -47,7 +47,7 @@
 | `P0_MIXED_VERSION_RPC_INCOMPATIBLE` | P0 阻断发版 | 50/50 混合版本窗口期间跨节点分片合并、`PeerDisk` 读取或 `RemoteLocker` `If-Match` CAS 失败 |
 | `P0_WORM_RETENTION_LOST` | P0 阻断发版 | 升级或回滚后 WORM 合规保留策略 / 法律保留丢失，或受保护版本被成功删除 |
 | `P0_SSE_PROTECTION_LOST` | P0 阻断发版 | `SSE-S3` / `SSE-KMS` 加密头丢失，或 `SSE-C` 对象在未提供客户密钥/错误密钥时未被拒绝 |
-| `P0_CONTROL_PLANE_LOST` | P0 阻断发版 | Bucket Policy、Bucket/Object Tagging、Lifecycle ILM 或 Admin v3 Quota 跨升级/回滚漂移 |
+| `P0_CONTROL_PLANE_LOST` | P0 阻断发版 | Bucket Policy、Bucket/Object Tagging、Lifecycle ILM 或 Quota 跨升级/回滚漂移 |
 | `P1_HA_PROBER_5XX_SPIKE` | P1 阻断发版 | 节点滚动重启期间后台持续探针观测到非预期 HTTP `5xx` 响应（如法定人数抖动导致的 `503 SlowDown`） |
 
 ---

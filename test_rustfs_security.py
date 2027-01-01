@@ -17,7 +17,7 @@ def shell_function(name):
 
 
 class StsRevocationTest(unittest.TestCase):
-    def run_case(self, scenario, response='{"revoked":1}'):
+    def run_case(self, scenario, response='{"revokedCount":"1"}'):
         harness = r'''
 set -Eeu -o pipefail
 ACCESS_KEY=fixture-root
@@ -71,7 +71,8 @@ aws_run_as() {
             self.assertEqual(steps, expected)
 
     def test_requires_a_positive_revocation_count(self):
-        for response in ('{"revoked":0}', '{}', 'not JSON', '{"revoked":1.5}', '{"revoked":"1"}'):
+        for response in ('{"revokedCount":"0"}', '{"revokedCount":1}', '{"revokedCount":"01"}',
+                         '{"revokedCount":"1.5"}', '{"revoked":0}', '{}', 'not JSON', '{"revoked":1.5}', '{"revoked":"1"}'):
             with self.subTest(response=response):
                 result, steps = self.run_case("success", response)
                 self.assertNotEqual(result.returncode, 0)
@@ -333,13 +334,13 @@ class AdminResponseDiagnosticsTest(unittest.TestCase):
                 worker.start()
                 try:
                     functions = "\n".join(shell_function(name) for name in
-                                          ("sigv4_uri_encode", "canonical_query", "admin_api"))
+                                          ("sigv4_uri_encode", "canonical_query", "legacy_admin_api"))
                     # The production signing helpers are one-line functions.
                     functions += "\n" + "\n".join(line for line in SCRIPT.splitlines()
                                                    if line.startswith(("sha256_hex()", "hmac_sha256_hex()", "hex_of_ascii()")))
                     result = subprocess.run(
                         ["bash", "-Eeu", "-o", "pipefail", "-c", functions +
-                         '\nadmin_api POST "/rustfs/admin/v3/revoke-tokens/builtin?user=fixture-root&fullRevoke=true" "" "$REQUEST_BODY"'],
+                         '\nlegacy_admin_api POST "/rustfs/admin/v3/revoke-tokens/builtin?user=fixture-root&fullRevoke=true" "" "$REQUEST_BODY"'],
                         env={**os.environ, "DRY_RUN": "0", "API_REQUEST_TIMEOUT": "3", "ACCESS_KEY": "fixture-root",
                              "SECRET_KEY": "fixture-secret", "SIGV4_REGION": "us-east-1", "SIGV4_SERVICE": "s3",
                              "API_ENDPOINT": f"http://127.0.0.1:{server.server_port}", "REQUEST_BODY": request_body,
@@ -411,12 +412,12 @@ class CanonicalQueryEncodingTest(unittest.TestCase):
             worker = threading.Thread(target=server.serve_forever, daemon=True)
             worker.start()
             try:
-                functions = "\n".join(shell_function(name) for name in ("sigv4_uri_encode", "canonical_query", "admin_api"))
+                functions = "\n".join(shell_function(name) for name in ("sigv4_uri_encode", "canonical_query", "legacy_admin_api"))
                 functions += "\n" + "\n".join(line for line in SCRIPT.splitlines()
                                                if line.startswith(("sha256_hex()", "hmac_sha256_hex()", "hex_of_ascii()")))
                 result = subprocess.run(
                     ["bash", "-Eeu", "-o", "pipefail", "-c", functions +
-                     '\nadmin_api POST "/rustfs/admin/v3/revoke-tokens/builtin?user=${ACCESS_KEY}&fullRevoke=true"'],
+                     '\nlegacy_admin_api POST "/rustfs/admin/v3/revoke-tokens/builtin?user=${ACCESS_KEY}&fullRevoke=true"'],
                     env={**os.environ, "DRY_RUN": "0", "API_REQUEST_TIMEOUT": "3", "ACCESS_KEY": "rustfs@test",
                          "SECRET_KEY": "fixture-secret", "SIGV4_REGION": "us-east-1", "SIGV4_SERVICE": "s3",
                          "API_ENDPOINT": f"http://127.0.0.1:{server.server_port}",
@@ -557,14 +558,49 @@ class AuthDenialContractTest(unittest.TestCase):
                 else:
                     self.assertNotEqual(res.returncode, 0, combined)
 
-    def test_oidc_102_requires_400_or_403_and_rejects_500(self):
+    def test_conflicting_iam_fixtures_stop_before_any_changes(self):
+        for name in ("case_iam_102_user_disable", "case_iam_106_custom_policy_crud"):
+            with self.subTest(name=name):
+                script = shell_function(name) + """
+new_bucket() { return 0; }
+admin_user_add() { echo create >&2; }
+admin_policy_add() { echo create >&2; }
+assert_admin_ok() { return 1; }
+admin_policy_attach() { echo unexpected >&2; }
+admin_api() { echo unexpected >&2; }
+admin_user_remove() { echo unexpected >&2; }
+"""
+                res = subprocess.run(["bash", "-c", script + f'if {name}; then exit 3; fi'],
+                                     capture_output=True, text=True, timeout=10)
+                self.assertEqual((res.returncode, res.stderr), (0, "create\n"))
+
+    def test_iam_driver_rejects_a_different_management_host(self):
+        with tempfile.TemporaryDirectory() as folder:
+            result = subprocess.run(
+                ["bash", "-c", shell_function("admin_api") + '\nadmin_api GET users'],
+                env={**os.environ, "API_ENDPOINT": "https://example.invalid",
+                     "RUSTFS_ADMIN_ENDPOINT": "https://other.invalid:9001",
+                     "RUSTFS_CONSOLE_ADDRESS": ":9001", "DRY_RUN": "0",
+                     "SCRIPT_DIR": str(Path(__file__).resolve().parent),
+                     "ADMIN_API_CODE_FILE": str(Path(folder) / "status")},
+                capture_output=True, text=True, timeout=10,
+            )
+            self.assertNotEqual(result.returncode, 0)
+            self.assertIn("does not match the test topology", result.stderr)
+            self.assertEqual((Path(folder) / "status").read_text(), "000")
+
+    def test_oidc_102_requires_explicit_invalid_configuration(self):
         fn = shell_function("case_oidc_102_validate_rejects_bad_config")
         canary = "canary-oidc-secret-body"
-        for code, expect_ok in (("400", True), ("403", True), ("500", False), ("200", False)):
-            with self.subTest(code=code):
+        rejected = '{"valid":false,"issues":[{"field":"settings","reason":"INVALID_CONFIGURATION"}]}'
+        for code, body, expect_ok in (("200", rejected, True), ("400", rejected, False),
+                                      ("403", canary, False), ("500", canary, False),
+                                      ("200", canary, False), ("200", '{"valid":true}', False),
+                                      ("200", '{"valid":false,"issues":[]}', False)):
+            with self.subTest(code=code, body=body):
                 res = subprocess.run(
-                    ["bash", "-c", f'assertion_failed=0; admin_api() {{ echo "{canary}"; }}; admin_api_code() {{ echo {code}; }};\n' + fn + '\ncase_oidc_102_validate_rejects_bad_config && [ "$assertion_failed" -eq 0 ]'],
-                    capture_output=True, text=True, timeout=10,
+                    ["bash", "-c", 'assertion_failed=0; admin_api() { echo "$BODY"; }; admin_api_code() { echo "$CODE"; };\n' + fn + '\ncase_oidc_102_validate_rejects_bad_config && [ "$assertion_failed" -eq 0 ]'],
+                    env={**os.environ, "BODY": body, "CODE": code}, capture_output=True, text=True, timeout=10,
                 )
                 combined = res.stdout + res.stderr
                 self.assertNotIn(canary, combined)

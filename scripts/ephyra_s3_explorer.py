@@ -7,7 +7,7 @@ Capabilities:
 - Seed-deterministic (`EPHYRA_SEED` / `--seed`) and JSONL/seed replay (`EPHYRA_REPLAY` / `--replay`)
   stateful S3 property exploration across 1 to 128+ round-robin endpoints (`--endpoints` / `--host-pattern`).
 - Exact in-memory S3 reference oracle (`S3ReferenceModel`) modeling:
-  * Objects, byte slices, and 0-byte suffix Range `416 InvalidRange` (`#10056`)
+  * Objects, byte slices, and positive suffix Range on an empty object (`200`, `#11265`)
   * Version stacks, `DeleteMarker`s, explicit `versionId` reads/deletes
   * SSE-C customer keys + MD5 validation
   * Multipart uploads with per-part `CRC32`/`SHA256` checksums, SSE-C+Checksum
@@ -51,6 +51,7 @@ from scripts.lib.s3_sigv4 import (
     sha256_b64,
     sha256_hex,
     ssec_headers_for_key,
+    put_bucket_versioning_enabled,
     unique_bucket,
     xml_find_all,
     xml_find_text,
@@ -64,7 +65,7 @@ def parse_byte_range(header: str, object_size: int) -> tuple[int, int] | None:
     """Parse an HTTP `Range` header against `object_size`.
 
     Returns `(start, end)` inclusive on success, or `None` when unsatisfiable (HTTP 416).
-    Specifically returns `None` for 0-byte objects with suffix range e.g. `bytes=-1` or `bytes=-64`.
+    The caller handles a positive suffix on an empty object as a full GET before computing a byte span.
     """
     m = _RANGE_RE.match(header.strip())
     if not m:
@@ -73,7 +74,7 @@ def parse_byte_range(header: str, object_size: int) -> tuple[int, int] | None:
     if not raw_start and not raw_end:
         return None
     if object_size == 0:
-        # 0-byte objects have no satisfiable byte range (including suffix ranges bytes=-N).
+        # An empty object has no byte span.
         return None
     if not raw_start:
         suffix = int(raw_end)
@@ -260,6 +261,10 @@ class S3ReferenceModel:
                 payload = rec.part_bodies[part_number - 1]
                 part_cksum = rec.part_checksums.get(part_number)
 
+        if not payload and range_header is not None:
+            match = _RANGE_RE.fullmatch(range_header.strip())
+            if match and not match.group(1) and match.group(2).lstrip("0"):
+                range_header = None
         if range_header is not None:
             span = parse_byte_range(range_header, len(payload))
             if span is None:
@@ -894,11 +899,7 @@ def execute_op_trace(
 
             if op.kind == "enable_versioning":
                 o_res = oracle.enable_versioning()
-                body = (
-                    b'<VersioningConfiguration xmlns="http://s3.amazonaws.com/doc/2006-03-01/">'
-                    b"<Status>Enabled</Status></VersioningConfiguration>"
-                )
-                resp = client.request("PUT", f"/{bucket}", query={"versioning": ""}, body=body, headers={"Content-Type": "application/xml"})
+                resp = put_bucket_versioning_enabled(client, bucket)
                 if resp.status not in (200, 204):
                     raise CaseFailed(f"step {step_idx} PutBucketVersioning: expected {o_res.status}, got {resp.status}")
 

@@ -269,4 +269,4 @@ def run_branch(recorder, fleet, bucket, branch, expected, active, admissions, co
     fleet.start()
     return manifest, baseline, {"verdict": "PASS", "transition": ack, "authority": witness, "physical": physical,
         "streaming": streaming, "responsibility": receipts, "s3": s3, "deletedVersionProbes": deleted_probes,
-        "generationSelectionJournalRetained": True, "manualTaskId": admissions[-1]["clientToken"]}
+        "generationSelectionJournalRetained": True, "manualTaskId": admissions[-1]["jobId"]}

@@ -110,7 +110,7 @@ def selection(branch, primary, mapped):
 
 def request_spec(branch, primary):
     options = {**BASE_OPTIONS, "recursive": branch != "object", "pool": None, "set": None}
-    path = "/rustfs/admin/v3/heal/"
+    path = "heal/"
     if branch not in {"root", "pool-set"}:
         path += quote(primary, safe="")
         if branch == "prefix": path += "/" + quote("a/", safe="/")
@@ -269,12 +269,12 @@ def run_branch(args, topology, nodes, branch):
                 "ATTRIBUTION_NOT_OBSERVED: selector fault changed before admission")
         start = fleet.record("selector-admission", probe.admin(path, [], json.dumps(options).encode()))
         require(start.get("httpStatus") == 200 and isinstance(start.get("response"), dict), "selector admission failed")
-        token = start["response"].get("clientToken")
+        token = start["response"].get("jobId")
         require(isinstance(token, str) and token, "selector admission omitted original token")
         active.append((path, token))
         deadline = time.monotonic() + 180
         while True:
-            raw = fleet.record("selector-status", probe.admin(path, [("clientToken", token)], b""))
+            raw = fleet.record("selector-status", probe.admin(path, [("jobId", token)], b""))
             require(raw.get("httpStatus") == 200 and isinstance(raw.get("response"), dict), "original selector task status failed")
             current = raw["response"]
             if current.get("summary") != "running": break
@@ -314,7 +314,7 @@ def run_branch(args, topology, nodes, branch):
         except Exception as error: result["failureEvidenceError"] = str(error)
     finally:
         for path, token in active:
-            try: fleet.record("stop-unresolved", probe.admin(path, [("clientToken", token), ("forceStop", "true")], b""))
+            try: fleet.record("stop-unresolved", probe.admin(path, [("jobId", token), ("cancel", "true")], b""))
             except Exception as exc: fleet.record("stop-error", {"error": str(exc)})
         result["cleanup"] = "PASS" if fleet.cleanup() else "FAIL"
         fleet.record("branch-result", result)

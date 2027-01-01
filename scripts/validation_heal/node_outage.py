@@ -399,7 +399,7 @@ def run_branch(args, branch, nodes):
                 fleet.record("failure-scene-error", {"message": str(capture)})
     finally:
         for path, token in active:
-            try: fleet.record("stop-unresolved", probe.admin(path, [("clientToken", token), ("forceStop", "true")], b""))
+            try: fleet.record("stop-unresolved", probe.admin(path, [("jobId", token), ("cancel", "true")], b""))
             except Exception as exc: fleet.record("stop-error", {"message": str(exc)})
         result["cleanup"] = "PASS" if fleet.cleanup() else "FAIL"
         fleet.record("topology-result", result)

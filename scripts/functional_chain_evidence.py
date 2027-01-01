@@ -13,7 +13,9 @@ from pathlib import Path
 import re
 import subprocess
 
-from resolve_functional_candidate import ROOT, positive, require, sha, validate_manifest
+from resolve_functional_candidate import (
+    FORMAL_SCHEMA, ROOT, positive, require, sha, validate_formal_manifest, validate_manifest,
+)
 from validation_registry import load_registry, select_plan, suite_ids, validate_plan
 
 SUITES = suite_ids()
@@ -40,8 +42,14 @@ def current_chain():
                 "unverified candidate must not invent artifact provenance")
     else:
         require(positive(candidate["artifact_id"]) and isinstance(candidate["artifact_digest"], str) and bool(re.fullmatch(r"sha256:[0-9a-f]{64}", candidate["artifact_digest"])), "invalid candidate artifact identity")
-    require(sha(candidate["workflow_sha"]) and candidate["workflow_ref"] == "main", "candidate workflow source is invalid")
-    validate_manifest(manifest, {"id": manifest["build_run_id"], "run_attempt": manifest["build_run_attempt"], "head_sha": candidate["workflow_sha"]})
+    require(sha(candidate["workflow_sha"]), "candidate workflow source is invalid")
+    if isinstance(manifest, dict) and manifest.get("schema") == FORMAL_SCHEMA:
+        validate_formal_manifest(manifest)
+        require(candidate["workflow_sha"] == manifest["source_sha"], "formal release source mismatch")
+        require(candidate["workflow_ref"] == manifest["version"], "formal release candidate must bind the x.y.z version")
+    else:
+        require(candidate["workflow_ref"] == "main", "candidate workflow source is invalid")
+        validate_manifest(manifest, {"id": manifest["build_run_id"], "run_attempt": manifest["build_run_attempt"], "head_sha": candidate["workflow_sha"]})
     return chain
 
 
@@ -52,6 +60,12 @@ def consume(chain):
         for key, value in (("RUSTFS_NIGHTLY_PACKAGE_URL", manifest["package_url"]),
                            ("PACKAGE_SHA256", manifest["package_sha256"]), ("TO_SHA256", manifest["package_sha256"])):
             output.write(key + "=" + value + "\n")
+        if manifest.get("schema") == FORMAL_SCHEMA:
+            for key, value in (("REPORT_RELEASE_VERSION", manifest["version"]),
+                               ("REPORT_SOURCE_SHA", manifest["source_sha"]),
+                               ("REPORT_PACKAGE_URL", manifest["package_url"]),
+                               ("REPORT_PACKAGE_SHA256", manifest["package_sha256"])):
+                output.write(key + "=" + value + "\n")
     with open(os.environ["GITHUB_OUTPUT"], "a") as output:
         output.write("testing_sha=" + chain["testing_sha"] + "\n")
         output.write("source_sha=" + manifest["source_sha"] + "\n")

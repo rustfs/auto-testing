@@ -13,7 +13,7 @@ from uuid import UUID
 from lib.s3_sigv4 import CaseFailed, SigV4Client
 
 
-ROOT = "/rustfs/admin/v4/heal/mrf/cluster/responsibilities"
+ROOT = "/rustfs/admin/v5"
 
 
 def require(condition, message):
@@ -75,10 +75,10 @@ def list_bucket(client, args, topology, deadline, evidence, *, object_key=None):
     matches = []
     cursor = None
     while True:
-        query = {"limit": "256"}
+        query = {"view": "DETAIL", "limit": "256"}
         if cursor is not None:
             query["cursor"] = cursor
-        page = get_page(client, ROOT, query, args.expected_nodes, topology, deadline)
+        page = get_page(client, f"{ROOT}/healResponsibilities", query, args.expected_nodes, topology, deadline)
         topology = page["topologyFingerprint"]
         evidence["topologyFingerprint"] = topology
         evidence["pages"] += 1
@@ -112,7 +112,8 @@ def get_responsibility(client, args, reference, topology, deadline):
     owner, identity = reference["nodeId"], reference["responsibilityId"]
     require(isinstance(owner, str) and owner and "/" not in owner and non_nil_uuid(identity),
             "invalid owner or responsibility ID")
-    page = get_page(client, f"{ROOT}/{owner}/{identity}", {}, args.expected_nodes, topology, deadline)
+    page = get_page(client, f"{ROOT}/nodes/{owner}/healResponsibilities/{identity}",
+                    {"view": "DETAIL"}, args.expected_nodes, topology, deadline)
     nodes = page["nodes"]
     require(len(nodes) == 1 and nodes[0]["nodeId"] == owner and page["nextCursor"] is None,
             "MRF ID lookup returned a different owner or a continuation")

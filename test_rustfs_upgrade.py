@@ -711,9 +711,10 @@ verify_worm_lock
         ctrl_harness = "set -Eeuo pipefail\n" + "\n".join(
             function(n) for n in ("verify_bucket_control_plane", "assert_aws_ok")
         ) + r'''
-admin_api() {
-  if [ "$SCENARIO" = bad-quota ]; then printf '{"quota":999}'
-  else printf '{"quota":1073741824,"quota_type":"HARD"}'; fi
+target_admin() {
+  [ "$1:$2" = GET:buckets/upg-ctrl/quota ] || return 1
+  if [ "$SCENARIO" = bad-quota ]; then printf '{"name":"buckets/upg-ctrl/quota","limitBytes":"999","mode":"HARD"}'
+  else printf '{"name":"buckets/upg-ctrl/quota","limitBytes":"1073741824","mode":"HARD"}'; fi
 }
 admin_api_code() {
   if [ "$SCENARIO" = quota-500 ]; then printf '500'; else printf '200'; fi

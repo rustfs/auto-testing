@@ -3,13 +3,13 @@
 from datetime import datetime, timezone
 import json
 import time
-from urllib.parse import parse_qs, quote, urlsplit
+from urllib.parse import parse_qs, urlsplit
 from uuid import UUID
 
 try:
-    from .heal_probe import Probe, require
+    from .heal_probe import Probe, automatic_read, automatic_status, require
 except ImportError:
-    from heal_probe import Probe, require
+    from heal_probe import Probe, automatic_read, automatic_status, require
 
 
 BRANCHES = ("cold-missing", "cold-bitrot", "scanner-cycle-boundary")
@@ -187,11 +187,14 @@ def observe_task(probe, fleet, window, bucket, entry, branch, *, healthy=False):
         if branch == "scanner-cycle-boundary" and not healthy and cycles < 2: continue
         endpoint = "node" + str(fleet.nodes.index(task["node"]) + 1)
         observer = Probe(probe.binding, endpoint)
-        path = "/rustfs/admin/v3/heal/" + quote(bucket, safe="") + "/" + quote(entry["key"], safe="/")
-        observed = fleet.record("scanner-task-status", observer.admin(path, [("clientToken", task["taskId"])], b""))
+        observed = fleet.record("scanner-task-status", automatic_read(observer, task["taskId"], bucket, entry["key"]))
         require(observed.get("httpStatus") == 200 and isinstance(observed.get("response"), dict),
                 "scanner task cannot be queried by its exact source identity")
-        status = observed["response"]
+        try:
+            status = automatic_status(observed["response"], task["taskId"], bucket, entry["key"])
+        except ValueError as error:
+            observations.append({"source": task, "error": str(error)})
+            continue
         observations.append({"source": task, "status": status})
         objects = status.get("outcome", {}).get("objects", [])
         if len(objects) == 1 and objects[0].get("disposition", {}).get("state") == ("verified_healthy" if healthy else "repaired"):

@@ -8,11 +8,12 @@ from datetime import datetime
 import json
 import sys
 import time
+import uuid
 from urllib.parse import quote
 import xml.etree.ElementTree as ET
 
 try:
-    from .heal_probe import Probe, canonical, require
+    from .heal_probe import HealJobId, JournalTask, journal_status, Probe, canonical, require
     from .healthy import BASE_OPTIONS, physical_content
     from .cursor import OBJECTS, TASK_SECONDS, Window, wanted_pairs, terminal_proof, main as dx_main
     from .shards import files, validate_repaired_physical
@@ -20,7 +21,7 @@ try:
     from .status import validate_background
     from .execution_policy import require_reviewed_candidate_or_sweep
 except ImportError:
-    from heal_probe import Probe, canonical, require
+    from heal_probe import HealJobId, JournalTask, journal_status, Probe, canonical, require
     from healthy import BASE_OPTIONS, physical_content
     from cursor import OBJECTS, TASK_SECONDS, Window, wanted_pairs, terminal_proof, main as dx_main
     from shards import files, validate_repaired_physical
@@ -49,18 +50,23 @@ POLICY = {"referenceCandidate": "072b57b37559fbe626aeda8abf61617fdcbdd926",
     "unsupportedCandidates": "fail the frozen HTTP/body contract; do not accept arbitrary alternatives"}
 
 
-def status(probe, fleet, path, token, label):
-    observed = fleet.record(label, probe.admin(path, [("clientToken", token)], b""))
+def status(probe, fleet, path, token, label, *, window=False):
+    handle = token.job if isinstance(token, JournalTask) else token
+    query = [("jobId", handle)] if isinstance(handle, HealJobId) else [("clientToken", token)]
+    if window:
+        require(isinstance(handle, HealJobId), "incremental status requires a V5 job")
+        query.append(("afterSequence", "0"))
+    observed = fleet.record(label, probe.admin(path, query, b""))
     require(observed.get("httpStatus") == 200 and isinstance(observed.get("response"), dict), "token status failed")
-    return observed["response"]
+    return journal_status(fleet, token, observed["response"])
 
 
 def start(probe, fleet, path, active, *, force=False):
     observed = fleet.record("trigger", probe.admin(path, [("forceStart", "true")] if force else [],
         json.dumps({**BASE_OPTIONS, "recursive": True}).encode()))
     require(observed.get("httpStatus") == 200 and isinstance(observed.get("response"), dict), "DX task admission failed")
-    token = observed["response"].get("clientToken")
-    require(isinstance(token, str) and token, "DX task omitted its admitted token")
+    token = observed["response"].get("jobId")
+    require(isinstance(token, HealJobId), "DX task omitted its V5 admission")
     active.append((path, token))
     return token
 
@@ -88,6 +94,17 @@ def wait_partial(probe, fleet, path, token, targets, *, repair_required):
 
 
 def validate_retired_stop(observed, token):
+    if isinstance(token, HealJobId):
+        body = json.loads(observed["requestBody"])
+        require(observed.get("httpStatus") == 200 and not observed.get("transportError")
+                and observed.get("method") == "POST" and observed.get("auth") == "signed"
+                and observed.get("path") == f"/rustfs/admin/v5/healJobs/{token}:cancel"
+                and observed.get("query") == [] and set(body) == {"etag", "requestId"}
+                and body["etag"] == token.etag and uuid.UUID(body["requestId"]).version == 4
+                and observed.get("response") == {"accepted": True, "state": "CANCELLED"},
+                "cancellation did not acknowledge the exact V5 revision")
+        return {"httpStatus": 200, "jobId": token, "taskIdDigest": token.digest, "state": "CANCELLED"}
+    # Historical receipts used a control token and a default settings echo.
     require(observed.get("httpStatus") == 200 and not observed.get("transportError"),
             "retired token stop did not follow the frozen HTTP contract")
     query = observed.get("query")
@@ -193,7 +210,7 @@ def idle_fleet(fleet, binding):
         proofs = {}
         for endpoint in binding["endpoints"]:
             observed = fleet.record("task-exit-background", {"endpoint": endpoint, **Probe(binding, endpoint).admin(
-                "/rustfs/admin/v3/background-heal/status", [], b"")})
+                "/rustfs/admin/v5/healSummary", [("view", "DETAIL")], b"", method="GET")})
             require(observed.get("httpStatus") == 200 and isinstance(observed.get("response"), dict),
                     "task exit has no complete background status")
             value = observed["response"]
@@ -218,7 +235,7 @@ def observe_task(probe, fleet, binding, bucket, expected, targets, active, *, or
         binding.get("candidateCommit"), (POLICY["referenceCandidate"],),
         "cancel policy is unreviewed for this candidate",
     )
-    path = "/rustfs/admin/v3/heal/" + quote(bucket, safe="") + "/objects/"
+    path = "heal/" + quote(bucket, safe="") + "/objects/"
     policy_record = (
         POLICY if pin["reviewedCandidate"]
         else {**POLICY, "candidateCommit": binding["candidateCommit"], "candidatePinMode": pin["candidatePinMode"]}
@@ -226,9 +243,8 @@ def observe_task(probe, fleet, binding, bucket, expected, targets, active, *, or
     fleet.record("frozen-cancel-policy", policy_record)
     old = start(probe, fleet, path, active)
     first = wait_partial(probe, fleet, path, old, targets, repair_required=True)
-    stop_ack = fleet.record("stop-active", probe.admin(path, [("clientToken", old), ("forceStop", "true")], b""))
-    require(stop_ack.get("httpStatus") == 200 and stop_ack.get("response", {}).get("summary") == "stopped",
-            "active cancellation did not follow the frozen acknowledgement contract")
+    stop_ack = fleet.record("stop-active", probe.admin(path, [("jobId", old), ("cancel", "true")], b""))
+    validate_retired_stop(stop_ack, old)
     cancelled = status(probe, fleet, path, old, "cancelled-outcome")
     initial_cancellation = validate_cancelled(cancelled, bucket, expected, targets)
     idle_fleet(fleet, binding)
@@ -263,19 +279,19 @@ def observe_task(probe, fleet, binding, bucket, expected, targets, active, *, or
             "quiet window replaced the original live service process")
     remaining, physical = cancelled_physical(original, quiet[-1], targets, cancellation)
     active.remove((path, old))
-    repeated = fleet.record("repeat-stop", probe.admin(path, [("clientToken", old), ("forceStop", "true")], b""))
+    repeated = fleet.record("repeat-stop", probe.admin(path, [("jobId", old), ("cancel", "true")], b""))
     repeated_proof = validate_retired_stop(repeated, old)
     repeated_status = status(probe, fleet, path, old, "old-status-after-idempotent-stop")
     require(canonical(repeated_status.get("outcome")) == canonical(cancelled["outcome"]),
             "idempotent stop changed the original settled cancellation responsibility")
     restart_proof = after_cancelled(path, old, cancelled, quiet[-1]) if after_cancelled is not None else None
     new = start(probe, fleet, path, active, force=force_new)
-    require(new != old, "new task reused a cancelled token")
+    require(new != old and new.digest != old.digest, "new task reused a cancelled token")
     before = wait_partial(probe, fleet, path, new, remaining, repair_required=False)
     old_status = status(probe, fleet, path, old, "old-status-during-new")
     validate_cancelled(old_status, bucket, expected, targets)
     require(canonical(old_status["outcome"]) == canonical(cancelled["outcome"]), "new task overwrote old partial responsibility")
-    stale = fleet.record("old-stop-during-new", probe.admin(path, [("clientToken", old), ("forceStop", "true")], b""))
+    stale = fleet.record("old-stop-during-new", probe.admin(path, [("jobId", old), ("cancel", "true")], b""))
     stale_proof = validate_retired_stop(stale, old)
     stale_status = status(probe, fleet, path, old, "old-status-after-stale-stop")
     require(canonical(stale_status.get("outcome")) == canonical(cancelled["outcome"]),
@@ -291,7 +307,7 @@ def observe_task(probe, fleet, binding, bucket, expected, targets, active, *, or
         time.sleep(0.05)
         after = status(probe, fleet, path, new, "new-task-control")
     active.remove((path, new))
-    response = fleet.record("new-terminal-old-cursor", probe.admin(path, [("clientToken", new), ("sinceSeq", "0")], b""))
+    response = fleet.record("new-terminal-old-cursor", probe.admin(path, [("jobId", new), ("afterSequence", "0")], b""))
     require(response.get("httpStatus") == 200 and isinstance(response.get("response"), dict), "new task terminal cursor failed")
     terminal = terminal_proof(response["response"], bucket, expected, {(entry["key"], entry["versionId"]) for entry in remaining},
         Window(bucket, expected, new, "node1", fleet.run_id + "/" + new))

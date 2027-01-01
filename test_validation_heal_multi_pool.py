@@ -88,27 +88,22 @@ class MultiPoolTests(unittest.TestCase):
         probe, fleet = Mock(), Mock()
         probe.binding = {'endpoints': {'node1': 'a', 'node2': 'b', 'node3': 'c', 'node4': 'd'}}
         fleet.record.side_effect = lambda label, value: value
-        config = {'quota': 0, 'size': 0, 'rate': 0, 'requests': 0}
-        probe.admin.return_value = {'httpStatus': 200, 'response': config}
-        self.assertEqual(runner.quota_status(probe, fleet, self.buckets, 'quota'),
-                         {bucket: config for bucket in self.buckets})
+        resources = {bucket: {'name': f'buckets/{bucket}/quota', 'mode': 'UNLIMITED', 'etag': 'rev'}
+                     for bucket in self.buckets}
+        probe.admin.side_effect = [{'httpStatus': 200, 'response': resource} for resource in resources.values()]
+        self.assertEqual(runner.quota_status(probe, fleet, self.buckets, 'quota'), resources)
         self.assertEqual(probe.admin.call_count, 2)
         self.assertEqual(fleet.record.call_count, 2)
-        calls = probe.admin.call_args_list
-        self.assertEqual([call.args[0] for call in calls], [
-            '/rustfs/admin/v3/get-bucket-quota', '/rustfs/admin/v3/get-bucket-quota'])
-        for index, call in enumerate(calls):
-            self.assertEqual(call.args, ('/rustfs/admin/v3/get-bucket-quota',
-                                         [('bucket', self.buckets[index])], b''))
+        for bucket, call in zip(self.buckets, probe.admin.call_args_list, strict=True):
+            self.assertEqual(call.args, (f'/rustfs/admin/v5/buckets/{bucket}/quota', [], b''))
             self.assertEqual(call.kwargs, {'method': 'GET'})
 
     def test_quota_config_retries_only_same_bucket_metadata_convergence(self):
         probe, fleet = Mock(), Mock()
         fleet.record.side_effect = lambda label, value: value
-        not_ready = {'httpStatus': 404, 'response':
-                     '<?xml version="1.0"?><Error><Code>NoSuchBucket</Code><Message>bucket not found: '
-                     + self.buckets[0] + '</Message></Error>'}
-        ready = {'httpStatus': 200, 'response': {'quota': 0, 'size': 0, 'rate': 0, 'requests': 0}}
+        not_ready = {'httpStatus': 404, 'response': {'error': {'status': 'NOT_FOUND'}}}
+        ready = {'httpStatus': 200, 'response': {
+            'name': f'buckets/{self.buckets[0]}/quota', 'mode': 'UNLIMITED', 'etag': 'rev'}}
         probe.admin.side_effect = [not_ready, ready]
         with patch.object(runner.time, 'sleep') as sleep:
             self.assertEqual(runner.quota_config(probe, fleet, self.buckets[0], 'quota'), ready['response'])
@@ -122,18 +117,15 @@ class MultiPoolTests(unittest.TestCase):
         probe, fleet = Mock(), Mock()
         probe.binding = {'endpoints': {'node1': 'a', 'node2': 'b'}}
         fleet.record.side_effect = lambda label, value: value
-        good = {'httpStatus': 200, 'response': {'quota': 0, 'size': 0, 'rate': 0, 'requests': 0}}
-        for drift in ('limit', 'bool', 'soft', 'missing', 'http', 'usage'):
-            changed = copy.deepcopy(good)
-            if drift == 'limit': changed['response'].update(quota=1024, size=1024, quotatype='hard')
-            elif drift == 'bool': changed['response']['quota'] = False
-            elif drift == 'soft': changed['response']['quotatype'] = 'soft'
-            elif drift == 'missing': changed['response'].pop('requests')
-            elif drift == 'http': changed['httpStatus'] = 503
-            else: changed['response'] = {'bucket': self.buckets[0], 'quota': None, 'quota_type': 'HARD'}
-            with self.subTest(drift=drift), patch.object(runner, 'Probe') as peers:
-                peers.return_value.admin.side_effect = [good, changed]
-                with self.assertRaises(ValueError): runner.quota_status(probe, fleet, self.buckets, 'quota')
+        good = {'name': f'buckets/{self.buckets[0]}/quota', 'mode': 'UNLIMITED', 'etag': 'rev'}
+        for changed in (dict(good, limitBytes='1'), dict(good, limitBytes=False), dict(good, mode='SOFT'),
+                        dict(good, etag=''), dict(good, name='buckets/foreign/quota'), {'quota': None}):
+            with self.subTest(drift=changed), self.assertRaises(ValueError):
+                probe.admin.return_value = {'httpStatus': 200, 'response': changed}
+                runner.quota_config(probe, fleet, self.buckets[0], 'quota')
+        probe.admin.return_value = {'httpStatus': 503, 'response': good}
+        with self.assertRaises(ValueError):
+            runner.quota_config(probe, fleet, self.buckets[0], 'quota')
 
     def test_h5_pool_observations_accept_only_exact_signed_get_queries(self):
         binding = {'schemaVersion': 1, 'runId': 'gh-123-1-h5', 'jumpHostOnly': True, 'exclusiveHealService': True,

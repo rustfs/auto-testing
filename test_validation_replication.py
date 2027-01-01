@@ -28,6 +28,16 @@ def replication_behavior():
 
 
 class ReplicationContractTest(unittest.TestCase):
+    def test_bucket_metrics_select_detail_on_v5(self):
+        with replication_behavior() as rb:
+            harness = rb.ReplicationHarness.__new__(rb.ReplicationHarness)
+            site = rb.Site("site-a", "http://host:9000", "http://host:9001", "access", "secret")
+            with mock.patch.object(harness, "signed_request") as request:
+                harness.replication_metrics(site, "a-bucket")
+                request.assert_called_once_with(
+                    site, "GET", "/rustfs/admin/v5/replicationMetrics", query="bucket=a-bucket&view=DETAIL"
+                )
+
     def test_catalog_and_fixture_selection(self) -> None:
         self.assertEqual(18, len(BUCKET_CASE_IDS))
         self.assertEqual(20, len(SITE_CASE_IDS))
@@ -158,22 +168,23 @@ class ReplicationContractTest(unittest.TestCase):
                     behavior.site_a = types.SimpleNamespace(endpoint="http://site-a:9000")
                     behavior.site_b = types.SimpleNamespace(endpoint="http://site-b:9000")
                     behavior.site_info = lambda _site: {"sites": []}
-                    behavior.site_peer = lambda _info, _ep: {"name": "site-b"}
+                    behavior.site_peer = lambda _info, _ep: {"name": "site-b", "resource": "replicationSites/site-b"}
                     behavior.save_json = lambda _cid, name, _data: name
                     idx = {"n": 0}
 
                     def fake_admin(_site, _method, _path, query="", payload=None):
-                        if query == "operation=start":
-                            return 200, {}, json.dumps({"id": "op-1"}).encode()
-                        if query == "operation=cancel":
-                            return 200, {}, json.dumps({"id": "op-1", "state": "cancelling"}).encode()
-                        state = states[min(idx["n"], len(states) - 1)]
-                        idx["n"] += 1
-                        return 200, {}, json.dumps({"id": "op-1", "state": state}).encode()
+                        state = "running" if _method == "POST" else states[min(idx["n"], len(states) - 1)]
+                        if _method == "GET":
+                            idx["n"] += 1
+                        if _path.endswith(":cancel"):
+                            state = "cancelling"
+                        return 200, {}, json.dumps({"name": "siteResyncs/op-1", "site": "replicationSites/site-b",
+                                                     "progress": {"state": state.upper()}, "failedBuckets": "0",
+                                                     "etag": "revision"}).encode()
 
                     behavior.admin_request = fake_admin
                     behavior.wait_until = lambda _cid, _label, probe, **_kw: probe()[1]
-                    with self.assertRaisesRegex(AssertionError, "failed"):
+                    with self.assertRaisesRegex(AssertionError, "unexpected resync status: FAILED"):
                         behavior.case_site_resync("site-replication.resync")
 
     def test_delete_cancel_retry_convergence_verifies_unwedged_in_flight(self) -> None:

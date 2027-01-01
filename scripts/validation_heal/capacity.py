@@ -77,12 +77,23 @@ def refusal(observed, *, quota):
     return {"state": "REFUSED", "code": error["Code"], "retryAllowed": False}
 
 
+def quota_ack(document, bucket, limit):
+    value = document.get("response") or {}
+    return (document.get("httpStatus") == 200 and value.get("name") == f"buckets/{bucket}/quota"
+            and value.get("etag") and value.get("limitBytes") == str(limit) and value.get("mode") == "HARD")
+
+
 def quota_set_ack(probe, fleet, bucket, limit):
-    path = "/rustfs/admin/v3/quota/" + bucket
-    body = json.dumps({"quota": limit, "quota_type": "HARD"}).encode()
-    configured = fleet.record("owned-bucket-quota-PUT", probe.admin(path, [], body, method="PUT"))
-    require(configured.get("httpStatus") == 200 and configured.get("response", {}).get("bucket") == bucket
-            and configured["response"].get("quota") == limit and configured["response"].get("quota_type") == "HARD",
+    from uuid import uuid4
+
+    name = f"buckets/{bucket}/quota"
+    path = "/rustfs/admin/v5/" + name
+    current = fleet.record("owned-bucket-quota-revision", probe.admin(path, [], b"", method="GET"))
+    require(current.get("httpStatus") == 200 and current["response"]["name"] == name, "wrong quota resource")
+    body = json.dumps({"name": name, "limitBytes": str(limit), "etag": current["response"]["etag"]}).encode()
+    query = [("updateMask", "limitBytes"), ("requestId", str(uuid4()))]
+    configured = fleet.record("owned-bucket-quota-PATCH", probe.admin(path, query, body, method="PATCH"))
+    require(quota_ack(configured, bucket, limit) and configured["response"].get("reloadState") == "COMPLETE",
             "hard quota was not acknowledged on the exact owned bucket")
     return path
 
@@ -91,8 +102,7 @@ def quota_config(probe, fleet, bucket, limit):
     path = quota_set_ack(probe, fleet, bucket, limit)
     for endpoint in probe.binding["endpoints"]:
         observed = fleet.record("all-peer-owned-quota-GET", Probe(probe.binding, endpoint).admin(path, [], b"", method="GET"))
-        require(observed.get("httpStatus") == 200 and observed.get("response", {}).get("bucket") == bucket
-                and observed["response"].get("quota") == limit and observed["response"].get("quota_type") == "HARD",
+        require(quota_ack(observed, bucket, limit),
                 "peer did not observe the exact acknowledged quota limit")
     return {"bucket": bucket, "limitBytes": limit, "allPeersVerified": True, "sharedFilesystemQuotaChanged": False}
 
@@ -105,10 +115,8 @@ def release_quota(probe, fleet, bucket, limit):
     quota_set_ack(probe, fleet, bucket, limit)
     for endpoint in probe.binding["endpoints"]:
         observed = fleet.record("recovery-config-only-quota", Probe(probe.binding, endpoint).admin(
-            "/rustfs/admin/v3/get-bucket-quota", [("bucket", bucket)], b"", method="GET"))
-        value = observed.get("response") or {}
-        require(observed.get("httpStatus") == 200 and value.get("quota") == value.get("size") == limit
-                and value.get("quotatype") == "hard", "quota recovery did not restore the exact owned config")
+            f"/rustfs/admin/v5/buckets/{bucket}/quota", [], b"", method="GET"))
+        require(quota_ack(observed, bucket, limit), "quota recovery did not restore the exact owned config")
     return {"ownedQuotaConfigRestored": True, "authoritativeUsageClaimed": False, "productRepairClaimed": False}
 
 
@@ -318,7 +326,7 @@ def run_branch(args, topology, nodes, branch):
             result["failureEvidenceError"] = str(evidence_error)
     finally:
         for path, token in active:
-            try: fleet.record("stop-unresolved", probe.admin(path, [("clientToken", token), ("forceStop", "true")], b""))
+            try: fleet.record("stop-unresolved", probe.admin(path, [("jobId", token), ("cancel", "true")], b""))
             except Exception as exc: fleet.record("stop-unresolved-error", {"error": str(exc)})
         recovery_failed = False
         try:
