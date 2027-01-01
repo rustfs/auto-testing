@@ -638,14 +638,14 @@ def case_s3c_1414(ctx: S3CompatContext) -> dict[str, Any]:
 
 
 def _check_list_while_publishing(client: SigV4Client, bucket: str) -> None:
-    """An in-flight PUT may be absent from the page, but must never appear as key/ (#11262)."""
+    """An in-flight PUT may be absent, but a listed key must never gain a trailing slash (#11262)."""
     prefix = "publish/"
     keys = [f"{prefix}{n:04d}.db" for n in range(32)]
     start = threading.Barrier(5, timeout=30)
 
     def publish(offset: int) -> None:
         start.wait()
-        for key in keys[offset::4]:
+        for key in keys[offset + 1::4]:
             require_status(client.request("PUT", f"/{bucket}/{key}", body=key.encode()), 200, f"publish {key}")
 
     def page(after: str = "") -> list[str]:
@@ -660,18 +660,38 @@ def _check_list_while_publishing(client: SigV4Client, bucket: str) -> None:
                 raise CaseFailed(f"ListObjectsV2 returned an unpublished key or crossed its cursor: {key!r}")
         return visible
 
-    with concurrent.futures.ThreadPoolExecutor(max_workers=4) as executor:
-        writers = [executor.submit(publish, offset) for offset in range(4)]
-        start.wait()
-        after = ""
-        for _ in range(16):
-            visible = page(after)
-            if visible:
-                after = visible[-1]
-            if all(writer.done() for writer in writers):
-                break
-        for writer in writers:
-            writer.result()
+    # Keep one signed PUT open across the first list even if every other writer
+    # finishes before the listing thread is scheduled.
+    path = f"/{bucket}/{keys[0]}"
+    body = keys[0].encode()
+    headers = sign_v4_headers(
+        "PUT", client.host_header, path, [], {"content-length": str(len(body))},
+        client.access_key, client.secret_key, region=client.region,
+        payload_hash=sha256_hex(body), session_token=client.session_token,
+    )
+    conn = client._connection()
+    try:
+        conn.request("PUT", path, body=body[:-1], headers=headers)
+        with concurrent.futures.ThreadPoolExecutor(max_workers=4) as executor:
+            writers = [executor.submit(publish, offset) for offset in range(4)]
+            start.wait()
+            visible = page()
+            conn.send(body[-1:])
+            response = conn.getresponse()
+            response.read()
+            if response.status != 200:
+                raise CaseFailed(f"publish {keys[0]} returned HTTP {response.status}")
+            after = visible[-1] if visible else ""
+            for _ in range(15):
+                visible = page(after)
+                if visible:
+                    after = visible[-1]
+                if all(writer.done() for writer in writers):
+                    break
+            for writer in writers:
+                writer.result()
+    finally:
+        conn.close()
     if page() != keys:
         raise CaseFailed("ListObjectsV2 must return each published key exactly once in order")
 
