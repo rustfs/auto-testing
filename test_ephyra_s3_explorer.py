@@ -103,10 +103,14 @@ class S3ReferenceOracleTests(unittest.TestCase):
         self.assertEqual(res2.common_prefixes, ["dir/a/b/", "dir/a/d/"])
         self.assertEqual(res2.contents, ["dir/a/z.txt"])
 
-    def test_zero_byte_suffix_range_416_and_slice_rules(self) -> None:
+    def test_zero_byte_positive_suffix_and_slice_rules(self) -> None:
         m = explorer.S3ReferenceModel()
         m.put_object("zero.bin", b"")
-        for rng in ("bytes=-1", "bytes=-64", "bytes=0-0"):
+        for rng in ("bytes=-1", "bytes=-64", "bytes=-0005"):
+            out = m.get_object("zero.bin", range_header=rng)
+            self.assertEqual(out.status, 200)
+            self.assertEqual(out.body, b"")
+        for rng in ("bytes=-0", "bytes=-000", "bytes=0-0", "bytes=0-"):
             out = m.get_object("zero.bin", range_header=rng)
             self.assertEqual(out.status, 416)
             self.assertEqual(out.error_code, "InvalidRange")
@@ -302,7 +306,7 @@ class ExplorerShrinkerAndReplayTests(unittest.TestCase):
             srv2.shutdown(); srv2.server_close(); t2.join(timeout=2)
 
     def test_explorer_shrinks_buggy_stub_and_replays_jsonl(self) -> None:
-        state = _MockS3State(defect="zero_byte_suffix_range_200")
+        state = _MockS3State(defect="empty_suffix_range_416")
         srv = _QuietHTTPServer(("127.0.0.1", 0), _make_handler(state))
         t = threading.Thread(target=srv.serve_forever, daemon=True)
         t.start()

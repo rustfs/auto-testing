@@ -803,8 +803,26 @@ def _make_handler(state: _MockS3State):
                                 parts.append(f"<CommonPrefixes><Prefix>{name}</Prefix></CommonPrefixes>")
                         else:
                             parts.append(f"<Contents><Key>{name}</Key><ETag>{state.objects[bucket][name][-1]['etag']}</ETag></Contents>")
+                    if state.defect == "concurrent_slash_alias" and is_v2 and prefix == "publish/":
+                        parts.append("<Contents><Key>publish/0000.db/</Key></Contents>")
                     parts.append("</ListBucketResult>")
                     self._send(200, "".join(parts).encode(), {"Content-Type": "application/xml"})
+                    return
+
+                if "attributes" in q:
+                    record = state.objects[bucket][key][-1]
+                    count = len(record["part_numbers"])
+                    if state.defect == "attribute_page_count":
+                        count = 1
+                    extra = ""
+                    if state.defect == "attribute_page_fields" and self.headers.get("x-amz-max-parts"):
+                        extra = "<MaxParts>1</MaxParts><IsTruncated>false</IsTruncated>"
+                    xml = (
+                        "<GetObjectAttributesOutput><ObjectParts>"
+                        f"<PartsCount>{count}</PartsCount>{extra}"
+                        "</ObjectParts></GetObjectAttributesOutput>"
+                    )
+                    self._send(200, xml.encode(), {"Content-Type": "application/xml"})
                     return
 
                 # GetPart: GET object?part&partNumber=N&uploadId=X
@@ -993,15 +1011,20 @@ def _make_handler(state: _MockS3State):
                             hdrs[f"x-amz-checksum-{alg.lower()}"] = ck
                 rng_hdr = self.headers.get("Range")
                 if rng_hdr:
-                    if len(body) == 0 and state.defect == "zero_byte_suffix_range_200":
-                        self._send(200, body, hdrs)
-                        return
                     if rng_hdr.startswith("bytes="):
                         spec = rng_hdr[len("bytes=") :]
                         suffix = spec[1:] if spec.startswith("-") else None
                         if len(body) == 0 and suffix not in (None, "0") and state.defect == "empty_suffix_range_206":
                             hdrs["Content-Range"] = "bytes 0--1/0"
                             self._send(206, b"", hdrs)
+                            return
+                        if not body and suffix and suffix.isdigit() and int(suffix) > 0:
+                            if state.defect == "empty_suffix_range_416":
+                                self._xml_err(416, "InvalidRange")
+                            else:
+                                if state.defect == "empty_suffix_content_range":
+                                    hdrs["Content-Range"] = "bytes 0--1/0"
+                                self._send(200, b"", hdrs)
                             return
                         if suffix == "0" and state.defect == "zero_suffix_range_206":
                             hdrs["Content-Range"] = f"bytes {len(body)}-{len(body) - 1}/{len(body)}"
@@ -1297,6 +1320,7 @@ class S3CompatRegressionsTest(unittest.TestCase):
             ("S3C-1414", "no_listbucket_returns_404"),
             ("S3C-1415", "double_slash_prefix_400"),
             ("S3C-1415", "zero_byte_prefix_loop"),
+            ("S3C-1415", "concurrent_slash_alias"),
             ("S3C-1415", "list_parts_nonzero_empty_marker"),
             ("S3C-1415", "list_parts_wrong_page_marker"),
             ("S3C-1415", "list_parts_final_marker_is_count"),
@@ -1321,7 +1345,8 @@ class S3CompatRegressionsTest(unittest.TestCase):
             ("S3C-1426", "v1_rewrap_cache_marker"),
             ("S3C-1426", "v1_nested_fallback_cache_marker"),
             ("S3C-1426", "v1_loop_without_reaching_pg"),
-            ("S3C-1421", "zero_byte_suffix_range_200"),
+            ("S3C-1421", "empty_suffix_range_416"),
+            ("S3C-1421", "empty_suffix_content_range"),
             ("S3C-1422", "ssec_mpu_keyless_complete_200"),
             ("S3C-1422", "wrong_part_checksum"),
             ("S3C-1422", "omit_part1_checksum"),
@@ -1330,6 +1355,8 @@ class S3CompatRegressionsTest(unittest.TestCase):
             ("S3C-1422", "ssec_keyless_get_200"),
             ("S3C-1423", "dup_delete_returns_error"),
             ("S3C-1424", "start_after_before_fold"),
+            ("S3C-1427", "attribute_page_count"),
+            ("S3C-1427", "attribute_page_fields"),
             ("S3C-1427", "get_part_active_wrong_bytes"),
             ("S3C-1427", "get_part_wrong_status"),
             ("S3C-1427", "get_part_missing_status"),

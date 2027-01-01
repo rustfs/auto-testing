@@ -523,6 +523,20 @@ class SigV4Client:
             conn.close()
 
 
+def put_bucket_versioning_enabled(client: SigV4Client, bucket: str) -> Response:
+    body = (
+        b'<VersioningConfiguration xmlns="http://s3.amazonaws.com/doc/2006-03-01/">'
+        b"<Status>Enabled</Status></VersioningConfiguration>"
+    )
+    return client.request(
+        "PUT",
+        f"/{bucket}",
+        query={"versioning": ""},
+        body=body,
+        headers={"Content-Type": "application/xml", "Content-MD5": base64.b64encode(hashlib.md5(body).digest()).decode("ascii")},
+    )
+
+
 def require_status(resp: Response, expected: int | Sequence[int], label: str) -> None:
     allowed = (expected,) if isinstance(expected, int) else tuple(expected)
     if resp.status not in allowed:

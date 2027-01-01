@@ -51,6 +51,7 @@ from scripts.lib.s3_sigv4 import (
     sha256_b64,
     sign_v4_headers,
     ssec_headers_for_key,
+    put_bucket_versioning_enabled,
     unique_bucket,
     uri_encode,
     xml_find_all,
@@ -80,17 +81,7 @@ def _create_bucket(client: SigV4Client, bucket: str, *, object_lock: bool = Fals
 
 
 def _enable_versioning(client: SigV4Client, bucket: str) -> None:
-    body = (
-        b'<VersioningConfiguration xmlns="http://s3.amazonaws.com/doc/2006-03-01/">'
-        b"<Status>Enabled</Status></VersioningConfiguration>"
-    )
-    resp = client.request(
-        "PUT",
-        f"/{bucket}",
-        query={"versioning": ""},
-        body=body,
-        headers={"Content-Type": "application/xml", "Content-MD5": base64.b64encode(hashlib.md5(body).digest()).decode("ascii")},
-    )
+    resp = put_bucket_versioning_enabled(client, bucket)
     require_status(resp, (200, 204), f"PutBucketVersioning {bucket}")
 
 
@@ -646,6 +637,45 @@ def case_s3c_1414(ctx: S3CompatContext) -> dict[str, Any]:
             _cleanup_bucket(client, "health")
 
 
+def _check_list_while_publishing(client: SigV4Client, bucket: str) -> None:
+    """An in-flight PUT may be absent from the page, but must never appear as key/ (#11262)."""
+    prefix = "publish/"
+    keys = [f"{prefix}{n:04d}.db" for n in range(32)]
+    start = threading.Barrier(5, timeout=30)
+
+    def publish(offset: int) -> None:
+        start.wait()
+        for key in keys[offset::4]:
+            require_status(client.request("PUT", f"/{bucket}/{key}", body=key.encode()), 200, f"publish {key}")
+
+    def page(after: str = "") -> list[str]:
+        query = {"list-type": "2", "prefix": prefix}
+        if after:
+            query["start-after"] = after
+        response = client.request("GET", f"/{bucket}", query=query)
+        require_status(response, 200, "ListObjectsV2 during publication")
+        visible = [xml_find_text(row, "Key") for row in xml_find_all(response.xml(), "Contents")]
+        for key in visible:
+            if key not in keys or key <= after:
+                raise CaseFailed(f"ListObjectsV2 returned an unpublished key or crossed its cursor: {key!r}")
+        return visible
+
+    with concurrent.futures.ThreadPoolExecutor(max_workers=4) as executor:
+        writers = [executor.submit(publish, offset) for offset in range(4)]
+        start.wait()
+        after = ""
+        for _ in range(16):
+            visible = page(after)
+            if visible:
+                after = visible[-1]
+            if all(writer.done() for writer in writers):
+                break
+        for writer in writers:
+            writer.result()
+    if page() != keys:
+        raise CaseFailed("ListObjectsV2 must return each published key exactly once in order")
+
+
 def case_s3c_1415(ctx: S3CompatContext) -> dict[str, Any]:
     """Listing and pagination edge cases (#8591, #8175, #8208, #8423, #7362, #8341, #9259)."""
     client = ctx.client
@@ -860,6 +890,7 @@ def case_s3c_1415(ctx: S3CompatContext) -> dict[str, Any]:
                     f"ListObjects V1 delete-marker pagination returned {seen_prefixes}, expected {fixture['expected']}"
                 )
 
+        _check_list_while_publishing(client, bucket)
         return {"bucket": bucket, "pfx_keys": seen_keys, "post_location": location}
     finally:
         for k, uid in upload_ids:
@@ -1527,8 +1558,14 @@ def _validate_v1_next_marker(
                     )
 
 
+def _require_empty_suffix_response(resp: Response, rng: str) -> None:
+    require_status(resp, 200, f"empty object with Range={rng}")
+    if resp.body or resp.header("content-length") != "0" or resp.header("content-range") is not None:
+        raise CaseFailed(f"positive suffix {rng} must return the complete empty representation without Content-Range")
+
+
 def case_s3c_1425(ctx: S3CompatContext) -> dict[str, Any]:
-    """Empty-object suffix/byte ranges and zero-length suffix ranges return 416 InvalidRange (never 206); valid suffix ranges clamp cleanly."""
+    """Positive suffixes on empty objects return 200. Reject zero suffixes and unsatisfiable byte ranges."""
     client = ctx.client
     bucket = unique_bucket("s3c1425")
     _create_bucket(client, bucket)
@@ -1544,6 +1581,9 @@ def case_s3c_1425(ctx: S3CompatContext) -> dict[str, Any]:
         for rng in ("bytes=-1", "bytes=-35", "bytes=-99999", "bytes=-0", "bytes=0-0"):
             resp = client.request("GET", f"/{bucket}/{empty_key}", headers={"Range": rng})
             empty_statuses[rng] = resp.status
+            if rng in ("bytes=-1", "bytes=-35", "bytes=-99999"):
+                _require_empty_suffix_response(resp, rng)
+                continue
             if resp.status != 416:
                 raise CaseFailed(
                     f"GET 0-byte object with Range={rng!r} expected 416 InvalidRange, got {resp.status} "
@@ -1668,7 +1708,7 @@ def case_s3c_1426(ctx: S3CompatContext) -> dict[str, Any]:
         _cleanup_versioned_bucket(client, bucket)
 
 def case_s3c_1421(ctx: S3CompatContext) -> dict[str, Any]:
-    """0-byte object suffix Range bytes=-1 / bytes=-64 returns HTTP 416 InvalidRange (#10056)."""
+    """Positive suffixes on an empty object return HTTP 200 (#11265)."""
     client = ctx.client
     bucket = unique_bucket("s3c1421")
     _create_bucket(client, bucket)
@@ -1676,7 +1716,7 @@ def case_s3c_1421(ctx: S3CompatContext) -> dict[str, Any]:
         require_status(client.request("PUT", f"/{bucket}/zero.bin", body=b""), 200, "PUT 0-byte object")
         for rng in ("bytes=-1", "bytes=-64"):
             resp = client.request("GET", f"/{bucket}/zero.bin", headers={"Range": rng})
-            require_error(resp, 416, ("InvalidRange",), f"0-byte suffix Range {rng}")
+            _require_empty_suffix_response(resp, rng)
 
         require_status(client.request("PUT", f"/{bucket}/nonempty.bin", body=b"abcdefghij"), 200, "PUT 10-byte object")
         ok_rng = client.request("GET", f"/{bucket}/nonempty.bin", headers={"Range": "bytes=-4"})
@@ -1685,7 +1725,7 @@ def case_s3c_1421(ctx: S3CompatContext) -> dict[str, Any]:
             raise CaseFailed(f"non-empty suffix Range bytes=-4 mismatch: got {ok_rng.body!r}, expected b'ghij'")
         oob_rng = client.request("GET", f"/{bucket}/nonempty.bin", headers={"Range": "bytes=20-30"})
         require_error(oob_rng, 416, ("InvalidRange",), "out-of-bounds Range bytes=20-30")
-        return {"bucket": bucket, "zero_byte_ranges_416": True}
+        return {"bucket": bucket, "empty_suffix_200": True}
     finally:
         _cleanup_bucket(client, bucket)
 
@@ -2077,6 +2117,20 @@ def case_s3c_1427(ctx: S3CompatContext) -> dict[str, Any]:
         )
         require_status(complete, 200, "CompleteMultipartUpload for GetPart")
 
+        # Without additional checksums, ObjectParts is count-only even when the
+        # client requests a one-part page (rustfs/rustfs#10716).
+        for hints in ({}, {"x-amz-max-parts": "1", "x-amz-part-number-marker": "1"}):
+            attributes = client.request(
+                "GET", f"/{bucket}/{key}", query={"attributes": ""},
+                headers={"x-amz-object-attributes": "ObjectParts,Checksum", **hints},
+            )
+            require_status(attributes, 200, "GetObjectAttributes without checksums")
+            groups = xml_find_all(attributes.xml(), "ObjectParts")
+            if len(groups) != 1 or [child.tag.rsplit("}", 1)[-1] for child in groups[0]] != ["PartsCount"]:
+                raise CaseFailed("GetObjectAttributes must return only PartsCount without additional checksums")
+            if xml_find_text(groups[0], "PartsCount") != "2":
+                raise CaseFailed("GetObjectAttributes must count both completed parts")
+
         completed_one = client.request("GET", f"/{bucket}/{key}", query=part1_query)
         require_status(completed_one, 200, "GetPart completed part 1")
         if completed_one.body != part1:
@@ -2219,9 +2273,9 @@ CASES = {
     "S3C-1417": ("ConditionalMpuCopyAndHeaders", case_s3c_1417),
     "S3C-1418": ("LargeXlMetaOver16MiBListing", case_s3c_1418),
     "S3C-1419": ("KilledMultipartAbortable", case_s3c_1419),
-    "S3C-1425": ("EmptyAndInvalidRangeReturns416", case_s3c_1425),
+    "S3C-1425": ("EmptyAndInvalidRangeSemantics", case_s3c_1425),
     "S3C-1426": ("ListObjectsV1DelimiterDeleteMarkers", case_s3c_1426),
-    "S3C-1421": ("ZeroByteSuffixRange416", case_s3c_1421),
+    "S3C-1421": ("ZeroBytePositiveSuffixRange200", case_s3c_1421),
     "S3C-1422": ("SseCChecksumMpuAndCrossPartRange", case_s3c_1422),
     "S3C-1423": ("BatchDeleteUnorderedDuplicateIdempotent", case_s3c_1423),
     "S3C-1424": ("ListObjectsV2FoldedPrefixStartAfter", case_s3c_1424),
