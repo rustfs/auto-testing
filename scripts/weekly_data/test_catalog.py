@@ -3,6 +3,8 @@
 
 import io
 import unittest
+from unittest.mock import patch
+import subprocess
 import xml.etree.ElementTree as ET
 
 if __package__:
@@ -19,6 +21,22 @@ class CatalogChecks(unittest.TestCase):
 
     def result(self, code):
         return catalog.results(io.BytesIO(ET.tostring(self.root)), code)
+
+    @patch.object(catalog.subprocess, "run")
+    def test_native_incompatibility_is_visible_and_narrow(self, run):
+        for status in ("supported", "incompatible-http-400", "incompatible-http-403"):
+            report = {}
+            run.return_value.stdout = status
+            with patch("builtins.print") as warning:
+                catalog.probe_native_catalog(["java"], "localhost", "arn", report)
+                self.assertEqual(warning.called, status != "supported")
+            self.assertEqual(report["aws_catalog_list_namespaces"], status)
+        run.return_value.stdout = "incompatible-http-500"
+        with self.assertRaises(AssertionError):
+            catalog.probe_native_catalog(["java"], "localhost", "arn", {})
+        run.side_effect = subprocess.CalledProcessError(1, "java")
+        with self.assertRaises(subprocess.CalledProcessError):
+            catalog.probe_native_catalog(["java"], "localhost", "arn", {})
 
     def test_no_missing_or_duplicate_results(self):
         self.assertEqual(len(self.result(0)["passed"]), 15)

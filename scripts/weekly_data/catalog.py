@@ -113,15 +113,26 @@ def run_checks(endpoint, tmp, report):
     client = boto3.client("s3tables", endpoint_url=endpoint)
     arn = client.create_table_bucket(name=WAREHOUSE)["arn"]
     java = ["java", "-cp", cp, "-Dorg.slf4j.simpleLogger.defaultLogLevel=off"]
+    try:
+        probe_native_catalog(java, endpoint, arn, report)
+    finally:
+        # A missing native API must never prevent the separate REST tests.
+        run_rck(java, endpoint, tmp, report)
+
+
+def probe_native_catalog(java, endpoint, arn, report):
     probe = subprocess.run(java + ["WarehouseCatalogTests", endpoint, arn],
                            stdout=subprocess.PIPE, text=True, check=True)
     status = probe.stdout.strip()
-    if status not in ("supported", "incompatible-http-403"):
+    if status not in ("supported", "incompatible-http-400", "incompatible-http-403"):
         raise AssertionError("Missing native ListNamespaces result")
     report["aws_catalog_list_namespaces"] = status
     if status != "supported":
-        print("::warning::AWS Labs S3 Tables Catalog ListNamespaces returned HTTP 403 after GetTableBucket succeeded")
+        code = status.rsplit("-", 1)[1]
+        print(f"::warning::AWS Labs S3 Tables Catalog ListNamespaces returned HTTP {code} after GetTableBucket succeeded")
 
+
+def run_rck(java, endpoint, tmp, report):
     # Calling JUnit directly bypasses Gradle's property translation. Iceberg
     # consumes the catalog properties unprefixed and uses rck.local for its fixture.
     args = [

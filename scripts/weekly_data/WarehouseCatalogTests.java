@@ -31,8 +31,9 @@ public class WarehouseCatalogTests extends RESTCompatibilityKitCatalogTests {
             } catch (RuntimeException e) {
                 // Only classify the observed ListNamespaces response after a successful
                 // signed bucket lookup. Transport, setup and other errors fail the run.
-                if (e.getCause() instanceof S3TablesException s3 && s3.statusCode() == 403) {
-                    System.out.println("incompatible-http-403");
+                if (e.getCause() instanceof S3TablesException s3
+                        && (s3.statusCode() == 400 || s3.statusCode() == 403)) {
+                    System.out.println("incompatible-http-" + s3.statusCode());
                 } else {
                     throw e;
                 }

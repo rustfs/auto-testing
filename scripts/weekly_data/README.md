@@ -39,8 +39,8 @@ results, skips, unexpected errors and new differences fail the run.
 
 The [RustFS support matrix](https://github.com/rustfs/rustfs/blob/main/docs/architecture/s3-tables-support-matrix.md)
 limits the native AWS S3 Tables API to table-bucket operations. The plug-in
-probe reports the observed HTTP 403 from ListNamespaces as
-`incompatible-http-403` with a warning. Other errors and failed bucket
+probe records ListNamespaces HTTP 400 (nightly `54d106b`) or 403 (v1.1.0)
+as incompatible and emits a warning. Other errors and failed bucket
 lookups fail the job. Success on this single probe does not certify the
 entire native catalog. A green regression run can contain these explicit
 compatibility warnings.
