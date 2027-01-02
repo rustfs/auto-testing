@@ -721,6 +721,34 @@ class RunnerTests(unittest.TestCase):
             "/rustfs/admin/v5/cluster?view=DETAIL",
         ])
 
+    def test_unmeasured_snapshot_estimate_brackets_certification_between_reads(self):
+        inc = str(uuid5(NAMESPACE_DNS, "bucket"))
+        s_unmeasured, _a_unmeasured, _i = self._unmeasured_frame(
+            "bucket", cycle=1, objects=25, size=250, completed_secs=1800000001, incarnation=inc)
+        s_certified, a_certified, i_certified = self._unmeasured_frame(
+            "bucket", cycle=2, objects=26, size=260, completed_secs=1800000002,
+            incarnation=inc, certified=True, namespace_complete=True, info_available=True)
+        snaps = iter([s_unmeasured, s_certified])
+        paths = []
+
+        def admin(path="/rustfs/admin/v5/dataUsage?view=DETAIL", endpoint_index=0):
+            paths.append(path)
+            if path == "/rustfs/admin/v5/dataUsage?view=DETAIL":
+                return copy.deepcopy(next(snaps))
+            if path == "/rustfs/admin/v5/account/usage?view=DETAIL":
+                return copy.deepcopy(a_certified)
+            if path == "/rustfs/admin/v5/cluster?view=DETAIL":
+                return copy.deepcopy(i_certified)
+            raise AssertionError(path)
+
+        probe = PublicProbe(SimpleNamespace(admin=admin), Mock(), Mock(), options())
+        self.assertIsNone(probe.unmeasured_snapshot_estimate("bucket", check_server_info=True))
+        self.assertEqual(paths, [
+            "/rustfs/admin/v5/dataUsage?view=DETAIL",
+            "/rustfs/admin/v5/account/usage?view=DETAIL",
+            "/rustfs/admin/v5/dataUsage?view=DETAIL",
+        ])
+
     def _unmeasured_frame(self, bucket, *, cycle, epoch=1, objects=25, size=250,
                           completed_secs=1800000001, completed_nanos=500000000,
                           updated_at=None, partial=False, namespace_complete=False,

@@ -552,18 +552,26 @@ class PublicProbe:
                 require(est_incarnation == info_incarnation,
                         "Bucket incarnation mismatched between usage snapshot and account snapshot", "FAIL")
             incarnation = est_incarnation if est_incarnation is not None else info_incarnation
+            mismatch_reason = None
             for field in ("objects", "size", "usage_value_state", "usage_updated_at"):
-                require(info.get(field) is None,
-                        f"Uncertified bucket exposed top-level {field} in account snapshot", "FAIL")
+                if info.get(field) is not None:
+                    mismatch_reason = f"Uncertified bucket exposed top-level {field} in account snapshot"
+                    break
             account_observed = info.get("observed_usage")
-            require(isinstance(account_observed, dict),
-                    "Account snapshot dropped observed_usage for an uncertified observed bucket", "FAIL")
-            require(integer(account_observed.get("objects")) and integer(account_observed.get("size")),
-                    "Account snapshot observed_usage counters must be non-negative integers", "FAIL")
-            require(integer(account_observed.get("completed_at")) and account_observed["completed_at"] >= completed_ms,
-                    "Account snapshot observed_usage timestamp is malformed or moved backwards", "FAIL")
-            if (account_observed["objects"], account_observed["size"], account_observed["completed_at"]) != (
-                    objects, size, completed_ms):
+            if mismatch_reason is None:
+                if not isinstance(account_observed, dict):
+                    mismatch_reason = "Account snapshot dropped observed_usage for an uncertified observed bucket"
+                else:
+                    require(integer(account_observed.get("objects")) and integer(account_observed.get("size")),
+                            "Account snapshot observed_usage counters must be non-negative integers", "FAIL")
+                    require(integer(account_observed.get("completed_at")),
+                            "Account snapshot observed_usage timestamp is malformed or moved backwards", "FAIL")
+                    if account_observed["completed_at"] < completed_ms:
+                        mismatch_reason = "Account snapshot observed_usage timestamp is malformed or moved backwards"
+                    elif (account_observed["objects"], account_observed["size"], account_observed["completed_at"]) != (
+                            objects, size, completed_ms):
+                        mismatch_reason = "Account snapshot observed_usage diverged from stable dataUsage observation"
+            if mismatch_reason is not None:
                 next_read = self._snapshot_observed_entry(bucket)
                 after_snap, after_obs, after_view = next_read
                 same_publication = (
@@ -572,12 +580,15 @@ class PublicProbe:
                         scanner_epoch, scanner_cycle)
                     and after_obs.get(bucket) == estimate
                 )
-                require(not same_publication,
-                        "Account snapshot observed_usage diverged from stable dataUsage observation", "FAIL")
+                require(not same_publication, mismatch_reason, "FAIL")
                 continue
             break
         else:
-            return None, next_read[0], next_read[2]
+            after_snap, _after_obs, after_view = next_read
+            if after_view["present"]:
+                require(after_view["state"] in {"certified", "carried"} and after_view["certificate"] is not None,
+                        "Strict usage snapshot returned an uncertified measured row", "FAIL")
+            return None, after_snap, after_view
         progress = info.get("scan_progress")
         if progress is not None:
             require(isinstance(progress, dict), "Account snapshot scan_progress is malformed", "FAIL")
