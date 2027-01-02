@@ -3193,7 +3193,7 @@ class ChaosDegradedForegroundPerfGateTests(unittest.TestCase):
 
             # (b) Setup-only Scanner/Heal progress ([0..8s] setup, idle during translated [8..10s] benchmark) fails closed!
             clock_setup = {"now": 0.0}
-            in_bench_flag = {"active": False}
+            in_bench_flag = {"active": False, "bench_observes": 0}
             setup_healed = {"n": 10}
             setup_scan_mult = {"m": 1}
 
@@ -3217,6 +3217,8 @@ class ChaosDegradedForegroundPerfGateTests(unittest.TestCase):
                 if action == "observe":
                     if not in_bench_flag["active"]:
                         setup_healed["n"] += 4
+                    else:
+                        in_bench_flag["bench_observes"] += 1
                     return {
                         "healed_items": setup_healed["n"],
                         "heal_errors": 0,
@@ -3225,7 +3227,8 @@ class ChaosDegradedForegroundPerfGateTests(unittest.TestCase):
                     }
                 return {"fault_recovered": True}
 
-            def _setup_plus_bench_warp(method: str, **_kwargs: object) -> dict:
+            def _setup_plus_bench_warp(method: str, **kwargs: object) -> dict:
+                is_mode_b = "perf-chaos-b-" in str(kwargs.get("bucket", ""))
                 p_wall_s = 1_800_000_000.0
                 # 8.0s fixture setup where Scanner/Heal advance
                 in_bench_flag["active"] = False
@@ -3233,10 +3236,15 @@ class ChaosDegradedForegroundPerfGateTests(unittest.TestCase):
                     _t.sleep(0.008)
                     clock_setup["now"] += 8.0 / 3.0
                 # 2.0s measured benchmark window where Scanner/Heal are IDLE!
+                in_bench_flag["bench_observes"] = 0
                 in_bench_flag["active"] = True
-                for _ in range(3):
-                    _t.sleep(0.008)
+                for step_i in range(3):
                     clock_setup["now"] += 2.0 / 3.0
+                    _t.sleep(0.01)
+                    if is_mode_b and step_i == 2:
+                        wait_until = _t.monotonic() + 0.5
+                        while in_bench_flag["bench_observes"] < 2 and _t.monotonic() < wait_until:
+                            _t.sleep(0.004)
                 in_bench_flag["active"] = False
                 return {
                     "method": method,
@@ -3475,6 +3483,35 @@ class ChaosDegradedForegroundPerfGateTests(unittest.TestCase):
         finally:
             srv.shutdown()
             srv.server_close()
+
+        # Verify smallest-gap steady-state thinning retains >= 2 in-benchmark checkpoints even when
+        # setup [0..8s] had 10 advancing transitions and benchmark [8..10s] had 25 flat polls under a cap of 16.
+        thin_sampler = _ChaosActivitySampler(
+            admin=object(),
+            fault_controller=lambda _a, _s: {},
+            spec={"group": 1, "phase": 2},
+            phase_start=0.0,
+            clock_fn=lambda: 0.0,
+            max_samples_per_workload=16,
+        )
+        for idx in range(10):
+            ts = idx * 0.7
+            thin_sampler._commit_pair_locked(
+                "wl-thin",
+                {"workload_id": "wl-thin", "sampled_start_secs": ts, "sampled_at_secs": ts + 0.05, "objects_scanned": 100 + idx * 10, "active_ops": 50 + idx * 5},
+                {"workload_id": "wl-thin", "sampled_start_secs": ts, "sampled_at_secs": ts + 0.05, "healed_items": 10 + idx, "heal_errors": 0, "degraded_pools": 1, "degraded_drives": 1},
+            )
+        for idx in range(25):
+            ts = 8.0 + idx * 0.075
+            thin_sampler._commit_pair_locked(
+                "wl-thin",
+                {"workload_id": "wl-thin", "sampled_start_secs": ts, "sampled_at_secs": ts + 0.02, "objects_scanned": 190, "active_ops": 95},
+                {"workload_id": "wl-thin", "sampled_start_secs": ts, "sampled_at_secs": ts + 0.02, "healed_items": 19, "heal_errors": 0, "degraded_pools": 1, "degraded_drives": 1},
+            )
+        retained_thin = thin_sampler._samples_by_workload["wl-thin"]
+        self.assertLessEqual(len(retained_thin), 16)
+        in_bench_thin = [s for s, _h in retained_thin if s["sampled_start_secs"] >= 8.0 - 1e-6]
+        self.assertGreaterEqual(len(in_bench_thin), 2)
 
         # 4. [5120080457] Alternating objects_scanned / active_ops steps without a joint advancing
         # Scanner interval cannot bypass per-workload Scanner-Heal overlap verification, and

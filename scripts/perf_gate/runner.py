@@ -303,8 +303,6 @@ class _ChaosActivitySampler:
         self._last_scanner_raw: dict[str, Any] | None = None
         self._samples_by_workload: dict[str, list[tuple[dict[str, Any], dict[str, Any]]]] = {}
         self._workload_order: list[str] = []
-        self._last_committed_sig: dict[str, tuple[int, int, int, int, int, int]] = {}
-        self._pending_steady: dict[str, tuple[dict[str, Any], dict[str, Any]]] = {}
         self._total_polls_completed = 0
         self._fatal_error: BaseException | None = None
 
@@ -326,50 +324,50 @@ class _ChaosActivitySampler:
             int(h.get("degraded_pools", 0)) <= 0 and int(h.get("degraded_drives", 0)) <= 0
         )
 
-    def _append_bounded_pair_locked(
-        self,
-        wid: str,
-        pair: tuple[dict[str, Any], dict[str, Any]],
-    ) -> None:
-        if wid not in self._samples_by_workload:
-            self._samples_by_workload[wid] = []
-            self._workload_order.append(wid)
-        buf = self._samples_by_workload[wid]
-        buf.append(pair)
-        if len(buf) > self._max_samples_per_workload:
-            # Preserve index 0..3 (initial baseline + first advancing transition),
-            # any error/non-degraded observation, and the sliding latest tail.
-            evict_idx: int | None = None
-            for cand in range(4, len(buf) - 2):
-                if not self._is_anomalous_pair(buf[cand]):
-                    evict_idx = cand
-                    break
-            if evict_idx is None and len(buf) > 4:
-                evict_idx = 4
-            if evict_idx is not None:
-                buf.pop(evict_idx)
-
-    def _flush_pending_steady_locked(self, wid: str) -> None:
-        pending = self._pending_steady.pop(wid, None)
-        if pending is not None:
-            self._append_bounded_pair_locked(wid, pending)
-
     def _commit_pair_locked(
         self,
         wid: str,
         scan_pt: dict[str, Any],
         heal_pt: dict[str, Any],
     ) -> None:
-        sig = self._sample_signature(scan_pt, heal_pt)
-        prev_sig = self._last_committed_sig.get(wid)
-        if prev_sig is not None and sig == prev_sig:
-            # Coalesce consecutive unchanged polls in place without growing memory;
-            # flushed on counter/state transition, workload exit, or sampler stop.
-            self._pending_steady[wid] = (scan_pt, heal_pt)
+        if wid not in self._samples_by_workload:
+            self._samples_by_workload[wid] = []
+            self._workload_order.append(wid)
+        buf = self._samples_by_workload[wid]
+        buf.append((scan_pt, heal_pt))
+        if len(buf) <= self._max_samples_per_workload:
             return
-        self._flush_pending_steady_locked(wid)
-        self._append_bounded_pair_locked(wid, (scan_pt, heal_pt))
-        self._last_committed_sig[wid] = sig
+        # 1) Prefer evicting the interior steady-state duplicate whose removal leaves the
+        # smallest time gap so retained steady checkpoints stay spread across all sub-windows
+        # (including translated post-setup benchmark sub-windows) while preserving every
+        # counter/state transition boundary.
+        best_steady_idx: int | None = None
+        best_steady_gap = float("inf")
+        for cand in range(1, len(buf) - 1):
+            if self._is_anomalous_pair(buf[cand]):
+                continue
+            sig_prev = self._sample_signature(*buf[cand - 1])
+            sig_cur = self._sample_signature(*buf[cand])
+            sig_next = self._sample_signature(*buf[cand + 1])
+            if sig_prev == sig_cur == sig_next:
+                gap = float(buf[cand + 1][0]["sampled_at_secs"]) - float(buf[cand - 1][0]["sampled_start_secs"])
+                if gap < best_steady_gap:
+                    best_steady_gap = gap
+                    best_steady_idx = cand
+        if best_steady_idx is not None:
+            buf.pop(best_steady_idx)
+            return
+        # 2) All retained points are transitions: preserve index 0..3 (initial baseline +
+        # first advancing transition), any error/non-degraded observation, and latest tail.
+        evict_idx: int | None = None
+        for cand in range(4, len(buf) - 2):
+            if not self._is_anomalous_pair(buf[cand]):
+                evict_idx = cand
+                break
+        if evict_idx is None and len(buf) > 4:
+            evict_idx = 4
+        if evict_idx is not None:
+            buf.pop(evict_idx)
 
     def start(self) -> None:
         self._stop.clear()
@@ -388,7 +386,6 @@ class _ChaosActivitySampler:
 
     def exit_workload(self, workload_id: str) -> None:
         with self._lock:
-            self._flush_pending_steady_locked(workload_id)
             if self._active_workload is not None and self._active_workload[0] == workload_id:
                 self._active_workload = None
             err = self._fatal_error
@@ -484,8 +481,6 @@ class _ChaosActivitySampler:
         dangling = self._thread is not None and self._thread.is_alive()
         tname = self._thread.name if self._thread is not None else "chaos-activity-sampler"
         with self._lock:
-            for wid in list(self._pending_steady):
-                self._flush_pending_steady_locked(wid)
             scanner_samples: list[dict[str, Any]] = []
             heal_samples: list[dict[str, Any]] = []
             for wid in self._workload_order:
