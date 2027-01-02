@@ -140,9 +140,27 @@ def evaluate_perf_case(
     raise ValueError(f"unsupported perf gate case: {case_id}")
 
 
+def _require_nonneg_int_metric(mapping: Mapping[str, Any], key: str, *, context: str) -> int:
+    if key not in mapping or mapping[key] is None or isinstance(mapping[key], bool):
+        raise ProbeError(f"{context} omitted required integer metric {key!r}", "FAIL", cleanup_status="FAIL")
+    raw = mapping[key]
+    try:
+        val = float(raw)
+    except (TypeError, ValueError) as exc:
+        raise ProbeError(f"{context} reported non-numeric {key!r}={raw!r}", "FAIL", cleanup_status="FAIL") from exc
+    if not math.isfinite(val) or val < 0.0 or float(int(val)) != val:
+        raise ProbeError(
+            f"{context} reported invalid non-negative integer {key!r}={raw!r}",
+            "FAIL",
+            cleanup_status="FAIL",
+        )
+    return int(val)
+
+
 def _scanner_window_point(
     parsed_st: Mapping[str, Any],
     *,
+    sampled_start_secs: float,
     sampled_at_secs: float,
     stage: str,
     workload_id: str | None = None,
@@ -154,6 +172,7 @@ def _scanner_window_point(
         for src in SCANNER_WORK_SOURCES
     )
     point: dict[str, Any] = {
+        "sampled_start_secs": float(sampled_start_secs),
         "sampled_at_secs": float(sampled_at_secs),
         "stage": stage,
         "objects_scanned": int(parsed_st.get("objects_scanned", 0)),
@@ -166,30 +185,173 @@ def _scanner_window_point(
 
 def _heal_window_point(
     obs_map: Mapping[str, Any],
-    fault_base: Mapping[str, Any],
     *,
+    sampled_start_secs: float,
     sampled_at_secs: float,
     stage: str,
     workload_id: str | None = None,
 ) -> dict[str, Any]:
-    healed_raw = obs_map.get(
-        "healed_items",
-        obs_map.get("healed_items_total", fault_base.get("healed_items", 0)),
-    )
-    err_raw = obs_map.get("heal_errors", fault_base.get("heal_errors", 0))
-    deg_pools = obs_map.get("degraded_pools", fault_base.get("degraded_pools", 0))
-    deg_drives = obs_map.get("degraded_drives", fault_base.get("degraded_drives", 0))
+    """Validate an in-workload EC Heal observation without fabricating zero defaults."""
+
+    ctx = f"fault_controller('observe', workload_id={workload_id!r})"
+    healed_key = "healed_items" if "healed_items" in obs_map else "healed_items_total"
+    healed_items = _require_nonneg_int_metric(obs_map, healed_key, context=ctx)
+    heal_errors = _require_nonneg_int_metric(obs_map, "heal_errors", context=ctx)
+    deg_pools = _require_nonneg_int_metric(obs_map, "degraded_pools", context=ctx)
+    deg_drives = _require_nonneg_int_metric(obs_map, "degraded_drives", context=ctx)
     point: dict[str, Any] = {
+        "sampled_start_secs": float(sampled_start_secs),
         "sampled_at_secs": float(sampled_at_secs),
         "stage": stage,
-        "healed_items": int(healed_raw or 0),
-        "heal_errors": int(err_raw or 0),
-        "degraded_pools": int(deg_pools or 0),
-        "degraded_drives": int(deg_drives or 0),
+        "healed_items": healed_items,
+        "heal_errors": heal_errors,
+        "degraded_pools": deg_pools,
+        "degraded_drives": deg_drives,
     }
     if workload_id is not None:
         point["workload_id"] = workload_id
     return point
+
+
+class _ChaosActivitySampler:
+    """Samples Scanner and EC Heal progress strictly while a foreground workload is active.
+
+    Records actual observation start/end timestamps from ``clock_fn`` and discards any
+    observation that completes after the active workload exits so neither post-workload
+    progress nor inter-workload gap activity can be backdated into a workload window.
+    """
+
+    def __init__(
+        self,
+        *,
+        admin: Any,
+        fault_controller: Callable[[str, dict[str, Any]], dict[str, Any]],
+        spec: Mapping[str, Any],
+        phase_start: float,
+        clock_fn: Callable[[], float],
+        interval_seconds: float = 0.005,
+        join_timeout_seconds: float = 5.0,
+    ) -> None:
+        self._admin = admin
+        self._fault_controller = fault_controller
+        self._spec = dict(spec)
+        self._phase_start = phase_start
+        self._clock_fn = clock_fn
+        self._interval_seconds = max(0.001, float(interval_seconds))
+        self._join_timeout_seconds = max(0.05, float(join_timeout_seconds))
+        self._lock = threading.Lock()
+        self._wake = threading.Event()
+        self._stop = threading.Event()
+        self._thread: threading.Thread | None = None
+        self._active_workload: tuple[str, float] | None = None
+        self._first_scanner_raw: dict[str, Any] | None = None
+        self._last_scanner_raw: dict[str, Any] | None = None
+        self._scanner_samples: list[dict[str, Any]] = []
+        self._heal_samples: list[dict[str, Any]] = []
+        self._fatal_error: BaseException | None = None
+
+    def start(self) -> None:
+        self._stop.clear()
+        self._wake.clear()
+        self._thread = threading.Thread(
+            target=self._loop,
+            daemon=True,
+            name=f"chaos-activity-sampler-g{self._spec.get('group')}-p{self._spec.get('phase')}",
+        )
+        self._thread.start()
+
+    def enter_workload(self, workload_id: str, start_secs: float) -> None:
+        with self._lock:
+            self._active_workload = (workload_id, float(start_secs))
+        self._wake.set()
+
+    def exit_workload(self, workload_id: str) -> None:
+        with self._lock:
+            if self._active_workload is not None and self._active_workload[0] == workload_id:
+                self._active_workload = None
+            err = self._fatal_error
+        if err is not None:
+            raise err
+
+    def _loop(self) -> None:
+        while not self._stop.is_set():
+            self._wake.wait(timeout=0.01)
+            if self._stop.is_set():
+                break
+            with self._lock:
+                active = self._active_workload
+                if active is None:
+                    self._wake.clear()
+                    continue
+            wid, wl_start = active
+            s_start = max(0.0, self._clock_fn() - self._phase_start)
+            try:
+                st_raw = self._admin.admin("/rustfs/admin/v5/scanner?view=DETAIL")
+                parsed_st = parse_scanner_status(st_raw)
+                obs_raw = dict(
+                    self._fault_controller(
+                        "observe",
+                        {
+                            **self._spec,
+                            "stage": "foreground_workload",
+                            "workload_id": wid,
+                        },
+                    )
+                    or {}
+                )
+                s_end = max(s_start, self._clock_fn() - self._phase_start)
+                scan_pt = _scanner_window_point(
+                    parsed_st,
+                    sampled_start_secs=s_start,
+                    sampled_at_secs=s_end,
+                    stage="foreground_workload",
+                    workload_id=wid,
+                )
+                heal_pt = _heal_window_point(
+                    obs_raw,
+                    sampled_start_secs=s_start,
+                    sampled_at_secs=s_end,
+                    stage="foreground_workload",
+                    workload_id=wid,
+                )
+            except BaseException as exc:  # noqa: BLE001
+                with self._lock:
+                    if self._fatal_error is None:
+                        self._fatal_error = exc
+                self._stop.set()
+                break
+
+            with self._lock:
+                # Commit the observation ONLY if the same foreground workload is still running.
+                if (
+                    not self._stop.is_set()
+                    and self._active_workload is not None
+                    and self._active_workload[0] == wid
+                    and s_start >= wl_start - 1e-9
+                ):
+                    if self._first_scanner_raw is None:
+                        self._first_scanner_raw = dict(st_raw)
+                    self._last_scanner_raw = dict(st_raw)
+                    self._scanner_samples.append(scan_pt)
+                    self._heal_samples.append(heal_pt)
+            self._stop.wait(self._interval_seconds)
+
+    def stop(self) -> dict[str, Any]:
+        with self._lock:
+            self._active_workload = None
+        self._stop.set()
+        self._wake.set()
+        if self._thread is not None:
+            self._thread.join(timeout=self._join_timeout_seconds)
+        with self._lock:
+            err = self._fatal_error
+            return {
+                "fatal_error": err,
+                "status_before": dict(self._first_scanner_raw or {}),
+                "status_after": dict(self._last_scanner_raw or {}),
+                "scanner_window_samples": list(self._scanner_samples),
+                "heal_window_samples": list(self._heal_samples),
+            }
 
 
 class AdminSnapshotPoller:
@@ -227,6 +389,7 @@ class AdminSnapshotPoller:
         self._max_evidence_samples = max(1, int(max_evidence_samples))
         self._stop = threading.Event()
         self._all_started = threading.Event()
+        self._wave_barrier: threading.Barrier | None = None
         self._lock = threading.Lock()
         self._threads: list[threading.Thread] = []
         self._started_workers = 0
@@ -404,6 +567,17 @@ class AdminSnapshotPoller:
                 self._all_started.set()
         step = 0
         while not self._stop.is_set():
+            if self._wave_barrier is not None and self.concurrency > 1 and not self._stop.is_set():
+                try:
+                    self._wave_barrier.wait(
+                        timeout=min(0.02, max(0.004, self._interval_seconds if self._interval_seconds > 0 else 0.01))
+                    )
+                except threading.BrokenBarrierError:
+                    if self._stop.is_set():
+                        break
+                    with self._lock:
+                        if self._wave_barrier is not None and self._wave_barrier.broken and not self._stop.is_set():
+                            self._wave_barrier.reset()
             path = paths[(worker_idx + step) % len(paths)]
             t0 = self._clock_fn()
             with self._lock:
@@ -451,6 +625,7 @@ class AdminSnapshotPoller:
             )
         self._stop.clear()
         self._all_started.clear()
+        self._wave_barrier = threading.Barrier(self.concurrency) if self.concurrency > 1 else None
         if self._time_origin is None:
             self._time_origin = self._clock_fn()
         with self._lock:
@@ -485,6 +660,11 @@ class AdminSnapshotPoller:
 
     def stop(self) -> dict[str, Any]:
         self._stop.set()
+        if self._wave_barrier is not None:
+            try:
+                self._wave_barrier.abort()
+            except threading.BrokenBarrierError:
+                pass
         deadline = time.monotonic() + self._join_timeout_seconds
         for thread in self._threads:
             remaining = max(0.0, deadline - time.monotonic())
@@ -1067,6 +1247,7 @@ class LivePerfGateDriver:
                             current_mode = mode
                         snap_start = collector.collect_once()
                         poller: AdminSnapshotPoller | None = None
+                        activity_sampler: _ChaosActivitySampler | None = None
                         recovery_armed = False
                         fault_info: dict[str, Any] = {}
                         recovery_info: dict[str, Any] = {}
@@ -1083,6 +1264,7 @@ class LivePerfGateDriver:
                         phase_start = self._clock_fn()
                         primary_exc: BaseException | None = None
                         poll_summary: dict[str, Any] | None = None
+                        sampler_summary: dict[str, Any] | None = None
                         try:
                             if mode == "B":
                                 # Arm recovery BEFORE calling inject so partially applied faults
@@ -1101,32 +1283,16 @@ class LivePerfGateDriver:
                                     time_origin=phase_start,
                                 )
                                 poller.start()
-                                # Capture Scanner and EC Heal baselines AFTER injection, right as
-                                # foreground workloads begin, so pre-foreground injection work is excluded.
-                                fg_open_secs = max(0.0, self._clock_fn() - phase_start)
-                                status_before = admin.admin("/rustfs/admin/v5/scanner?view=DETAIL")
-                                scanner_window_samples.append(
-                                    _scanner_window_point(
-                                        parse_scanner_status(status_before),
-                                        sampled_at_secs=fg_open_secs,
-                                        stage="foreground_start",
-                                    )
+                                activity_sampler = _ChaosActivitySampler(
+                                    admin=admin,
+                                    fault_controller=self._fault_controller,
+                                    spec=spec,
+                                    phase_start=phase_start,
+                                    clock_fn=self._clock_fn,
+                                    interval_seconds=0.005,
+                                    join_timeout_seconds=self._poller_join_timeout_seconds,
                                 )
-                                obs_start = dict(
-                                    self._fault_controller(
-                                        "observe",
-                                        {**dict(spec), "stage": "foreground_start"},
-                                    )
-                                    or {}
-                                )
-                                heal_window_samples.append(
-                                    _heal_window_point(
-                                        obs_start,
-                                        fault_info,
-                                        sampled_at_secs=fg_open_secs,
-                                        stage="foreground_start",
-                                    )
-                                )
+                                activity_sampler.start()
                             for method in fg_methods:
                                 sizes = ("default",) if method in {"head", "list"} else (self.profile.object_sizes[0],)
                                 for size in sizes:
@@ -1137,6 +1303,8 @@ class LivePerfGateDriver:
                                     wl_start = max(0.0, self._clock_fn() - phase_start)
                                     if poller is not None:
                                         poller.enter_foreground_window(workload_id, wl_start)
+                                    if activity_sampler is not None:
+                                        activity_sampler.enter_workload(workload_id, wl_start)
                                     try:
                                         wl = dict(
                                             self._run_tracked_warp(
@@ -1156,24 +1324,28 @@ class LivePerfGateDriver:
                                         wl_end = max(wl_start, self._clock_fn() - phase_start)
                                         if poller is not None:
                                             poller.exit_foreground_window(workload_id, wl_end)
+                                        if activity_sampler is not None:
+                                            activity_sampler.exit_workload(workload_id)
                                     wl.setdefault("workload_id", workload_id)
                                     wl["phase_window_start_secs"] = wl_start
                                     wl["phase_window_end_secs"] = wl_end
-                                    # Do not synthesize phase-relative window_* when Warp already emitted
-                                    # observed_window_* in its own sample clock domain.
+                                    # Do not synthesize phase-relative window_* or wall-clock duration_seconds
+                                    # when Warp emitted sample-derived windows without independent benchmark bounds.
+                                    bounds_independent = wl.get("benchmark_bounds_independent") is not False
                                     has_own_observed_bounds = (
                                         wl.get("observed_window_start_secs") is not None
                                         or wl.get("observed_window_end_secs") is not None
                                     )
                                     if (
-                                        not has_own_observed_bounds
+                                        bounds_independent
+                                        and not has_own_observed_bounds
                                         and wl.get("window_start_secs") is None
                                         and wl.get("window_end_secs") is None
                                         and wl_end > wl_start
                                     ):
                                         wl["window_start_secs"] = wl_start
                                         wl["window_end_secs"] = wl_end
-                                    if wl.get("duration_seconds") is None and wl_end > wl_start:
+                                    if bounds_independent and wl.get("duration_seconds") is None and wl_end > wl_start:
                                         wl["duration_seconds"] = wl_end - wl_start
                                     workloads.append(wl)
                                     wl_progress = wl.get("progress_samples")
@@ -1200,43 +1372,17 @@ class LivePerfGateDriver:
                                         and float(raw_stall) >= 0.0
                                     ):
                                         measured_stalls.append(float(raw_stall))
-
-                                    if mode == "B":
-                                        # Sample Scanner and EC Heal progress DURING active fault and
-                                        # foreground window (strictly before recovery runs).
-                                        cur_st_raw = admin.admin("/rustfs/admin/v5/scanner?view=DETAIL")
-                                        status_after = cur_st_raw
-                                        scanner_window_samples.append(
-                                            _scanner_window_point(
-                                                parse_scanner_status(cur_st_raw),
-                                                sampled_at_secs=wl_end,
-                                                stage="foreground_workload",
-                                                workload_id=str(wl["workload_id"]),
-                                            )
-                                        )
-                                        obs_mid = dict(
-                                            self._fault_controller(
-                                                "observe",
-                                                {
-                                                    **dict(spec),
-                                                    "stage": "foreground_workload",
-                                                    "workload_id": str(wl["workload_id"]),
-                                                },
-                                            )
-                                            or {}
-                                        )
-                                        heal_window_samples.append(
-                                            _heal_window_point(
-                                                obs_mid,
-                                                fault_info,
-                                                sampled_at_secs=wl_end,
-                                                stage="foreground_workload",
-                                                workload_id=str(wl["workload_id"]),
-                                            )
-                                        )
                         except BaseException as exc:  # noqa: BLE001
                             primary_exc = exc
                         finally:
+                            if activity_sampler is not None:
+                                sampler_summary = activity_sampler.stop()
+                                status_before = sampler_summary["status_before"]
+                                status_after = sampler_summary["status_after"]
+                                scanner_window_samples = sampler_summary["scanner_window_samples"]
+                                heal_window_samples = sampler_summary["heal_window_samples"]
+                                if primary_exc is None and sampler_summary["fatal_error"] is not None:
+                                    primary_exc = sampler_summary["fatal_error"]
                             poll_summary = poller.stop() if poller is not None else None
                             if poll_summary is not None:
                                 self.evidence.save(

@@ -375,20 +375,61 @@ def _healthy_chaos_degraded_phases(
             )
             phase["scanner_status_before"] = st_before
             phase["scanner_status_after"] = st_after
-            phase["scanner_window_samples"] = [
-                {
-                    "sampled_at_secs": 0.0,
-                    "stage": "foreground_start",
-                    "objects_scanned": st_before["objects_scanned"],
-                    "active_ops": before_ops,
-                },
-                {
-                    "sampled_at_secs": fg_end,
-                    "stage": "foreground_workload",
-                    "objects_scanned": st_after["objects_scanned"],
-                    "active_ops": after_ops,
-                },
-            ]
+            scan_obj_span = st_after["objects_scanned"] - st_before["objects_scanned"]
+            scan_ops_span = after_ops - before_ops
+            n_wls = max(1, len(wls))
+            scanner_win_pts: list[dict] = []
+            heal_win_pts: list[dict] = []
+            for w_idx, wl in enumerate(wls):
+                ws = float(wl["window_start_secs"])
+                we = float(wl["window_end_secs"])
+                f0 = w_idx / float(n_wls)
+                f1 = (w_idx + 1) / float(n_wls)
+                scanner_win_pts.append(
+                    {
+                        "workload_id": wl["workload_id"],
+                        "sampled_start_secs": ws + 0.1,
+                        "sampled_at_secs": ws + 0.2,
+                        "stage": "foreground_workload",
+                        "objects_scanned": st_before["objects_scanned"] + int(round(scan_obj_span * f0)),
+                        "active_ops": before_ops + int(round(scan_ops_span * f0)),
+                    }
+                )
+                scanner_win_pts.append(
+                    {
+                        "workload_id": wl["workload_id"],
+                        "sampled_start_secs": we - 0.2,
+                        "sampled_at_secs": we - 0.1,
+                        "stage": "foreground_workload",
+                        "objects_scanned": st_before["objects_scanned"] + int(round(scan_obj_span * f1)),
+                        "active_ops": before_ops + int(round(scan_ops_span * f1)),
+                    }
+                )
+                heal_win_pts.append(
+                    {
+                        "workload_id": wl["workload_id"],
+                        "sampled_start_secs": ws + 0.1,
+                        "sampled_at_secs": ws + 0.2,
+                        "stage": "foreground_workload",
+                        "healed_items": 100 + int(round(healed_items_delta * f0)),
+                        "heal_errors": 0,
+                        "degraded_pools": degraded_pools,
+                        "degraded_drives": 1 if degraded_pools > 0 else 0,
+                    }
+                )
+                heal_win_pts.append(
+                    {
+                        "workload_id": wl["workload_id"],
+                        "sampled_start_secs": we - 0.2,
+                        "sampled_at_secs": we - 0.1,
+                        "stage": "foreground_workload",
+                        "healed_items": 100 + int(round(healed_items_delta * f1)),
+                        "heal_errors": heal_errors if w_idx == n_wls - 1 else 0,
+                        "degraded_pools": degraded_pools,
+                        "degraded_drives": 1 if degraded_pools > 0 else 0,
+                    }
+                )
+            phase["scanner_window_samples"] = scanner_win_pts
             per_worker_reqs = (admin_requests // max(1, admin_concurrency)) if admin_requests > 0 else 0
             extra_reqs = (admin_requests % max(1, admin_concurrency)) if admin_requests > 0 else 0
             worker_activity = [
@@ -437,24 +478,7 @@ def _healthy_chaos_degraded_phases(
                 "healed_items_after": 100 + healed_items_delta,
                 "healed_items_delta": healed_items_delta,
                 "heal_errors": heal_errors,
-                "heal_window_samples": [
-                    {
-                        "sampled_at_secs": 0.0,
-                        "stage": "foreground_start",
-                        "healed_items": 100,
-                        "heal_errors": 0,
-                        "degraded_pools": degraded_pools,
-                        "degraded_drives": 1 if degraded_pools > 0 else 0,
-                    },
-                    {
-                        "sampled_at_secs": fg_end,
-                        "stage": "foreground_workload",
-                        "healed_items": 100 + healed_items_delta,
-                        "heal_errors": heal_errors,
-                        "degraded_pools": degraded_pools,
-                        "degraded_drives": 1 if degraded_pools > 0 else 0,
-                    },
-                ],
+                "heal_window_samples": heal_win_pts,
                 "recovery_started_secs": fg_end,
                 "fault_recovered": fault_recovered,
             }
@@ -1469,19 +1493,27 @@ class ChaosDegradedForegroundPerfGateTests(unittest.TestCase):
                 self.assertTrue(any(expected_msg in f for f in res["failures"]), res["failures"])
 
     def test_live_driver_chaos_degraded_foreground_runs_20_way_poller_and_fault_hook(self) -> None:
+        import threading
+        import time as _t
         from scripts.validation_scanner_usage.client import Evidence, ProbeError
 
         clock = {"now": 500.0}
 
         class FakeChaosAdmin:
             def __init__(self) -> None:
+                self._lock = threading.Lock()
                 self.step = 0
                 self.deleted_buckets: list[str] = []
 
             def admin(self, path: str, **_kwargs: object) -> dict:
-                self.step += 1
+                # Simulate realistic 3ms Admin RPC RTT (releasing GIL) so 20-way polling
+                # waves genuinely overlap in flight.
+                _t.sleep(0.003)
+                with self._lock:
+                    self.step += 1
+                    cur_step = self.step
                 if path.endswith("/scanner?view=DETAIL"):
-                    return _scanner_status_fixture(multiplier=self.step)
+                    return _scanner_status_fixture(multiplier=cur_step)
                 return {"usage_snapshot_complete": True}
 
             def s3(self, op: str, *args: object, **_kwargs: object) -> dict:
@@ -1493,11 +1525,9 @@ class ChaosDegradedForegroundPerfGateTests(unittest.TestCase):
                 return {}
 
         def fake_warp(method: str, **_kwargs: object) -> dict:
-            import time as _t
-
             t0 = clock["now"]
             clock["now"] += 1.0
-            _t.sleep(0.035)
+            _t.sleep(0.05)
             clock["now"] += 1.0
             t1 = clock["now"]
             dur = t1 - t0
@@ -1521,15 +1551,19 @@ class ChaosDegradedForegroundPerfGateTests(unittest.TestCase):
 
         fault_events: list[str] = []
         live_healed = {"items": 10}
+        fault_lock = threading.Lock()
 
         def fake_fault_ctrl(action: str, _spec: dict) -> dict:
-            fault_events.append(action)
-            if action == "inject":
-                return {"fault_injected": True, "degraded_pools": 1, "degraded_drives": 1}
+            with fault_lock:
+                fault_events.append(action)
+                if action == "inject":
+                    return {"fault_injected": True, "degraded_pools": 1, "degraded_drives": 1}
+                if action == "observe":
+                    live_healed["items"] += 3
+                    cur_healed = live_healed["items"]
             if action == "observe":
-                live_healed["items"] += 3
                 return {
-                    "healed_items": live_healed["items"],
+                    "healed_items": cur_healed,
                     "heal_errors": 0,
                     "degraded_pools": 1,
                     "degraded_drives": 1,
@@ -1569,8 +1603,9 @@ class ChaosDegradedForegroundPerfGateTests(unittest.TestCase):
             )
             obs = driver.run_case("perf.chaos-degraded-foreground-abba")
             self.assertEqual(obs["cleanup"]["status"], "PASS")
-            expected_phase_events = ["inject", "observe", "observe", "observe", "observe", "observe", "recover"]
-            self.assertEqual(fault_events, expected_phase_events * 2)
+            self.assertEqual(fault_events.count("inject"), 2)
+            self.assertEqual(fault_events.count("recover"), 2)
+            self.assertGreaterEqual(fault_events.count("observe"), 8)
             ev = evaluate_chaos_degraded_foreground_abba(obs["phases"])
             self.assertTrue(ev["passed"], ev["failures"])
             self.assertEqual(ev["chaos_anti_vacuity"]["admin_poll_min_concurrency"], 20)
@@ -1708,7 +1743,12 @@ class ChaosDegradedForegroundPerfGateTests(unittest.TestCase):
                 return {"fault_injected": True, "degraded_pools": 1, "degraded_drives": 1}
             if action == "observe":
                 heal_seq["items"] += 2
-                return {"healed_items": heal_seq["items"], "heal_errors": 0}
+                return {
+                    "healed_items": heal_seq["items"],
+                    "heal_errors": 0,
+                    "degraded_pools": 1,
+                    "degraded_drives": 1,
+                }
             return {"fault_recovered": True}
 
         with tempfile.TemporaryDirectory() as tmp:
@@ -2302,7 +2342,12 @@ class ChaosDegradedForegroundPerfGateTests(unittest.TestCase):
             if action == "inject":
                 return {"fault_injected": True, "degraded_pools": 1, "degraded_drives": 1}
             if action == "observe":
-                return {"healed_items": len(fault_events), "heal_errors": 0}
+                return {
+                    "healed_items": len(fault_events),
+                    "heal_errors": 0,
+                    "degraded_pools": 1,
+                    "degraded_drives": 1,
+                }
             return {"fault_recovered": True}
 
         def _fast_warp(method: str, **kwargs: object) -> dict:
@@ -2646,7 +2691,7 @@ class ChaosDegradedForegroundPerfGateTests(unittest.TestCase):
                 if action == "inject":
                     return {"fault_injected": True, "degraded_pools": 1, "degraded_drives": 1}
                 if action == "observe":
-                    return {"healed_items": 10, "heal_errors": 0}
+                    return {"healed_items": 10, "heal_errors": 0, "degraded_pools": 1, "degraded_drives": 1}
                 return {"fault_recovered": False}
 
             def _exec_unrecovered(_cid: str, ev: Evidence) -> dict:
@@ -2743,8 +2788,11 @@ class ChaosDegradedForegroundPerfGateTests(unittest.TestCase):
                 object_size="4KiB",
                 warp_bin=str(fake_raw_warp),
             )
-            # Sample timestamp span is 0.11s (1.00s..1.11s), NOT >= 0.25s subprocess sleep!
-            self.assertAlmostEqual(raw_only_out["duration_seconds"], 0.11, places=3)
+            # Sample timestamp span is 0.11s (1.00s..1.11s), NOT >= 0.25s subprocess sleep,
+            # and without independent benchmark bounds duration_seconds stays None!
+            self.assertIsNone(raw_only_out["duration_seconds"])
+            self.assertFalse(raw_only_out["benchmark_bounds_independent"])
+            self.assertAlmostEqual(raw_only_out["sample_span_seconds"], 0.11, places=3)
             self.assertLess(raw_only_out["max_stall_secs"], 0.06)
 
         # [15] HEAD normalizes to STAT in both parse_warp_text_report and parse_warp_summary_json
@@ -2780,6 +2828,183 @@ class ChaosDegradedForegroundPerfGateTests(unittest.TestCase):
         self.assertAlmostEqual(parsed_head_json["ops_per_sec"], 4321.0)
         self.assertEqual(parsed_head_json["sample_count"], 43210)
         self.assertEqual(parsed_head_json["throughput_mib_s"], 0.0)
+
+    def test_review_6587159242_per_workload_20way_peak_degraded_samples_gap_exclusion_and_bounds(self) -> None:
+        import time as _t
+        from scripts.validation_scanner_usage.client import Evidence, ProbeError
+
+        # 1. [5119874081] Workload with < 20 active_workers or < 20 peak_in_flight fails closed even when
+        # phase-wide worker_activity has 20 workers!
+        serial_poll_phases = _healthy_chaos_degraded_phases()
+        first_wl_id = serial_poll_phases[1]["workloads"][0]["workload_id"]
+        serial_poll_phases[1]["admin_polling"]["workload_overlap"][first_wl_id]["peak_in_flight"] = 1
+        res_serial_poll = evaluate_chaos_degraded_foreground_abba(serial_poll_phases)
+        self.assertFalse(res_serial_poll["passed"])
+        self.assertTrue(any("peak_in_flight 1 < required 20" in f for f in res_serial_poll["failures"]))
+
+        one_worker_wl = _healthy_chaos_degraded_phases()
+        one_worker_wl[1]["admin_polling"]["workload_overlap"][first_wl_id]["active_workers"] = 1
+        res_one_wl = evaluate_chaos_degraded_foreground_abba(one_worker_wl)
+        self.assertFalse(res_one_wl["passed"])
+        self.assertTrue(any("had only 1 active Admin poller" in f for f in res_one_wl["failures"]))
+
+        # 2. [5119874106] In-window heal samples reporting 0 degraded pools and 0 degraded drives fail closed
+        # even if injection-time ec_heal_fault reported degraded_pools=1!
+        healthy_fg_samples = _healthy_chaos_degraded_phases()
+        for h_pt in healthy_fg_samples[1]["ec_heal_fault"]["heal_window_samples"]:
+            h_pt["degraded_pools"] = 0
+            h_pt["degraded_drives"] = 0
+        res_healthy_fg = evaluate_chaos_degraded_foreground_abba(healthy_fg_samples)
+        self.assertFalse(res_healthy_fg["passed"])
+        self.assertTrue(
+            any("neither degraded_pools nor degraded_drives > 0" in f for f in res_healthy_fg["failures"]),
+            res_healthy_fg["failures"],
+        )
+
+        # 3. [5119874135] Live driver rejects observe callback omitting heal_errors (never fabricates 0)
+        # and rolls back the injected fault cleanly.
+        with tempfile.TemporaryDirectory() as tmp:
+            troot = Path(tmp)
+            missing_err_events: list[str] = []
+
+            class _SlowAdmin:
+                def __init__(self) -> None:
+                    self.step = 0
+
+                def admin(self, path: str, **_kwargs: object) -> dict:
+                    self.step += 1
+                    if path.endswith("/scanner?view=DETAIL"):
+                        return _scanner_status_fixture(multiplier=self.step)
+                    return {"usage_snapshot_complete": True}
+
+                def s3(self, op: str, *_args: object, **_kwargs: object) -> dict:
+                    if op == "list-object-versions":
+                        return {"Versions": [], "DeleteMarkers": []}
+                    return {}
+
+            def _missing_heal_err_ctrl(action: str, _spec: dict) -> dict:
+                missing_err_events.append(action)
+                if action == "inject":
+                    return {"fault_injected": True, "degraded_pools": 1, "degraded_drives": 1}
+                if action == "observe":
+                    # Omitted heal_errors!
+                    return {"healed_items": 12, "degraded_pools": 1, "degraded_drives": 1}
+                return {"fault_recovered": True}
+
+            def _sleep_warp(method: str, **_kwargs: object) -> dict:
+                _t.sleep(0.025)
+                return {
+                    "method": method,
+                    "object_size": "4KiB",
+                    "sample_count": 100,
+                    "duration_seconds": 2.0,
+                    "observed_window_start_secs": 0.0,
+                    "observed_window_end_secs": 2.0,
+                    "observed_span_secs": 2.0,
+                    "max_stall_secs": 0.1,
+                    "throughput_mib_s": 0.0 if method in {"head", "list"} else 100.0,
+                    "ops_per_sec": 20000.0,
+                    "error_count": 0,
+                    "error_rate": 0.0,
+                    "http_503_count": 0,
+                    "latency_ms": {"p50": 1.0, "p90": 2.0, "p95": 2.5, "p99": 3.0, "p999": 4.0},
+                }
+
+            drv_missing_err = LivePerfGateDriver(
+                hosts=["127.0.0.1:9000"],
+                nodes=["vm000"],
+                workload_profile="smoke",
+                ssh_user="azureuser",
+                evidence=Evidence(troot / "ev-missing-heal-err"),
+                admin_client=_SlowAdmin(),
+                mode_switcher=lambda _e: None,
+                warp_executor=_sleep_warp,
+                collector_factory=lambda p: TelemetryCollector(["vm000"], p, interval_seconds=60.0, node_fetcher=lambda _n: {}),
+                sleep_fn=lambda _s: None,
+                readiness_waiter=lambda: None,
+                fault_controller=_missing_heal_err_ctrl,
+            )
+            with self.assertRaises(ProbeError) as ctx:
+                drv_missing_err.run_case("perf.chaos-degraded-foreground-abba")
+            self.assertIn("heal_errors", str(ctx.exception))
+            self.assertEqual(missing_err_events[-1], "recover")
+
+        # 4. [5119874146 & 5119677015] Inter-workload gap exclusion: Scanner/Heal progress occurring ONLY in
+        # an inter-workload gap [6.0s..10.0s] between workload #0 [0..6s] and workload #1 [10..16s] must fail closed!
+        gap_only_phases = _healthy_chaos_degraded_phases()
+        b_phase = gap_only_phases[1]
+        for idx, wl in enumerate(b_phase["workloads"]):
+            ws = float(idx * 10)  # [0..6], [10..16], [20..26], [30..36] (4s gaps between workloads!)
+            we = ws + 6.0
+            wl["window_start_secs"] = ws
+            wl["window_end_secs"] = we
+            wl["observed_window_start_secs"] = ws
+            wl["observed_window_end_secs"] = we
+            b_phase["admin_polling"]["workload_overlap"][wl["workload_id"]]["window_start_secs"] = ws
+            b_phase["admin_polling"]["workload_overlap"][wl["workload_id"]]["window_end_secs"] = we
+        b_phase["progress_samples"] = []
+        b_phase["ec_heal_fault"]["recovery_started_secs"] = 40.0
+        # Inside each workload window [0..6] and [10..16], heal & scanner counters stay flat;
+        # jump happens ONLY during the inter-workload gap at t=8.0s!
+        b_phase["scanner_window_samples"] = [
+            {"sampled_at_secs": 1.0, "objects_scanned": 600, "active_ops": 300},
+            {"sampled_at_secs": 5.0, "objects_scanned": 600, "active_ops": 300},
+            {"sampled_at_secs": 8.0, "objects_scanned": 1200, "active_ops": 600},
+            {"sampled_at_secs": 11.0, "objects_scanned": 1200, "active_ops": 600},
+            {"sampled_at_secs": 15.0, "objects_scanned": 1200, "active_ops": 600},
+        ]
+        b_phase["ec_heal_fault"]["heal_window_samples"] = [
+            {"sampled_at_secs": 1.0, "healed_items": 10, "heal_errors": 0, "degraded_pools": 1, "degraded_drives": 1},
+            {"sampled_at_secs": 5.0, "healed_items": 10, "heal_errors": 0, "degraded_pools": 1, "degraded_drives": 1},
+            {"sampled_at_secs": 8.0, "healed_items": 50, "heal_errors": 0, "degraded_pools": 1, "degraded_drives": 1},
+            {"sampled_at_secs": 11.0, "healed_items": 50, "heal_errors": 0, "degraded_pools": 1, "degraded_drives": 1},
+            {"sampled_at_secs": 15.0, "healed_items": 50, "heal_errors": 0, "degraded_pools": 1, "degraded_drives": 1},
+        ]
+        res_gap_only = evaluate_chaos_degraded_foreground_abba(gap_only_phases)
+        self.assertFalse(res_gap_only["passed"])
+        self.assertTrue(any("Scanner did not advance within active foreground" in f for f in res_gap_only["failures"]))
+        self.assertTrue(any("healed 0 items" in f for f in res_gap_only["failures"]))
+
+        # 5. [5119874169] Raw samples without independent benchmark bounds keep inter-sample metrics,
+        # but do NOT grant full-window stall qualification (e.g., 60s run where completions stopped after 1s).
+        one_sec_samples = parse_warp_json_samples(
+            json.dumps(
+                [
+                    {"start_ns": 0, "end_ns": 10_000_000, "bytes": 4096},
+                    {"start_ns": 500_000_000, "end_ns": 510_000_000, "bytes": 4096},
+                    {"start_ns": 990_000_000, "end_ns": 1_000_000_000, "bytes": 4096},
+                ]
+            ),
+            method="put",
+            object_size="4KiB",
+            concurrency=4,
+        )
+        self.assertFalse(one_sec_samples["benchmark_bounds_independent"])
+        self.assertIsNone(one_sec_samples["duration_seconds"])
+        self.assertAlmostEqual(one_sec_samples["max_stall_secs"], 0.5, places=2)
+
+        unbounded_raw_phases = _healthy_chaos_degraded_phases(include_stall_telemetry=True)
+        unbounded_raw_phases[1]["progress_samples"] = [
+            pt for pt in unbounded_raw_phases[1]["progress_samples"] if pt.get("method") != "put"
+        ]
+        put_wl = unbounded_raw_phases[1]["workloads"][0]
+        put_wl["benchmark_bounds_independent"] = False
+        put_wl["duration_seconds"] = None
+        put_wl.pop("window_start_secs", None)
+        put_wl.pop("window_end_secs", None)
+        put_wl["phase_window_start_secs"] = 0.0
+        put_wl["phase_window_end_secs"] = 60.0
+        put_wl["observed_window_start_secs"] = 0.0
+        put_wl["observed_window_end_secs"] = 1.0
+        put_wl["observed_span_secs"] = 1.0
+        put_wl["max_stall_secs"] = 0.5
+        res_unbounded_raw = evaluate_chaos_degraded_foreground_abba(unbounded_raw_phases)
+        self.assertFalse(res_unbounded_raw["passed"])
+        self.assertFalse(res_unbounded_raw["stall_summary"]["stall_telemetry_present"])
+        self.assertTrue(
+            any("lacks independently measured benchmark duration/window bounds" in f for f in res_unbounded_raw["failures"]),
+            res_unbounded_raw["failures"],
+        )
 
 
 if __name__ == "__main__":

@@ -541,8 +541,13 @@ def _summarize_raw_samples(
     ):
         explicit_run_dur = run_end_s - run_start_s
 
+    has_independent_duration = (
+        duration_seconds is not None and math.isfinite(duration_seconds) and duration_seconds > 0
+    )
+    has_independent_benchmark_bounds = bool(has_independent_duration or explicit_run_dur is not None)
+
     effective_run_dur: float | None = None
-    if duration_seconds is not None and math.isfinite(duration_seconds) and duration_seconds > 0:
+    if has_independent_duration and duration_seconds is not None:
         effective_run_dur = float(duration_seconds)
     if explicit_run_dur is not None:
         effective_run_dur = max(effective_run_dur or 0.0, explicit_run_dur)
@@ -580,8 +585,6 @@ def _summarize_raw_samples(
         observed_span_secs = max(0.0, ordered_completions[-1] - ordered_completions[0])
         if aligned_start_s is not None and aligned_end_s is not None:
             observed_span_secs = max(observed_span_secs, max(0.0, aligned_end_s - aligned_start_s))
-        if not same_domain and effective_run_dur is not None:
-            observed_span_secs = max(observed_span_secs, effective_run_dur)
     elif len(completed_ts_s) == 1:
         only_ts = completed_ts_s[0]
         gaps = []
@@ -613,11 +616,17 @@ def _summarize_raw_samples(
     if total_bytes == 0 and method.strip().lower() not in {"list", "head", "stat"}:
         total_bytes = successful_ops * parse_size_bytes(object_size)
 
+    sample_span_s: float | None = None
+    if len(timestamps_s) >= 2 and max(timestamps_s) > min(timestamps_s):
+        sample_span_s = max(timestamps_s) - min(timestamps_s)
+
     summary: dict[str, Any] = {
         "method": method,
         "object_size": object_size,
         "concurrency": concurrency,
-        "duration_seconds": elapsed,
+        "duration_seconds": effective_run_dur if has_independent_benchmark_bounds else None,
+        "sample_span_seconds": sample_span_s,
+        "benchmark_bounds_independent": has_independent_benchmark_bounds,
         "sample_count": total_ops,
         "error_count": errors,
         "http_503_count": status_503,
