@@ -1361,7 +1361,9 @@ seed_golden() {
 
   # UPG-101 plain object.
   make_test_file "${TEST_TMP}/plain.bin" 1048576
-  aws_run s3api put-object --bucket upg-plain --key plain --body "${TEST_TMP}/plain.bin"
+  # A short RFC 2047 filename accepted by both 1.0.x and 1.1.x writers.
+  aws_run s3api put-object --bucket upg-plain --key plain --body "${TEST_TMP}/plain.bin" \
+    --metadata '{"filename":"=?UTF-8?B?w7xidW5nLnR4dA==?="}'
   assert_aws_ok || die "seed: plain put"
 
   # UPG-102 versioned object: two versions + delete marker.
@@ -1564,8 +1566,18 @@ run_test() {
 }
 
 verify_plain() {
-  aws_run s3api get-object --bucket upg-plain --key plain "${TEST_TMP}/plain-dl.bin"
-  assert_aws_ok || return 1
+  local operation
+  for operation in head-object get-object; do
+    if [ "${operation}" = get-object ]; then
+      aws_run s3api get-object --bucket upg-plain --key plain "${TEST_TMP}/plain-dl.bin"
+    else
+      aws_run s3api head-object --bucket upg-plain --key plain
+    fi
+    assert_aws_ok || return 1
+    # A second encoding still returns HTTP 200 and the original object bytes.
+    jq -e '.Metadata.filename == "=?UTF-8?B?w7xidW5nLnR4dA==?="' <<<"${AWS_OUT}" >/dev/null \
+      || { echo "plain object metadata mismatch after upgrade (${operation})"; return 1; }
+  done
   cmp -s "${TEST_TMP}/plain-dl.bin" "${TEST_TMP}/plain.bin" || { echo "plain object mismatch after upgrade"; return 1; }
 }
 

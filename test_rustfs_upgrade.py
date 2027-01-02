@@ -95,6 +95,35 @@ class UpgradeTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "duplicate"):
             evidence.seed_record(manifest, "original", body)
 
+    def test_plain_upgrade_detects_missing_or_double_encoded_metadata_on_both_reads(self):
+        script = function("verify_plain") + r"""
+set -eu
+calls=""
+aws_run() {
+  calls="${calls} $2"
+  AWS_OUT='{"Metadata":{"filename":"=?UTF-8?B?w7xidW5nLnR4dA==?="}}'
+  if [ "$2" = "$BROKEN" ]; then
+    AWS_OUT="$INVALID"
+  fi
+  if [ "$2" = get-object ]; then
+    cp "$TEST_TMP/plain.bin" "$TEST_TMP/plain-dl.bin"
+  fi
+}
+assert_aws_ok() { return 0; }
+verify_plain
+echo "$calls"
+"""
+        (self.directory / "plain.bin").write_bytes(b"original body")
+        good = self.bash(script, TEST_TMP=str(self.directory), BROKEN="", INVALID="")
+        self.assertEqual(good.returncode, 0, good.stderr)
+        self.assertCountEqual(good.stdout.split(), ["head-object", "get-object"])
+        for op in ("head-object", "get-object"):
+            for value in ({}, {"filename": "=?UTF-8?B?PT9VVEYtOD9CP3c3eGlkVzVuTG5SNGRBPT0/PQ==?="}):
+                with self.subTest(op=op, metadata=value):
+                    result = self.bash(script, TEST_TMP=str(self.directory), BROKEN=op, INVALID=json.dumps({"Metadata": value}))
+                    self.assertNotEqual(result.returncode, 0)
+                    self.assertIn("metadata mismatch", result.stdout)
+
     def test_large_seed_is_bounded_and_does_not_call_warp_or_delete(self):
         body = "set -Eeuo pipefail\n" + function("seed_warp_bucket") + r'''
 log() { :; }
