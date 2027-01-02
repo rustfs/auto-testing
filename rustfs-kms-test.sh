@@ -966,17 +966,20 @@ kms_create_cluster_default_key() {
 kms_control_refused() {
   # usage: kms_control_refused METHOD RESOURCE REQUEST_BODY
   # A deployment with more than one node does not offer the KMS controls that
-  # act on a single node. Succeeds only when the server does not advertise
-  # METHOD, refuses the call, and keeps KMS running. An advertised method is
-  # not called, so the caller goes on with its usual checks.
+  # act on a single node. Returns:
+  #   0  the server does not advertise METHOD, refused the call, and kept KMS
+  #      running
+  #   3  METHOD is advertised. It was not called, and the caller goes on with
+  #      its usual checks.
+  #   1  anything else, which fails the case
   local method="$1" resource="$2" request="$3" body code waited=0
   # The list is empty while a peer cannot be reached, for example just after a
   # restart. That says nothing about the method.
-  until body="$(admin_api GET apiCapabilities)"; [ "$(admin_api_code)" = "200" ] && jq -e '.methods | length > 0' <<< "${body}" >/dev/null; do
+  until body="$(admin_api GET apiCapabilities)"; [ "$(admin_api_code)" = "200" ] && jq -e '.methods | type == "array" and length > 0' <<< "${body}" >/dev/null; do
     [ "${waited}" -lt 60 ] || { echo "no advertised methods after ${waited}s: HTTP $(admin_api_code): ${body}"; return 1; }
     sleep 3; waited=$((waited+3))
   done
-  jq -e --arg method "${method}" '.methods | index($method) == null' <<< "${body}" >/dev/null || return 1
+  if jq -e --arg method "${method}" '.methods | index($method) != null' <<< "${body}" >/dev/null; then return 3; fi
   body="$(admin_api POST "${resource}" "" "${request}")"; code="$(admin_api_code)"
   [ "${code}" = "412" ] && jq -e '.error.status == "FAILED_PRECONDITION"' <<< "${body}" >/dev/null || {
     echo "${method} is not advertised, yet ${resource} -> HTTP ${code}: ${body}"; return 1; }
@@ -1002,7 +1005,10 @@ kms_apply_configuration() {
 }
 
 test_kms102() {
-  kms_control_refused ConfigureKms kms:configure "$(kms_backend_configure_body)" && return 2
+  local request offered=0
+  request="$(kms_backend_configure_body)" || { echo "could not build the configure request"; return 1; }
+  kms_control_refused ConfigureKms kms:configure "${request}" || offered=$?
+  case "${offered}" in 0) return 2 ;; 3) ;; *) return 1 ;; esac
   # stop first (ignored if already stopped) so configure -> start is observable
   rc_run admin kms stop local --yes || true
   local body code
@@ -1738,9 +1744,12 @@ CHECK_CONFIG
 }
 
 test_kms108() {
-  local body code node="${NODES[0]}"
+  local body code node="${NODES[0]}" request offered=0
+  request="$(kms_backend_configure_body)" || { echo "could not build the configure request"; return 1; }
+  kms_control_refused ConfigureKms kms:configure "${request}" || offered=$?
+  case "${offered}" in 0|3) ;; *) return 1 ;; esac
   # Without a configuration API, KMS has to come back from the environment.
-  if ! kms_control_refused ConfigureKms kms:configure "$(kms_backend_configure_body)"; then
+  if [ "${offered}" -eq 3 ]; then
     rc_run admin kms stop local --yes || true
     kms_configure_backend configure || return 1
     body="$(admin_api POST kms:start "")"; code="$(admin_api_code)"
@@ -1796,10 +1805,11 @@ test_kms109() {
   [ "${code}" = "200" ] || { echo "status lost after rejected configure: HTTP ${code}"; return 1; }
   printf '%s' "${body}" | grep -qiE 'running|ready|ok|healthy' || { echo "service not running after rejected configure: ${body}"; return 1; }
   # Retry the same revisioned V5 stop and verify the original receipt.
-  local stop_request first
+  local stop_request first offered=0
   body="$(admin_api GET kms)"
   stop_request="$(jq -ce --arg id "$(python3 -c 'import uuid; print(uuid.uuid4())')" '{etag,requestId:$id}' <<< "${body}")" || return 1
-  kms_control_refused StopKms kms:stop "${stop_request}" && return 0
+  kms_control_refused StopKms kms:stop "${stop_request}" || offered=$?
+  case "${offered}" in 0) return 0 ;; 3) ;; *) return 1 ;; esac
   first="$(admin_api POST kms:stop "" "${stop_request}")"
   [ "$(admin_api_code)" = 200 ] && jq -e '.state == "CONFIGURED"' <<< "${first}" >/dev/null || return 1
   body="$(admin_api POST kms:stop "" "${stop_request}")"
@@ -2712,8 +2722,10 @@ test_kms503() {
     echo "note: login tokens exist on the Vault backend only"
     return 2
   fi
-  kms_control_refused ConfigureKms kms:configure "$(kms_backend_configure_body)" && return 2
-  local bucket="kms503-${RANDOM}-$$" rc=0 key
+  local bucket="kms503-${RANDOM}-$$" rc=0 key request offered=0
+  request="$(kms_backend_configure_body)" || { echo "could not build the configure request"; return 1; }
+  kms_control_refused ConfigureKms kms:configure "${request}" || offered=$?
+  case "${offered}" in 0) return 2 ;; 3) ;; *) return 1 ;; esac
   new_bucket "${bucket}" || return 1
   kms503_run "${bucket}" || rc=1
   # Later cases rely on the configuration the environment setup deployed.
