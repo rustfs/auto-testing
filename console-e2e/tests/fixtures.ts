@@ -15,36 +15,37 @@ export const test = base.extend<ConsoleFixtures>({
   },
 });
 
-export const bucketServerTest = test.extend({
+const bucketServerTest = test.extend({
   baseURL: async ({ baseURL }, use) => {
     await use(process.env.BUCKET_CONSOLE_URL || baseURL);
   },
 });
 
+export const accountInfoTest = bucketServerTest.extend({
+  baseURL: async ({ baseURL }, use) => {
+    await use(process.env.ACCOUNT_INFO_CONSOLE_URL || baseURL);
+  },
+});
+
 export const bucketTest = bucketServerTest.extend({
   page: async ({ page, baseURL }, use) => {
-    // Serve the exported Console on the same origin as RustFS. Login, permissions,
-    // Admin and S3 requests still go to the disposable server.
+    // Serve the current export on the real management origin. Keep session and API requests live.
     const dist = process.env.BUCKET_CONSOLE_DIST;
     if (dist) {
       const root = fs.realpathSync(dist);
       if (!baseURL) throw new Error("A Console base URL is required for the static export");
-      const { origin, hostname } = new URL(baseURL);
-      // Chromium treats a fulfilled HTML document as a public network origin.
-      // Allow only this local Console to reach the loopback STS and S3 listener.
-      if (hostname === "127.0.0.1") {
-        await page.context().grantPermissions(["local-network-access"], { origin });
-      }
+      const { origin } = new URL(baseURL);
       const prefix = consolePath("");
       await page.route(
         (url) => url.origin === origin && url.pathname.startsWith(prefix) && url.pathname !== consolePath("version"),
         async (route) => {
-          if (route.request().method() !== "GET") return route.fallback();
+          if (!["GET", "HEAD"].includes(route.request().method())) return route.fallback();
           const name = new URL(route.request().url()).pathname.slice(prefix.length);
           const asset = path.join(root, name, !name || name.endsWith("/") ? "index.html" : "");
           if (!fs.existsSync(asset)) return route.fulfill({ status: 404 });
           const file = fs.realpathSync(asset);
           if (!file.startsWith(root + path.sep) || !fs.statSync(file).isFile()) return route.fulfill({ status: 404 });
+          if (route.request().method() === "HEAD") return route.fulfill({ status: 200 });
           await route.fulfill({ path: file });
         },
       );
