@@ -1817,23 +1817,30 @@ def evaluate_chaos_degraded_foreground_abba(
                 throughput_failures.append(f"{ctx}: HTTP 503 observed during foreground workload")
 
             wl_win_start, wl_win_end, wl_dur = _extract_workload_window(wl, ctx, latency_stall_failures)
-            raw_ph_ws = wl.get("phase_window_start_secs", wl_win_start)
-            raw_ph_we = wl.get("phase_window_end_secs", wl_win_end)
             wl_ident = str(wl.get("workload_id") or "").strip() or key
-            if raw_ph_ws is not None and raw_ph_we is not None:
-                ph_ws = _finite_float(raw_ph_ws, f"{ctx} phase_window_start_secs", chaos_failures)
-                ph_we = _finite_float(raw_ph_we, f"{ctx} phase_window_end_secs", chaos_failures)
-                if ph_ws is not None and ph_we is not None and ph_we > ph_ws:
-                    phase_fg_windows.append((wl_ident, ph_ws, ph_we))
+            if wl.get("chaos_overlap_bounds_aligned") is False or wl.get("benchmark_bounds_independent") is False:
+                if mode == "B":
+                    chaos_failures.append(
+                        f"{ctx}: missing phase-aligned independently measured Warp benchmark bounds "
+                        "required to verify concurrent chaos overlap (wrapper setup/teardown bounds rejected)"
+                    )
+            else:
+                raw_ph_ws = wl.get("benchmark_phase_start_secs", wl_win_start)
+                raw_ph_we = wl.get("benchmark_phase_end_secs", wl_win_end)
+                if raw_ph_ws is not None and raw_ph_we is not None:
+                    ph_ws = _finite_float(raw_ph_ws, f"{ctx} benchmark_phase_start_secs", chaos_failures)
+                    ph_we = _finite_float(raw_ph_we, f"{ctx} benchmark_phase_end_secs", chaos_failures)
+                    if ph_ws is not None and ph_we is not None and ph_we > ph_ws:
+                        phase_fg_windows.append((wl_ident, ph_ws, ph_we))
+                    elif mode == "B":
+                        chaos_failures.append(
+                            f"{ctx}: invalid benchmark_phase window bounds ({raw_ph_ws!r}..{raw_ph_we!r}) for chaos overlap proof"
+                        )
                 elif mode == "B":
                     chaos_failures.append(
-                        f"{ctx}: invalid phase window bounds ({raw_ph_ws!r}..{raw_ph_we!r}) for chaos overlap proof"
+                        f"{ctx}: missing benchmark_phase_start_secs/benchmark_phase_end_secs (or phase-aligned "
+                        "window_start_secs/window_end_secs) required to verify concurrent chaos overlap"
                     )
-            elif mode == "B":
-                chaos_failures.append(
-                    f"{ctx}: missing phase_window_start_secs/phase_window_end_secs (or window_start_secs/window_end_secs) "
-                    "required to verify concurrent chaos overlap"
-                )
 
             source_fmt = str(wl.get("source_format") or "").strip().lower()
             is_summary_only = source_fmt in _SUMMARY_ONLY_SOURCE_FORMATS
@@ -2093,6 +2100,10 @@ def evaluate_chaos_degraded_foreground_abba(
                         chaos_failures.extend(b_fails)
                         scanner_disk_checks.extend(b_rows)
 
+            scan_adv_intervals_by_wl: dict[str, list[tuple[float, float]]] = {
+                wid: [] for wid, _, _ in phase_fg_windows
+            }
+            known_wids = {wid for wid, _, _ in phase_fg_windows}
             raw_scan_win = phase.get("scanner_window_samples")
             if not isinstance(raw_scan_win, list) or len(raw_scan_win) < 2:
                 chaos_failures.append(
@@ -2100,7 +2111,7 @@ def evaluate_chaos_degraded_foreground_abba(
                     "proving Scanner activity during foreground I/O"
                 )
             elif phase_fg_windows:
-                scan_by_wl: dict[str, list[tuple[float, int, int]]] = {wid: [] for wid, _, _ in phase_fg_windows}
+                scan_by_wl: dict[str, list[tuple[float, float, int, int]]] = {wid: [] for wid, _, _ in phase_fg_windows}
                 prev_scan_ts: float | None = None
                 for s_idx, s_pt in enumerate(raw_scan_win):
                     if not isinstance(s_pt, Mapping):
@@ -2147,31 +2158,44 @@ def evaluate_chaos_degraded_foreground_abba(
                         continue
                     if recovery_started_secs is not None and s_end - 1e-6 > recovery_started_secs:
                         continue
-                    # Match strictly against individual active workload windows (excluding inter-workload gaps).
+                    # Preserve workload identity binding and match strictly within measured benchmark windows.
                     tagged_wid = str(s_pt.get("workload_id") or "").strip()
+                    if tagged_wid and tagged_wid not in known_wids:
+                        chaos_failures.append(
+                            f"{phase_ctx} scanner_window_samples[{s_idx}]: unknown workload_id {tagged_wid!r}"
+                        )
+                        continue
                     for wid, ws, we in phase_fg_windows:
                         if tagged_wid and tagged_wid != wid:
                             continue
                         if ws - 1e-6 <= s_start and s_end <= we + 1e-6:
-                            scan_by_wl[wid].append((s_end, int(s_objs), int(s_ops)))
+                            scan_by_wl[wid].append((s_start, s_end, int(s_objs), int(s_ops)))
                             break
-                qualifying_scan_wls = [pts for pts in scan_by_wl.values() if len(pts) >= 2]
-                if not qualifying_scan_wls:
-                    chaos_failures.append(
-                        f"{phase_ctx}: vacuous-chaos: no foreground workload window contained >= 2 active "
-                        "in-window scanner_window_samples (inter-workload gaps excluded)"
-                    )
-                else:
-                    in_win_obj_delta = sum(max(0, pts[-1][1] - pts[0][1]) for pts in qualifying_scan_wls)
-                    in_win_ops_delta = sum(max(0, pts[-1][2] - pts[0][2]) for pts in qualifying_scan_wls)
-                    if in_win_obj_delta <= 0 or in_win_ops_delta <= 0:
+                phase_scan_obj_delta = 0
+                phase_scan_ops_delta = 0
+                for wid, _ws, _we in phase_fg_windows:
+                    pts = scan_by_wl[wid]
+                    if len(pts) < 2:
                         chaos_failures.append(
-                            f"{phase_ctx}: vacuous-chaos: Scanner did not advance within active foreground I/O "
-                            f"workload windows (objects_delta={in_win_obj_delta}, active_ops_delta={in_win_ops_delta})"
+                            f"{phase_ctx}: vacuous-chaos: foreground workload {wid!r} lacked >= 2 in-benchmark "
+                            "scanner_window_samples (inter-workload and setup/teardown gaps excluded)"
                         )
-                    else:
-                        scanner_objects_delta_total += in_win_obj_delta
-                        scanner_active_ops_total += in_win_ops_delta
+                        continue
+                    wl_obj_d = pts[-1][2] - pts[0][2]
+                    wl_ops_d = pts[-1][3] - pts[0][3]
+                    if wl_obj_d <= 0 or wl_ops_d <= 0:
+                        chaos_failures.append(
+                            f"{phase_ctx}: vacuous-chaos: active Scanner scanned 0 objects or did not advance "
+                            f"within foreground workload {wid!r} (objects_delta={wl_obj_d}, active_ops_delta={wl_ops_d})"
+                        )
+                        continue
+                    phase_scan_obj_delta += wl_obj_d
+                    phase_scan_ops_delta += wl_ops_d
+                    for p_a, p_b in zip(pts, pts[1:]):
+                        if p_b[2] > p_a[2] and p_b[3] > p_a[3]:
+                            scan_adv_intervals_by_wl[wid].append((p_a[0], p_b[1]))
+                scanner_objects_delta_total += phase_scan_obj_delta
+                scanner_active_ops_total += phase_scan_ops_delta
 
             # 2) Concurrent 20-way Admin snapshot polling anti-vacuity (measured during foreground I/O)
             admin_poll = phase.get("admin_polling")
@@ -2402,7 +2426,7 @@ def evaluate_chaos_degraded_foreground_abba(
                         "proving active EC Heal during foreground I/O (pre-recovery)"
                     )
                 elif phase_fg_windows:
-                    heal_by_wl: dict[str, list[tuple[float, int]]] = {wid: [] for wid, _, _ in phase_fg_windows}
+                    heal_by_wl: dict[str, list[tuple[float, float, int]]] = {wid: [] for wid, _, _ in phase_fg_windows}
                     prev_heal_ts: float | None = None
                     prev_healed_items: int | None = None
                     for h_idx, h_pt in enumerate(raw_heal_win):
@@ -2479,9 +2503,14 @@ def evaluate_chaos_degraded_foreground_abba(
                             continue
                         if recovery_started_secs is not None and h_end - 1e-6 > recovery_started_secs:
                             continue
-                        # Match strictly against individual active workload windows (excluding inter-workload gaps),
+                        # Preserve workload identity binding, match strictly within measured benchmark windows,
                         # and require current pool/drive degradation on every foreground heal sample.
                         tagged_wid = str(h_pt.get("workload_id") or "").strip()
+                        if tagged_wid and tagged_wid not in known_wids:
+                            chaos_failures.append(
+                                f"{phase_ctx} ec_heal_fault.heal_window_samples[{h_idx}]: unknown workload_id {tagged_wid!r}"
+                            )
+                            continue
                         for wid, ws, we in phase_fg_windows:
                             if tagged_wid and tagged_wid != wid:
                                 continue
@@ -2492,23 +2521,43 @@ def evaluate_chaos_degraded_foreground_abba(
                                         "foreground heal sample reported neither degraded_pools nor degraded_drives > 0"
                                     )
                                 else:
-                                    heal_by_wl[wid].append((h_end, int(h_items)))
+                                    heal_by_wl[wid].append((h_start, h_end, int(h_items)))
                                 break
-                    qualifying_heal_wls = [pts for pts in heal_by_wl.values() if len(pts) >= 2]
-                    if not qualifying_heal_wls:
-                        chaos_failures.append(
-                            f"{phase_ctx}: vacuous-chaos: no foreground workload window contained >= 2 degraded "
-                            "pre-recovery heal_window_samples (inter-workload gaps excluded)"
-                        )
-                    else:
-                        in_win_heal_delta = sum(max(0, pts[-1][1] - pts[0][1]) for pts in qualifying_heal_wls)
-                        if in_win_heal_delta <= 0:
+                    phase_heal_delta = 0
+                    for wid, _ws, _we in phase_fg_windows:
+                        h_pts = heal_by_wl[wid]
+                        if len(h_pts) < 2:
+                            chaos_failures.append(
+                                f"{phase_ctx}: vacuous-chaos: foreground workload {wid!r} lacked >= 2 degraded "
+                                "in-benchmark heal_window_samples (inter-workload and setup/teardown gaps excluded)"
+                            )
+                            continue
+                        wl_heal_d = h_pts[-1][2] - h_pts[0][2]
+                        if wl_heal_d <= 0:
                             chaos_failures.append(
                                 f"{phase_ctx}: vacuous-chaos: active EC Heal healed 0 items during degraded-pool fault "
-                                "within active foreground I/O workload windows"
+                                f"within foreground workload {wid!r}"
                             )
-                        else:
-                            ec_heal_total_healed_delta += in_win_heal_delta
+                            continue
+                        phase_heal_delta += wl_heal_d
+                        heal_adv_intervals = [
+                            (p_a[0], p_b[1])
+                            for p_a, p_b in zip(h_pts, h_pts[1:])
+                            if p_b[2] > p_a[2]
+                        ]
+                        scan_adv_intervals = scan_adv_intervals_by_wl.get(wid) or []
+                        if scan_adv_intervals:
+                            has_concurrent_overlap = any(
+                                min(s1, h1) > max(s0, h0)
+                                for s0, s1 in scan_adv_intervals
+                                for h0, h1 in heal_adv_intervals
+                            )
+                            if not has_concurrent_overlap:
+                                chaos_failures.append(
+                                    f"{phase_ctx}: vacuous-chaos: advancing Scanner and degraded EC Heal intervals "
+                                    f"did not overlap within foreground workload {wid!r}"
+                                )
+                    ec_heal_total_healed_delta += phase_heal_delta
 
                 if heal_fault.get("fault_recovered") is not True:
                     chaos_failures.append(

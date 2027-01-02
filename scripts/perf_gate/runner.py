@@ -343,10 +343,22 @@ class _ChaosActivitySampler:
         self._wake.set()
         if self._thread is not None:
             self._thread.join(timeout=self._join_timeout_seconds)
+        dangling = self._thread is not None and self._thread.is_alive()
+        tname = self._thread.name if self._thread is not None else "chaos-activity-sampler"
         with self._lock:
             err = self._fatal_error
+            if dangling and err is None:
+                err = ProbeError(
+                    f"_ChaosActivitySampler thread ({tname}) survived {self._join_timeout_seconds:.2f}s "
+                    "stop timeout; aborting before fault recovery completes or another phase starts",
+                    "FAIL",
+                    cleanup_status="FAIL",
+                )
             return {
                 "fatal_error": err,
+                "dangling_thread": dangling,
+                "dangling_thread_name": tname if dangling else None,
+                "stopped_cleanly": not dangling,
                 "status_before": dict(self._first_scanner_raw or {}),
                 "status_after": dict(self._last_scanner_raw or {}),
                 "scanner_window_samples": list(self._scanner_samples),
@@ -402,6 +414,7 @@ class AdminSnapshotPoller:
         self._current_workload_id: str | None = None
         self._worker_stats: list[dict[str, Any]] = []
         self._workload_stats: dict[str, dict[str, Any]] = {}
+        self._poll_events: list[tuple[int, float, float, bool, int]] = []
         self._sampled_polls: list[dict[str, Any]] = []
 
     @property
@@ -430,6 +443,53 @@ class AdminSnapshotPoller:
                 entry["window_end_secs"] = float(end_secs)
             if self._current_workload_id == workload_id:
                 self._current_workload_id = None
+
+    def refine_foreground_window(
+        self,
+        workload_id: str,
+        bench_start_secs: float | None,
+        bench_end_secs: float | None,
+    ) -> None:
+        """Re-scope workload polling overlap strictly to translated measured benchmark bounds."""
+
+        with self._lock:
+            if bench_start_secs is None or bench_end_secs is None or bench_end_secs <= bench_start_secs:
+                self._workload_stats.pop(workload_id, None)
+            else:
+                bs = float(bench_start_secs)
+                be = float(bench_end_secs)
+                reqs = 0
+                errs = 0
+                active_ids: set[int] = set()
+                peak = 0
+                for wid_worker, rs, re_s, ok, obs_inf in self._poll_events:
+                    if rs <= be + 1e-6 and re_s >= bs - 1e-6:
+                        if ok:
+                            reqs += 1
+                            active_ids.add(wid_worker)
+                            peak = max(peak, obs_inf)
+                        else:
+                            errs += 1
+                self._workload_stats[workload_id] = {
+                    "window_start_secs": bs,
+                    "window_end_secs": be,
+                    "requests_completed": reqs,
+                    "error_count": errs,
+                    "active_worker_ids": active_ids,
+                    "peak_in_flight": peak,
+                }
+            # Recompute per-worker foreground_requests_completed across refined benchmark windows.
+            valid_windows = [
+                (w["window_start_secs"], w["window_end_secs"])
+                for w in self._workload_stats.values()
+                if w["window_end_secs"] is not None and w["window_end_secs"] > w["window_start_secs"]
+            ]
+            for row in self._worker_stats:
+                row["foreground_requests_completed"] = 0
+            if valid_windows:
+                for wid_worker, rs, re_s, ok, _inf in self._poll_events:
+                    if ok and any(rs <= we + 1e-6 and re_s >= ws - 1e-6 for ws, we in valid_windows):
+                        self._worker_stats[wid_worker]["foreground_requests_completed"] += 1
 
     def _poll_live_client(self, worker_idx: int, step: int, path: str, opener: Any) -> None:
         client: Client = self._admin
@@ -490,8 +550,12 @@ class AdminSnapshotPoller:
         req_end_secs: float,
         elapsed_s: float,
         active_wl_at_start: str | None,
+        observed_in_flight: int,
         err_msg: str | None,
     ) -> None:
+        self._poll_events.append(
+            (worker_idx, req_start_secs, req_end_secs, err_msg is None, int(observed_in_flight))
+        )
         wrec = self._worker_stats[worker_idx]
         if wrec["first_start_secs"] is None or req_start_secs < wrec["first_start_secs"]:
             wrec["first_start_secs"] = req_start_secs
@@ -584,11 +648,12 @@ class AdminSnapshotPoller:
                 origin = self._time_origin if self._time_origin is not None else t0
                 req_start_secs = max(0.0, t0 - origin)
                 self._in_flight += 1
-                self._peak_in_flight = max(self._peak_in_flight, self._in_flight)
+                obs_in_flight = self._in_flight
+                self._peak_in_flight = max(self._peak_in_flight, obs_in_flight)
                 active_wl_at_start = self._current_workload_id
                 if active_wl_at_start and active_wl_at_start in self._workload_stats:
                     wstat = self._workload_stats[active_wl_at_start]
-                    wstat["peak_in_flight"] = max(wstat["peak_in_flight"], self._in_flight)
+                    wstat["peak_in_flight"] = max(wstat["peak_in_flight"], obs_in_flight)
             err_msg: str | None = None
             try:
                 if is_live_client:
@@ -603,6 +668,7 @@ class AdminSnapshotPoller:
                 with self._lock:
                     origin = self._time_origin if self._time_origin is not None else t0
                     req_end_secs = max(req_start_secs, t1 - origin)
+                    obs_end_in_flight = max(obs_in_flight, self._in_flight)
                     self._in_flight = max(0, self._in_flight - 1)
                     self._record_poll_outcome(
                         worker_idx=worker_idx,
@@ -611,6 +677,7 @@ class AdminSnapshotPoller:
                         req_end_secs=req_end_secs,
                         elapsed_s=elapsed_s,
                         active_wl_at_start=active_wl_at_start,
+                        observed_in_flight=obs_end_in_flight,
                         err_msg=err_msg,
                     )
             step += 1
@@ -637,6 +704,7 @@ class AdminSnapshotPoller:
             self._max_poll_latency_ms = 0.0
             self._max_stall_secs = 0.0
             self._current_workload_id = None
+            self._poll_events = []
             self._sampled_polls = []
             self._workload_stats = {}
             self._worker_stats = [
@@ -1327,26 +1395,109 @@ class LivePerfGateDriver:
                                         if activity_sampler is not None:
                                             activity_sampler.exit_workload(workload_id)
                                     wl.setdefault("workload_id", workload_id)
-                                    wl["phase_window_start_secs"] = wl_start
-                                    wl["phase_window_end_secs"] = wl_end
-                                    # Do not synthesize phase-relative window_* or wall-clock duration_seconds
-                                    # when Warp emitted sample-derived windows without independent benchmark bounds.
+                                    wl["wrapper_phase_start_secs"] = wl_start
+                                    wl["wrapper_phase_end_secs"] = wl_end
+                                    wrapper_dur = max(0.0, wl_end - wl_start)
+                                    # Translate Warp's independently measured benchmark bounds into the phase
+                                    # clock for chaos-overlap checks; never use unaligned wrapper bounds (which
+                                    # include fixture preparation and teardown) as chaos-overlap bounds.
                                     bounds_independent = wl.get("benchmark_bounds_independent") is not False
+                                    bench_phase_s: float | None = None
+                                    bench_phase_e: float | None = None
+                                    raw_bp_s = wl.get("benchmark_phase_start_secs")
+                                    raw_bp_e = wl.get("benchmark_phase_end_secs")
+                                    if (
+                                        bounds_independent
+                                        and isinstance(raw_bp_s, (int, float))
+                                        and isinstance(raw_bp_e, (int, float))
+                                        and not isinstance(raw_bp_s, bool)
+                                        and not isinstance(raw_bp_e, bool)
+                                        and math.isfinite(float(raw_bp_s))
+                                        and math.isfinite(float(raw_bp_e))
+                                        and float(raw_bp_e) > float(raw_bp_s)
+                                    ):
+                                        bench_phase_s = float(raw_bp_s)
+                                        bench_phase_e = float(raw_bp_e)
+                                    elif bounds_independent:
+                                        b_epoch_s = wl.get("benchmark_start_s")
+                                        b_epoch_e = wl.get("benchmark_end_s")
+                                        p_wall_s = wl.get("process_wall_start_s")
+                                        p_wall_e = wl.get("process_wall_end_s")
+                                        b_offset = wl.get("benchmark_offset_secs")
+                                        b_dur = wl.get("duration_seconds")
+                                        if (
+                                            isinstance(b_epoch_s, (int, float))
+                                            and isinstance(b_epoch_e, (int, float))
+                                            and isinstance(p_wall_s, (int, float))
+                                            and isinstance(p_wall_e, (int, float))
+                                            and not any(
+                                                isinstance(x, bool) for x in (b_epoch_s, b_epoch_e, p_wall_s, p_wall_e)
+                                            )
+                                            and float(b_epoch_e) > float(b_epoch_s)
+                                            and float(b_epoch_s) >= float(p_wall_s) - 0.5
+                                            and float(b_epoch_e) <= float(p_wall_e) + 0.5
+                                        ):
+                                            off_s = max(0.0, float(b_epoch_s) - float(p_wall_s))
+                                            span_s = float(b_epoch_e) - float(b_epoch_s)
+                                            cand_s = wl_start + off_s
+                                            cand_e = min(wl_end, cand_s + span_s) if wl_end > cand_s else (cand_s + span_s)
+                                            if cand_e > cand_s:
+                                                bench_phase_s, bench_phase_e = cand_s, cand_e
+                                        elif (
+                                            isinstance(b_offset, (int, float))
+                                            and not isinstance(b_offset, bool)
+                                            and math.isfinite(float(b_offset))
+                                            and float(b_offset) >= 0.0
+                                            and isinstance(b_dur, (int, float))
+                                            and not isinstance(b_dur, bool)
+                                            and math.isfinite(float(b_dur))
+                                            and float(b_dur) > 0.0
+                                        ):
+                                            cand_s = wl_start + float(b_offset)
+                                            cand_e = min(wl_end, cand_s + float(b_dur)) if wl_end > cand_s else (cand_s + float(b_dur))
+                                            if cand_e > cand_s:
+                                                bench_phase_s, bench_phase_e = cand_s, cand_e
+                                        elif (
+                                            isinstance(b_dur, (int, float))
+                                            and not isinstance(b_dur, bool)
+                                            and math.isfinite(float(b_dur))
+                                            and float(b_dur) > 0.0
+                                            and wrapper_dur > 0.0
+                                            and abs(wrapper_dur - float(b_dur)) <= 0.05
+                                        ):
+                                            # Measured benchmark duration accounts for the entire wrapper call
+                                            # (no unaligned setup/teardown gap).
+                                            bench_phase_s, bench_phase_e = wl_start, wl_end
+
+                                    if bench_phase_s is not None and bench_phase_e is not None:
+                                        wl["benchmark_phase_start_secs"] = bench_phase_s
+                                        wl["benchmark_phase_end_secs"] = bench_phase_e
+                                        wl["chaos_overlap_bounds_aligned"] = True
+                                        if poller is not None:
+                                            poller.refine_foreground_window(
+                                                str(wl["workload_id"]),
+                                                bench_phase_s,
+                                                bench_phase_e,
+                                            )
+                                    else:
+                                        wl["chaos_overlap_bounds_aligned"] = False
+                                        if poller is not None:
+                                            poller.refine_foreground_window(str(wl["workload_id"]), None, None)
+
                                     has_own_observed_bounds = (
                                         wl.get("observed_window_start_secs") is not None
                                         or wl.get("observed_window_end_secs") is not None
                                     )
                                     if (
                                         bounds_independent
+                                        and bench_phase_s is not None
+                                        and bench_phase_e is not None
                                         and not has_own_observed_bounds
                                         and wl.get("window_start_secs") is None
                                         and wl.get("window_end_secs") is None
-                                        and wl_end > wl_start
                                     ):
-                                        wl["window_start_secs"] = wl_start
-                                        wl["window_end_secs"] = wl_end
-                                    if bounds_independent and wl.get("duration_seconds") is None and wl_end > wl_start:
-                                        wl["duration_seconds"] = wl_end - wl_start
+                                        wl["window_start_secs"] = bench_phase_s
+                                        wl["window_end_secs"] = bench_phase_e
                                     workloads.append(wl)
                                     wl_progress = wl.get("progress_samples")
                                     if isinstance(wl_progress, list) and wl_progress:
@@ -1411,6 +1562,16 @@ class LivePerfGateDriver:
                                 f"Mode B group={spec['group']} phase={spec['phase']} degraded-pool fault recovery "
                                 f"was not confirmed (fault_recovered={recovery_info.get('fault_recovered')!r}, "
                                 f"error={recovery_error!r}); aborting immediately before subsequent phases{suffix}",
+                                "FAIL",
+                                cleanup_status="FAIL",
+                            )
+                        if sampler_summary is not None and sampler_summary.get("dangling_thread"):
+                            dangling_err = sampler_summary.get("fatal_error")
+                            if isinstance(dangling_err, ProbeError):
+                                raise dangling_err
+                            raise ProbeError(
+                                f"_ChaosActivitySampler left a live thread ({sampler_summary.get('dangling_thread_name')}) "
+                                f"after {self._poller_join_timeout_seconds:.2f}s stop timeout; aborting phase",
                                 "FAIL",
                                 cleanup_status="FAIL",
                             )

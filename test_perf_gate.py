@@ -1526,11 +1526,11 @@ class ChaosDegradedForegroundPerfGateTests(unittest.TestCase):
 
         def fake_warp(method: str, **_kwargs: object) -> dict:
             t0 = clock["now"]
-            clock["now"] += 1.0
-            _t.sleep(0.05)
-            clock["now"] += 1.0
+            for _ in range(5):
+                _t.sleep(0.011)
+                clock["now"] += 0.4
             t1 = clock["now"]
-            dur = t1 - t0
+            dur = round(t1 - t0, 6)
             return {
                 "method": method,
                 "object_size": "4KiB",
@@ -2429,8 +2429,8 @@ class ChaosDegradedForegroundPerfGateTests(unittest.TestCase):
                             if use_duration_only:
                                 wl.pop("window_start_secs", None)
                                 wl.pop("window_end_secs", None)
-                                wl["phase_window_start_secs"] = 0.0
-                                wl["phase_window_end_secs"] = 10.0
+                                wl["benchmark_phase_start_secs"] = 0.0
+                                wl["benchmark_phase_end_secs"] = 10.0
                             else:
                                 wl["window_start_secs"] = 0.0
                                 wl["window_end_secs"] = 10.0
@@ -2962,11 +2962,11 @@ class ChaosDegradedForegroundPerfGateTests(unittest.TestCase):
         ]
         res_gap_only = evaluate_chaos_degraded_foreground_abba(gap_only_phases)
         self.assertFalse(res_gap_only["passed"])
-        self.assertTrue(any("Scanner did not advance within active foreground" in f for f in res_gap_only["failures"]))
+        self.assertTrue(any("did not advance within foreground workload" in f for f in res_gap_only["failures"]))
         self.assertTrue(any("healed 0 items" in f for f in res_gap_only["failures"]))
 
         # 5. [5119874169] Raw samples without independent benchmark bounds keep inter-sample metrics,
-        # but do NOT grant full-window stall qualification (e.g., 60s run where completions stopped after 1s).
+        # omit observed_window_* and observed_span_secs, and do NOT grant full-window stall qualification.
         one_sec_samples = parse_warp_json_samples(
             json.dumps(
                 [
@@ -2981,6 +2981,9 @@ class ChaosDegradedForegroundPerfGateTests(unittest.TestCase):
         )
         self.assertFalse(one_sec_samples["benchmark_bounds_independent"])
         self.assertIsNone(one_sec_samples["duration_seconds"])
+        self.assertNotIn("observed_span_secs", one_sec_samples)
+        self.assertNotIn("observed_window_start_secs", one_sec_samples)
+        self.assertNotIn("observed_window_end_secs", one_sec_samples)
         self.assertAlmostEqual(one_sec_samples["max_stall_secs"], 0.5, places=2)
 
         unbounded_raw_phases = _healthy_chaos_degraded_phases(include_stall_telemetry=True)
@@ -2992,8 +2995,6 @@ class ChaosDegradedForegroundPerfGateTests(unittest.TestCase):
         put_wl["duration_seconds"] = None
         put_wl.pop("window_start_secs", None)
         put_wl.pop("window_end_secs", None)
-        put_wl["phase_window_start_secs"] = 0.0
-        put_wl["phase_window_end_secs"] = 60.0
         put_wl["observed_window_start_secs"] = 0.0
         put_wl["observed_window_end_secs"] = 1.0
         put_wl["observed_span_secs"] = 1.0
@@ -3005,6 +3006,304 @@ class ChaosDegradedForegroundPerfGateTests(unittest.TestCase):
             any("lacks independently measured benchmark duration/window bounds" in f for f in res_unbounded_raw["failures"]),
             res_unbounded_raw["failures"],
         )
+
+    def test_review_6587391543_per_workload_overlap_hung_sampler_benchmark_bounds_and_rates(self) -> None:
+        import threading
+        import time as _t
+        from scripts.validation_scanner_usage.client import Evidence, ProbeError
+
+        # 1. [5120080457] Scanner advancing only during PUT and Heal advancing only during GET
+        # (leaving HEAD/LIST without both, or non-overlapping intervals within PUT) must fail closed!
+        split_activity = _healthy_chaos_degraded_phases()
+        b_ph = split_activity[1]
+        put_wid = b_ph["workloads"][0]["workload_id"]
+        get_wid = b_ph["workloads"][1]["workload_id"]
+        for pt in b_ph["scanner_window_samples"]:
+            if pt.get("workload_id") != put_wid:
+                pt["objects_scanned"] = 900
+                pt["active_ops"] = 450
+        for pt in b_ph["ec_heal_fault"]["heal_window_samples"]:
+            if pt.get("workload_id") != get_wid:
+                pt["healed_items"] = 112
+        res_split = evaluate_chaos_degraded_foreground_abba(split_activity)
+        self.assertFalse(res_split["passed"])
+        self.assertTrue(any(get_wid in f and "Scanner" in f for f in res_split["failures"]), res_split["failures"])
+        self.assertTrue(any(put_wid in f and "healed 0 items" in f for f in res_split["failures"]), res_split["failures"])
+
+        # Non-overlapping advancing Scanner [0.1..2.0] and degraded Heal [3.5..5.9] within the same PUT workload fails closed!
+        disjoint_sub = _healthy_chaos_degraded_phases()
+        b_dis = disjoint_sub[1]
+        b_dis["scanner_window_samples"] = [
+            pt for pt in b_dis["scanner_window_samples"] if pt.get("workload_id") != put_wid
+        ] + [
+            {"workload_id": put_wid, "sampled_start_secs": 0.1, "sampled_at_secs": 0.2, "objects_scanned": 600, "active_ops": 300},
+            {"workload_id": put_wid, "sampled_start_secs": 1.9, "sampled_at_secs": 2.0, "objects_scanned": 750, "active_ops": 375},
+            {"workload_id": put_wid, "sampled_start_secs": 5.8, "sampled_at_secs": 5.9, "objects_scanned": 750, "active_ops": 375},
+        ]
+        b_dis["ec_heal_fault"]["heal_window_samples"] = [
+            pt for pt in b_dis["ec_heal_fault"]["heal_window_samples"] if pt.get("workload_id") != put_wid
+        ] + [
+            {"workload_id": put_wid, "sampled_start_secs": 0.1, "sampled_at_secs": 0.2, "healed_items": 100, "heal_errors": 0, "degraded_pools": 1, "degraded_drives": 1},
+            {"workload_id": put_wid, "sampled_start_secs": 3.4, "sampled_at_secs": 3.5, "healed_items": 100, "heal_errors": 0, "degraded_pools": 1, "degraded_drives": 1},
+            {"workload_id": put_wid, "sampled_start_secs": 5.8, "sampled_at_secs": 5.9, "healed_items": 112, "heal_errors": 0, "degraded_pools": 1, "degraded_drives": 1},
+        ]
+        b_dis["scanner_window_samples"].sort(key=lambda r: r["sampled_at_secs"])
+        b_dis["ec_heal_fault"]["heal_window_samples"].sort(key=lambda r: r["sampled_at_secs"])
+        res_disjoint = evaluate_chaos_degraded_foreground_abba(disjoint_sub)
+        self.assertFalse(res_disjoint["passed"])
+        self.assertTrue(
+            any("advancing Scanner and degraded EC Heal intervals did not overlap" in f for f in res_disjoint["failures"]),
+            res_disjoint["failures"],
+        )
+
+        # 2. [5120080471] Hung _ChaosActivitySampler thread surviving stop() join timeout returns fatal
+        # stop error, shuts down polling, runs recovery, and aborts before advancing phases.
+        obs_entered = threading.Event()
+        obs_release = threading.Event()
+        hung_sampler_events: list[str] = []
+        hung_sampler_buckets: list[str] = []
+
+        class _FastAdmin:
+            def __init__(self) -> None:
+                self.step = 0
+
+            def admin(self, path: str, **_kwargs: object) -> dict:
+                self.step += 1
+                if path.endswith("/scanner?view=DETAIL"):
+                    return _scanner_status_fixture(multiplier=self.step)
+                return {"usage_snapshot_complete": True}
+
+            def s3(self, op: str, *_args: object, **_kwargs: object) -> dict:
+                if op == "list-object-versions":
+                    return {"Versions": [], "DeleteMarkers": []}
+                return {}
+
+        def _hung_observe_ctrl(action: str, _spec: dict) -> dict:
+            hung_sampler_events.append(action)
+            if action == "inject":
+                return {"fault_injected": True, "degraded_pools": 1, "degraded_drives": 1}
+            if action == "observe":
+                obs_entered.set()
+                obs_release.wait(timeout=5.0)
+                return {"healed_items": 10, "heal_errors": 0, "degraded_pools": 1, "degraded_drives": 1}
+            return {"fault_recovered": True}
+
+        def _sampler_wait_warp(method: str, **kwargs: object) -> dict:
+            hung_sampler_buckets.append(str(kwargs.get("bucket", "")))
+            if "perf-chaos-b-" in str(kwargs.get("bucket", "")):
+                obs_entered.wait(timeout=1.0)
+            return {
+                "method": method,
+                "object_size": "4KiB",
+                "sample_count": 50,
+                "duration_seconds": 1.0,
+                "observed_window_start_secs": 0.0,
+                "observed_window_end_secs": 1.0,
+                "observed_span_secs": 1.0,
+                "max_stall_secs": 0.1,
+                "throughput_mib_s": 0.0 if method in {"head", "list"} else 100.0,
+                "ops_per_sec": 20000.0,
+                "error_count": 0,
+                "error_rate": 0.0,
+                "http_503_count": 0,
+                "latency_ms": {"p50": 1.0, "p90": 2.0, "p95": 2.5, "p99": 3.0, "p999": 4.0},
+            }
+
+        try:
+            with tempfile.TemporaryDirectory() as tmp:
+                drv_hung_sampler = LivePerfGateDriver(
+                    hosts=["127.0.0.1:9000"],
+                    nodes=["vm000"],
+                    workload_profile="smoke",
+                    ssh_user="azureuser",
+                    evidence=Evidence(Path(tmp) / "ev-hung-sampler"),
+                    admin_client=_FastAdmin(),
+                    mode_switcher=lambda _e: None,
+                    warp_executor=_sampler_wait_warp,
+                    collector_factory=lambda p: TelemetryCollector(["vm000"], p, interval_seconds=60.0, node_fetcher=lambda _n: {}),
+                    sleep_fn=lambda _s: None,
+                    readiness_waiter=lambda: None,
+                    fault_controller=_hung_observe_ctrl,
+                    poller_join_timeout_seconds=0.05,
+                )
+                with self.assertRaises(ProbeError) as ctx:
+                    drv_hung_sampler.run_case("perf.chaos-degraded-foreground-abba")
+                self.assertEqual(ctx.exception.verdict, "FAIL")
+                self.assertEqual(ctx.exception.cleanup_status, "FAIL")
+                self.assertIn("_ChaosActivitySampler", str(ctx.exception))
+                self.assertEqual(hung_sampler_events[-1], "recover")
+                self.assertFalse(any("p3" in b or "p4" in b for b in hung_sampler_buckets))
+        finally:
+            obs_release.set()
+
+        # 3. [5120080476] Wrapper setup/teardown vs translated measured Warp benchmark bounds:
+        # (a) Unaligned wrapper (wrapper took 12s while measured benchmark duration was 2s without start/end anchor) fails closed.
+        clock_unaligned = {"now": 100.0}
+
+        def _unaligned_wrapper_warp(method: str, **_kwargs: object) -> dict:
+            clock_unaligned["now"] += 12.0  # 10s setup + 2s benchmark, no benchmark_start_s/offset!
+            return {
+                "method": method,
+                "object_size": "4KiB",
+                "sample_count": 100,
+                "duration_seconds": 2.0,
+                "observed_window_start_secs": 0.0,
+                "observed_window_end_secs": 2.0,
+                "observed_span_secs": 2.0,
+                "max_stall_secs": 0.1,
+                "throughput_mib_s": 0.0 if method in {"head", "list"} else 100.0,
+                "ops_per_sec": 20000.0,
+                "error_count": 0,
+                "error_rate": 0.0,
+                "http_503_count": 0,
+                "latency_ms": {"p50": 1.0, "p90": 2.0, "p95": 2.5, "p99": 3.0, "p999": 4.0},
+            }
+
+        with tempfile.TemporaryDirectory() as tmp:
+            drv_unaligned = LivePerfGateDriver(
+                hosts=["127.0.0.1:9000"],
+                nodes=["vm000"],
+                workload_profile="smoke",
+                ssh_user="azureuser",
+                evidence=Evidence(Path(tmp) / "ev-unaligned"),
+                admin_client=_FastAdmin(),
+                mode_switcher=lambda _e: None,
+                warp_executor=_unaligned_wrapper_warp,
+                collector_factory=lambda p: TelemetryCollector(["vm000"], p, interval_seconds=60.0, node_fetcher=lambda _n: {}),
+                clock_fn=lambda: clock_unaligned["now"],
+                sleep_fn=lambda _s: None,
+                readiness_waiter=lambda: None,
+                fault_controller=lambda act, _s: (
+                    {"fault_injected": True, "degraded_pools": 1, "degraded_drives": 1}
+                    if act == "inject"
+                    else (
+                        {"healed_items": 10, "heal_errors": 0, "degraded_pools": 1, "degraded_drives": 1}
+                        if act == "observe"
+                        else {"fault_recovered": True}
+                    )
+                ),
+            )
+            obs_unaligned = drv_unaligned.run_case("perf.chaos-degraded-foreground-abba")
+            ev_unaligned = evaluate_chaos_degraded_foreground_abba(obs_unaligned["phases"])
+            self.assertFalse(ev_unaligned["passed"])
+            self.assertTrue(
+                any("wrapper setup/teardown bounds rejected" in f for f in ev_unaligned["failures"]),
+                ev_unaligned["failures"],
+            )
+
+            # (b) Setup-only Scanner/Heal progress ([0..8s] setup, idle during translated [8..10s] benchmark) fails closed!
+            clock_setup = {"now": 0.0}
+            in_bench_flag = {"active": False}
+            setup_healed = {"n": 10}
+            setup_scan_mult = {"m": 1}
+
+            class _SetupOnlyAdmin:
+                def admin(self, path: str, **_kwargs: object) -> dict:
+                    _t.sleep(0.002)
+                    if path.endswith("/scanner?view=DETAIL"):
+                        if not in_bench_flag["active"]:
+                            setup_scan_mult["m"] += 1
+                        return _scanner_status_fixture(multiplier=setup_scan_mult["m"])
+                    return {"usage_snapshot_complete": True}
+
+                def s3(self, op: str, *_args: object, **_kwargs: object) -> dict:
+                    if op == "list-object-versions":
+                        return {"Versions": [], "DeleteMarkers": []}
+                    return {}
+
+            def _setup_only_fault(action: str, _spec: dict) -> dict:
+                if action == "inject":
+                    return {"fault_injected": True, "degraded_pools": 1, "degraded_drives": 1}
+                if action == "observe":
+                    if not in_bench_flag["active"]:
+                        setup_healed["n"] += 4
+                    return {
+                        "healed_items": setup_healed["n"],
+                        "heal_errors": 0,
+                        "degraded_pools": 1,
+                        "degraded_drives": 1,
+                    }
+                return {"fault_recovered": True}
+
+            def _setup_plus_bench_warp(method: str, **_kwargs: object) -> dict:
+                p_wall_s = 1_800_000_000.0
+                # 8.0s fixture setup where Scanner/Heal advance
+                in_bench_flag["active"] = False
+                for _ in range(3):
+                    _t.sleep(0.008)
+                    clock_setup["now"] += 8.0 / 3.0
+                # 2.0s measured benchmark window where Scanner/Heal are IDLE!
+                in_bench_flag["active"] = True
+                for _ in range(3):
+                    _t.sleep(0.008)
+                    clock_setup["now"] += 2.0 / 3.0
+                in_bench_flag["active"] = False
+                return {
+                    "method": method,
+                    "object_size": "4KiB",
+                    "sample_count": 100,
+                    "duration_seconds": 2.0,
+                    "process_wall_start_s": p_wall_s,
+                    "process_wall_end_s": p_wall_s + 10.0,
+                    "benchmark_start_s": p_wall_s + 8.0,
+                    "benchmark_end_s": p_wall_s + 10.0,
+                    "observed_window_start_secs": p_wall_s + 8.0,
+                    "observed_window_end_secs": p_wall_s + 10.0,
+                    "observed_span_secs": 2.0,
+                    "max_stall_secs": 0.1,
+                    "throughput_mib_s": 0.0 if method in {"head", "list"} else 100.0,
+                    "ops_per_sec": 20000.0,
+                    "error_count": 0,
+                    "error_rate": 0.0,
+                    "http_503_count": 0,
+                    "latency_ms": {"p50": 1.0, "p90": 2.0, "p95": 2.5, "p99": 3.0, "p999": 4.0},
+                }
+
+            drv_setup_only = LivePerfGateDriver(
+                hosts=["127.0.0.1:9000"],
+                nodes=["vm000"],
+                workload_profile="smoke",
+                ssh_user="azureuser",
+                evidence=Evidence(Path(tmp) / "ev-setup-only"),
+                admin_client=_SetupOnlyAdmin(),
+                mode_switcher=lambda _e: None,
+                warp_executor=_setup_plus_bench_warp,
+                collector_factory=lambda p: TelemetryCollector(["vm000"], p, interval_seconds=60.0, node_fetcher=lambda _n: {}),
+                clock_fn=lambda: clock_setup["now"],
+                sleep_fn=lambda _s: None,
+                readiness_waiter=lambda: None,
+                fault_controller=_setup_only_fault,
+            )
+            obs_setup_only = drv_setup_only.run_case("perf.chaos-degraded-foreground-abba")
+            ev_setup_only = evaluate_chaos_degraded_foreground_abba(obs_setup_only["phases"])
+            self.assertFalse(ev_setup_only["passed"])
+            self.assertTrue(
+                any("healed 0 items" in f for f in ev_setup_only["failures"]),
+                ev_setup_only["failures"],
+            )
+            self.assertTrue(
+                any("Scanner" in f and "did not advance" in f for f in ev_setup_only["failures"]),
+                ev_setup_only["failures"],
+            )
+
+        # 4. [5120080490] Explicit run_start_s/run_end_s (without duration_seconds) uses effective_run_dur (60s)
+        # as the throughput & ops/s denominator instead of the 0.1s sample span!
+        two_ops_in_60s = parse_warp_json_samples(
+            json.dumps(
+                [
+                    {"start_ns": 1_000_000_000, "end_ns": 1_010_000_000, "bytes": 1048576, "http_status": 200},
+                    {"start_ns": 1_100_000_000, "end_ns": 1_110_000_000, "bytes": 1048576, "http_status": 200},
+                ]
+            ),
+            method="put",
+            object_size="1MiB",
+            concurrency=4,
+            run_start_s=1.0,
+            run_end_s=61.0,
+        )
+        self.assertAlmostEqual(two_ops_in_60s["duration_seconds"], 60.0, places=3)
+        self.assertAlmostEqual(two_ops_in_60s["ops_per_sec"], 2.0 / 60.0, places=6)
+        self.assertAlmostEqual(two_ops_in_60s["throughput_mib_s"], 2.0 / 60.0, places=6)
 
 
 if __name__ == "__main__":

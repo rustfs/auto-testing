@@ -515,14 +515,6 @@ def _summarize_raw_samples(
     if not latencies:
         raise ValueError("warp sample payload contained no valid latency measurements")
 
-    elapsed = duration_seconds
-    if elapsed is None:
-        if len(timestamps_s) >= 2 and max(timestamps_s) > min(timestamps_s):
-            elapsed = max(timestamps_s) - min(timestamps_s)
-        else:
-            # Fall back to effective active wall duration implied by concurrency.
-            elapsed = max(1e-3, sum(latencies) / 1000.0 / max(1, concurrency))
-
     # Measure real inter-completion stall only when actual per-operation timestamps exist,
     # accounting for measured run boundaries (run_start_s/run_end_s and/or duration_seconds)
     # rather than only the earliest/latest recorded operations.
@@ -551,6 +543,16 @@ def _summarize_raw_samples(
         effective_run_dur = float(duration_seconds)
     if explicit_run_dur is not None:
         effective_run_dur = max(effective_run_dur or 0.0, explicit_run_dur)
+
+    # Whenever independent benchmark bounds exist (duration_seconds or run_start_s/run_end_s),
+    # use effective_run_dur as the throughput denominator so dead heads/tails cannot inflate rates.
+    elapsed = effective_run_dur
+    if elapsed is None:
+        if len(timestamps_s) >= 2 and max(timestamps_s) > min(timestamps_s):
+            elapsed = max(timestamps_s) - min(timestamps_s)
+        else:
+            # Fall back to effective active wall duration implied by concurrency.
+            elapsed = max(1e-3, sum(latencies) / 1000.0 / max(1, concurrency))
 
     aligned_start_s: float | None = min_start_s
     aligned_end_s: float | None = max_end_s
@@ -639,19 +641,23 @@ def _summarize_raw_samples(
     }
     if measured_max_stall_secs is not None:
         summary["max_stall_secs"] = measured_max_stall_secs
-    if observed_span_secs is not None:
-        summary["observed_span_secs"] = observed_span_secs
-    if same_domain and aligned_start_s is not None and aligned_end_s is not None:
-        summary["window_start_secs"] = aligned_start_s
-        summary["window_end_secs"] = aligned_end_s
-        summary["observed_window_start_secs"] = aligned_start_s
-        summary["observed_window_end_secs"] = aligned_end_s
-    elif timestamps_s and measured_max_stall_secs is not None:
-        obs_min = min(timestamps_s)
-        obs_max = max(timestamps_s)
-        if obs_max > obs_min:
-            summary["observed_window_start_secs"] = obs_min
-            summary["observed_window_end_secs"] = obs_max
+    # Emit full-window observed coverage fields ONLY when backed by independently measured
+    # benchmark bounds; sample-only runs retain inter-sample max_stall_secs and sample_span_seconds
+    # without claiming full-window stall coverage.
+    if has_independent_benchmark_bounds:
+        if observed_span_secs is not None:
+            summary["observed_span_secs"] = observed_span_secs
+        if same_domain and aligned_start_s is not None and aligned_end_s is not None:
+            summary["window_start_secs"] = aligned_start_s
+            summary["window_end_secs"] = aligned_end_s
+            summary["observed_window_start_secs"] = aligned_start_s
+            summary["observed_window_end_secs"] = aligned_end_s
+        elif timestamps_s and measured_max_stall_secs is not None:
+            obs_min = min(timestamps_s)
+            obs_max = max(timestamps_s)
+            if obs_max > obs_min:
+                summary["observed_window_start_secs"] = obs_min
+                summary["observed_window_end_secs"] = obs_max
     return summary
 
 
@@ -1280,6 +1286,7 @@ def run_warp_workload(
         warp_bin=warp_bin,
     )
     run_env = dict(os.environ if env is None else env)
+    proc_wall_start_s = time.time()
     completed = subprocess.run(
         cmd,
         capture_output=True,
@@ -1287,6 +1294,7 @@ def run_warp_workload(
         env=run_env,
         timeout=timeout_seconds,
     )
+    proc_wall_end_s = time.time()
     stdout_path.write_text(completed.stdout, encoding="utf-8")
     if completed.returncode != 0:
         raise RuntimeError(
@@ -1355,14 +1363,28 @@ def run_warp_workload(
             bench_file_used = candidate
             break
 
+    has_independent_bounds = bool(
+        authoritative_dur_s is not None or (bench_start_s is not None and bench_end_s is not None)
+    )
     if bench_metrics is not None and summary_metrics is not None:
         merged = dict(bench_metrics)
         if summary_metrics.get("ops_per_sec", 0.0) > 0:
             merged["ops_per_sec"] = summary_metrics["ops_per_sec"]
         if summary_metrics.get("throughput_mib_s", 0.0) > 0:
             merged["throughput_mib_s"] = summary_metrics["throughput_mib_s"]
-        if summary_metrics.get("duration_seconds"):
-            merged["duration_seconds"] = summary_metrics["duration_seconds"]
+        if authoritative_dur_s is not None:
+            merged["duration_seconds"] = authoritative_dur_s
+        else:
+            merged["duration_seconds"] = None
+            merged["benchmark_bounds_independent"] = False
+            merged.pop("observed_span_secs", None)
+            merged.pop("observed_window_start_secs", None)
+            merged.pop("observed_window_end_secs", None)
+            merged.pop("window_start_secs", None)
+            merged.pop("window_end_secs", None)
+        if bench_start_s is not None and bench_end_s is not None:
+            merged["benchmark_start_s"] = bench_start_s
+            merged["benchmark_end_s"] = bench_end_s
         err_cnt = max(int(bench_metrics.get("error_count", 0)), int(summary_metrics.get("error_count", 0)))
         http_503 = max(int(bench_metrics.get("http_503_count", 0)), int(summary_metrics.get("http_503_count", 0)))
         sample_cnt = max(1, int(bench_metrics.get("sample_count", 0)))
@@ -1372,9 +1394,10 @@ def run_warp_workload(
         merged["source_format"] = "benchdata+summary-json"
         metrics = merged
     elif bench_metrics is not None:
-        metrics = bench_metrics
+        metrics = dict(bench_metrics)
     elif summary_metrics is not None:
-        metrics = summary_metrics
+        metrics = dict(summary_metrics)
+        metrics["benchmark_bounds_independent"] = has_independent_bounds
     else:
         try:
             metrics = parse_warp_json_samples(
@@ -1393,7 +1416,13 @@ def run_warp_workload(
                 object_size=object_size,
                 concurrency=concurrency,
             )
+            metrics["benchmark_bounds_independent"] = False
 
+    # Record subprocess wall-clock anchors solely for translating Warp's own epoch
+    # benchmark_start_s/benchmark_end_s into the caller's phase clock (never as duration).
+    if bench_start_s is not None and bench_end_s is not None:
+        metrics["process_wall_start_s"] = proc_wall_start_s
+        metrics["process_wall_end_s"] = proc_wall_end_s
     metrics["command"] = cmd
     metrics["stdout_file"] = str(stdout_path)
     if bench_file_used is not None:
