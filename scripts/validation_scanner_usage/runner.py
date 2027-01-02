@@ -523,40 +523,61 @@ class PublicProbe:
         return server_info, True
 
     def _inspect_unmeasured_snapshot(self, bucket, *, check_server_info=False, prior=None, allow_decrease=True):
-        snapshot, observed, view = self._snapshot_observed_entry(bucket)
-        if view["present"]:
-            require(view["state"] in {"certified", "carried"} and view["certificate"] is not None,
-                    "Strict usage snapshot returned an uncertified measured row", "FAIL")
-            return None, snapshot, view
-        estimate = observed.get(bucket)
-        if estimate is None:
-            if prior is not None:
-                raise ProbeError("Uncertified bucket dropped its retained snapshot estimate before certification", "FAIL")
-            return None, snapshot, view
-        objects, size, completed_ms = self._validate_observed_estimate(estimate)
-        scanner_cycle = snapshot.get("scanner_cycle")
-        scanner_epoch = snapshot.get("scanner_epoch")
-        if scanner_cycle is not None:
-            require(integer(scanner_cycle), "Strict usage snapshot scanner_cycle is malformed", "FAIL")
-        if scanner_epoch is not None:
-            require(integer(scanner_epoch), "Strict usage snapshot scanner_epoch is malformed", "FAIL")
-        _account, info = self._account_snapshot_entry(bucket)
-        est_incarnation = self._optional_incarnation(estimate.get("bucket_incarnation"), "Observed snapshot")
-        info_incarnation = self._optional_incarnation(info.get("bucket_incarnation"), "Account snapshot")
-        if est_incarnation is not None and info_incarnation is not None:
-            require(est_incarnation == info_incarnation,
-                    "Bucket incarnation mismatched between usage snapshot and account snapshot", "FAIL")
-        incarnation = est_incarnation if est_incarnation is not None else info_incarnation
-        for field in ("objects", "size", "usage_value_state", "usage_updated_at"):
-            require(info.get(field) is None,
-                    f"Uncertified bucket exposed top-level {field} in account snapshot", "FAIL")
-        account_observed = info.get("observed_usage")
-        require(isinstance(account_observed, dict),
-                "Account snapshot dropped observed_usage for an uncertified observed bucket", "FAIL")
-        require(integer(account_observed.get("objects")) and integer(account_observed.get("size")),
-                "Account snapshot observed_usage counters must be non-negative integers", "FAIL")
-        require(integer(account_observed.get("completed_at")) and account_observed["completed_at"] >= completed_ms,
-                "Account snapshot observed_usage timestamp is malformed or moved backwards", "FAIL")
+        next_read = None
+        for _attempt in range(3):
+            snapshot, observed, view = (
+                next_read if next_read is not None else self._snapshot_observed_entry(bucket)
+            )
+            if view["present"]:
+                require(view["state"] in {"certified", "carried"} and view["certificate"] is not None,
+                        "Strict usage snapshot returned an uncertified measured row", "FAIL")
+                return None, snapshot, view
+            estimate = observed.get(bucket)
+            if estimate is None:
+                if prior is not None:
+                    raise ProbeError(
+                        "Uncertified bucket dropped its retained snapshot estimate before certification", "FAIL")
+                return None, snapshot, view
+            objects, size, completed_ms = self._validate_observed_estimate(estimate)
+            scanner_cycle = snapshot.get("scanner_cycle")
+            scanner_epoch = snapshot.get("scanner_epoch")
+            if scanner_cycle is not None:
+                require(integer(scanner_cycle), "Strict usage snapshot scanner_cycle is malformed", "FAIL")
+            if scanner_epoch is not None:
+                require(integer(scanner_epoch), "Strict usage snapshot scanner_epoch is malformed", "FAIL")
+            _account, info = self._account_snapshot_entry(bucket)
+            est_incarnation = self._optional_incarnation(estimate.get("bucket_incarnation"), "Observed snapshot")
+            info_incarnation = self._optional_incarnation(info.get("bucket_incarnation"), "Account snapshot")
+            if est_incarnation is not None and info_incarnation is not None:
+                require(est_incarnation == info_incarnation,
+                        "Bucket incarnation mismatched between usage snapshot and account snapshot", "FAIL")
+            incarnation = est_incarnation if est_incarnation is not None else info_incarnation
+            for field in ("objects", "size", "usage_value_state", "usage_updated_at"):
+                require(info.get(field) is None,
+                        f"Uncertified bucket exposed top-level {field} in account snapshot", "FAIL")
+            account_observed = info.get("observed_usage")
+            require(isinstance(account_observed, dict),
+                    "Account snapshot dropped observed_usage for an uncertified observed bucket", "FAIL")
+            require(integer(account_observed.get("objects")) and integer(account_observed.get("size")),
+                    "Account snapshot observed_usage counters must be non-negative integers", "FAIL")
+            require(integer(account_observed.get("completed_at")) and account_observed["completed_at"] >= completed_ms,
+                    "Account snapshot observed_usage timestamp is malformed or moved backwards", "FAIL")
+            if (account_observed["objects"], account_observed["size"], account_observed["completed_at"]) != (
+                    objects, size, completed_ms):
+                next_read = self._snapshot_observed_entry(bucket)
+                after_snap, after_obs, after_view = next_read
+                same_publication = (
+                    not after_view["present"]
+                    and (after_snap.get("scanner_epoch"), after_snap.get("scanner_cycle")) == (
+                        scanner_epoch, scanner_cycle)
+                    and after_obs.get(bucket) == estimate
+                )
+                require(not same_publication,
+                        "Account snapshot observed_usage diverged from stable dataUsage observation", "FAIL")
+                continue
+            break
+        else:
+            return None, next_read[0], next_read[2]
         progress = info.get("scan_progress")
         if progress is not None:
             require(isinstance(progress, dict), "Account snapshot scan_progress is malformed", "FAIL")
@@ -635,6 +656,7 @@ class PublicProbe:
         initial = None
         retained_partial = None
         next_completed = None
+        last_unmeasured = None
         complete_info_sample = None
         complete_namespace_seen = False
         certified_tail_seen = False
@@ -658,10 +680,9 @@ class PublicProbe:
                 self.fixture.put(bucket, "range-0/nested/key-000000", 8291 + writes % 2,
                                  endpoint_index=writes % len(self.client.endpoints))
                 writes += 1
-            prior = retained_partial or initial
             allow_decrease = retained_partial is not None
             sample, snapshot, view = self._inspect_unmeasured_snapshot(
-                bucket, check_server_info=True, prior=prior, allow_decrease=allow_decrease)
+                bucket, check_server_info=True, prior=last_unmeasured, allow_decrease=allow_decrease)
             namespace_complete = self._namespace_complete(snapshot)
             snap_cycle = snapshot.get("scanner_cycle")
             if view["present"]:
@@ -755,6 +776,7 @@ class PublicProbe:
                         next_completed = {"kind": "unmeasured", **sample}
                         if final_values is None:
                             final_values, final_oracle = self.fixture.oracle(bucket)
+                last_unmeasured = sample
                 self.observed.append({"collected_at": utc_now(), "bucket": bucket, "view": view,
                                       "scanner_cycle": sample["scanner_cycle"],
                                       "scanner_epoch": sample["scanner_epoch"],

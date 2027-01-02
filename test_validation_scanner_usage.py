@@ -646,6 +646,10 @@ class RunnerTests(unittest.TestCase):
                 bucket={"objects_count": 25, "size": 250, "usage_value_state": "observed", "usage_certification": None}), False, "FAIL"),
             "missing_account_observed_usage": (lambda s, a, i: a["buckets"][0].pop("observed_usage"), False, "FAIL"),
             "observed_usage_time_backwards": (lambda s, a, i: a["buckets"][0]["observed_usage"].update(completed_at=1800000001499), False, "FAIL"),
+            "observed_usage_objects_mismatch_same_time": (lambda s, a, i: a["buckets"][0]["observed_usage"].update(objects=0), False, "FAIL"),
+            "observed_usage_size_mismatch_same_time": (lambda s, a, i: a["buckets"][0]["observed_usage"].update(size=0), False, "FAIL"),
+            "observed_usage_ahead_on_stable_snapshot": (lambda s, a, i: a["buckets"][0]["observed_usage"].update(
+                objects=26, size=260, completed_at=1800000001600), False, "FAIL"),
             "initial_scan_without_progress": (lambda s, a, i: a["buckets"][0].update(initial_scan=True), False, "FAIL"),
             "invalid_progress_stage": (lambda s, a, i: a["buckets"][0].update(scan_progress={"stage": "bogus", "objects": 1, "size": 1, "updated_at": 1800000001500}), False, "FAIL"),
             "completed_progress_still_partial": (lambda s, a, i: a["buckets"][0].update(scan_progress={
@@ -685,6 +689,37 @@ class RunnerTests(unittest.TestCase):
                                     Mock(), Mock(), options())
                 self.assertIsNone(probe.unmeasured_snapshot_estimate("bucket", check_server_info=True))
                 self.assertEqual(paths, ["/rustfs/admin/v5/dataUsage?view=DETAIL"])
+
+    def test_unmeasured_snapshot_estimate_brackets_cross_request_publication_race(self):
+        s1, a1, i1 = self.unmeasured_snapshot_payloads(objects=25, size=250, completed_secs=1800000001)
+        s2, a2, i2 = self.unmeasured_snapshot_payloads(objects=26, size=260, completed_secs=1800000002)
+        s1["scanner_cycle"], s1["scanner_epoch"] = 1, 1
+        s2["scanner_cycle"], s2["scanner_epoch"] = 2, 1
+        snaps = iter([s1, s2])
+        accts = iter([a2, a2])
+        paths = []
+
+        def admin(path="/rustfs/admin/v5/dataUsage?view=DETAIL", endpoint_index=0):
+            paths.append(path)
+            if path == "/rustfs/admin/v5/dataUsage?view=DETAIL":
+                return copy.deepcopy(next(snaps))
+            if path == "/rustfs/admin/v5/account/usage?view=DETAIL":
+                return copy.deepcopy(next(accts))
+            if path == "/rustfs/admin/v5/cluster?view=DETAIL":
+                return copy.deepcopy(i2)
+            raise AssertionError(path)
+
+        probe = PublicProbe(SimpleNamespace(admin=admin), Mock(), Mock(), options())
+        res = probe.unmeasured_snapshot_estimate("bucket", check_server_info=True)
+        self.assertEqual((res["observed"]["objects"], res["observed"]["size"]), (26, 260))
+        self.assertEqual((res["account_observed"]["objects"], res["account_observed"]["size"]), (26, 260))
+        self.assertEqual(paths, [
+            "/rustfs/admin/v5/dataUsage?view=DETAIL",
+            "/rustfs/admin/v5/account/usage?view=DETAIL",
+            "/rustfs/admin/v5/dataUsage?view=DETAIL",
+            "/rustfs/admin/v5/account/usage?view=DETAIL",
+            "/rustfs/admin/v5/cluster?view=DETAIL",
+        ])
 
     def _unmeasured_frame(self, bucket, *, cycle, epoch=1, objects=25, size=250,
                           completed_secs=1800000001, completed_nanos=500000000,
@@ -829,6 +864,34 @@ class RunnerTests(unittest.TestCase):
         self.assertEqual(payload["next_completed"]["observed"]["objects"], 10)
         self.assertEqual(payload["certified_tail"]["scanner_cycle"], 5)
         self.assertEqual(payload["complete_info_sample"]["kind"], "certified")
+
+    def test_usage_26_dispatch_rejects_backwards_timestamp_after_newer_completion(self):
+        def frame_fn(bucket, n, _client):
+            inc = str(uuid5(NAMESPACE_DNS, bucket))
+            if n == 1:
+                return self._unmeasured_frame(bucket, cycle=1, objects=25, size=250,
+                                              completed_secs=1800000001, incarnation=inc,
+                                              partial=False, namespace_complete=False, info_available=False)
+            if n == 2:
+                return self._unmeasured_frame(bucket, cycle=2, objects=25, size=250,
+                                              completed_secs=1800000001, updated_at=1800000002000,
+                                              incarnation=inc, partial=True,
+                                              namespace_complete=False, info_available=False)
+            if n == 3:
+                return self._unmeasured_frame(bucket, cycle=3, objects=26, size=260,
+                                              completed_secs=1800000005, updated_at=1800000005500,
+                                              incarnation=inc, partial=False, progress_stage="completed",
+                                              namespace_complete=False, info_available=False)
+            # Poll 4: partial sample at t2 (t1 < t2 < t3) must fail against last_unmeasured (t3).
+            return self._unmeasured_frame(bucket, cycle=4, objects=26, size=260,
+                                          completed_secs=1800000003, updated_at=1800000006000,
+                                          incarnation=inc, partial=True,
+                                          namespace_complete=False, info_available=False)
+
+        result = self._dispatch_usage_26(frame_fn, convergence_timeout=0.5)
+        self.assertEqual(result["verdict"], "FAIL", result)
+        self.assertIn("completion time moved backwards", result["reason"])
+        self.assertEqual(result["cleanup_status"], "PASS")
 
     def test_usage_26_dispatch_blocks_when_measured_row_never_appears(self):
         def frame_fn(bucket, n, _client):
@@ -1018,17 +1081,20 @@ class RunnerTests(unittest.TestCase):
              lambda b, inc: (lambda s, a, i: (a["buckets"][0].pop("observed_usage"), (s, a, i))[1])(
                  *self._unmeasured_frame(b, cycle=2, objects=25, size=250, completed_secs=1800000001,
                                         updated_at=1800000002000, incarnation=inc, partial=True))),
-            ("regress_account_same_timestamp", "observed_usage regressed during a partial cycle",
+            ("regress_account_same_timestamp", "diverged from stable dataUsage observation",
              lambda b, inc: (lambda s, a, i: (a["buckets"][0]["observed_usage"].update(objects=5, size=50), (s, a, i))[1])(
                  *self._unmeasured_frame(b, cycle=2, objects=25, size=250, completed_secs=1800000001,
                                         updated_at=1800000002000, incarnation=inc, partial=True))),
-            ("regress_account_bumped_timestamp", "observed_usage regressed during a partial cycle",
+            ("regress_account_bumped_timestamp", "diverged from stable dataUsage observation",
              lambda b, inc: (lambda s, a, i: (a["buckets"][0]["observed_usage"].update(
                  objects=5, size=50, completed_at=1800000002000), (s, a, i))[1])(
                  *self._unmeasured_frame(b, cycle=2, objects=25, size=250, completed_secs=1800000001,
                                         updated_at=1800000002000, incarnation=inc, partial=True))),
             ("regress_observed_bucket", "Observed bucket estimate regressed during a partial cycle",
              lambda b, inc: self._unmeasured_frame(b, cycle=2, objects=5, size=50, completed_secs=1800000001,
+                                                   updated_at=1800000002000, incarnation=inc, partial=True)),
+            ("regress_observed_bucket_bumped_timestamp", "Observed bucket estimate regressed during a partial cycle",
+             lambda b, inc: self._unmeasured_frame(b, cycle=2, objects=5, size=50, completed_secs=1800000002,
                                                    updated_at=1800000002000, incarnation=inc, partial=True)),
             ("completed_at_backwards", "completion time moved backwards",
              lambda b, inc: self._unmeasured_frame(b, cycle=2, objects=25, size=250, completed_secs=1800000000,
