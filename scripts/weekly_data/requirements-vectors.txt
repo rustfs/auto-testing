@@ -1,0 +1,10 @@
+# The workflow installs vectordb-bench==2.0.0 separately with --no-deps.
+# Its S3 Vectors client needs boto3, environs and pydantic, not the dashboard.
+boto3==1.45.8
+environs==15.3.1
+faiss-cpu==1.16.1
+numpy==2.4.4
+psutil==7.2.2
+pyarrow==24.0.0
+pydantic==2.14.4
+pylance==15.0.0
