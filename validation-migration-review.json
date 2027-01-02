@@ -139,7 +139,7 @@
     "test_validation_replication.py": "469ca2a613603de948aebbee0ba6d07211ea7c0ef47931a384d82b246518c30a",
     "test_validation_s3_compatibility.py": "c9de9fd4108eb19f424b6dcf8d50231099a04904f6c9b7877ff6e4bb9749de06",
     "test_validation_scanner_usage.py": "9577de6511d1d81cc9d5bae9fe9048a3e3f8bd8ff76ee45ebc051cfe09bfe5b2",
-    "validation-cases.json": "b2598b38d0be04366dfb0f5a93baa41a698e8388b94a78eaae6312fbeae081c9",
+    "validation-cases.json": "228580eee66efc4a2e8119deeff8455bab2a81c6e5aa430978488f541423d99e",
     "scripts/s3_sigv2_delete.py": "480ad47aa65f26eaad9322426bd743618ba0bb5a287294c2123091e31dd6ba03"
   },
   "cases": [

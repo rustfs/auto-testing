@@ -16,6 +16,12 @@ PERF_CASES: tuple[str, ...] = (
     "perf.scanner-soak-24h",
 )
 
+PLANNED_PERF_CASES: tuple[str, ...] = (
+    "perf.chaos-degraded-foreground-abba",
+)
+
+ALL_PERF_CASES: tuple[str, ...] = PERF_CASES + PLANNED_PERF_CASES
+
 # Maps each canonical perf case to (source_assertion, evaluation assertion_group key).
 PERF_CASE_ASSERTIONS: dict[str, tuple[tuple[str, str], ...]] = {
     "perf.scanner-impact-abba": (
@@ -74,6 +80,20 @@ PERF_CASE_ASSERTIONS: dict[str, tuple[tuple[str, str], ...]] = {
             "certification_and_anti_vacuity",
         ),
     ),
+    "perf.chaos-degraded-foreground-abba": (
+        (
+            "Interleaved A-B-B-A chaos-degraded foreground matrix across PUT, GET, HEAD, and LIST retains throughput ratio >= 0.92 (warn < 0.95) with error rate == 0.0 and zero HTTP 503 responses.",
+            "throughput_and_errors",
+        ),
+        (
+            "Foreground P99 latency ratio remains <= 1.15 flash / 1.25 hdd (P99.9 <= 1.25 flash / 1.40 hdd) and foreground I/O stalls never exceed max_stall_secs under concurrent background chaos.",
+            "tail_latency_and_stalls",
+        ),
+        (
+            "Anti-vacuity telemetry proves concurrent active Scanner, >= 20-way Admin snapshot polling, and active EC Heal under degraded-pool fault all ran without vacuity or leaked faults.",
+            "concurrent_chaos_anti_vacuity",
+        ),
+    ),
 }
 
 
@@ -92,19 +112,30 @@ def build_dashboard_report(
     *,
     provenance: Mapping[str, Any] | None = None,
     metadata: Mapping[str, Any] | None = None,
+    execution_mode: str = "live",
+    verdict_override: str | None = None,
+    offline_evaluation_passed: bool | None = None,
 ) -> dict[str, Any]:
     """Build a rustfs/dashboard-compatible JSON performance gate report."""
 
-    return {
+    report: dict[str, Any] = {
         "schema_version": 1,
         "report_type": "scanner-performance-gate",
         "generated_at": datetime.now(timezone.utc).isoformat(),
         "case_id": case_id,
-        "verdict": "PASS" if evaluation.get("passed") else "FAIL",
+        "execution_mode": execution_mode,
+        "verdict": (
+            verdict_override
+            if verdict_override is not None
+            else ("PASS" if evaluation.get("passed") else "FAIL")
+        ),
         "provenance": dict(provenance or {}),
         "metadata": dict(metadata or {}),
         "evaluation": dict(evaluation),
     }
+    if offline_evaluation_passed is not None:
+        report["offline_evaluation_passed"] = bool(offline_evaluation_passed)
+    return report
 
 
 def build_validation_receipt(
@@ -119,6 +150,7 @@ def build_validation_receipt(
     evidence_files: Sequence[str],
     started_at: str,
     finished_at: str,
+    execution_mode: str = "live",
 ) -> dict[str, Any]:
     """Construct a schema_version=1 case receipt compatible with scripts/validation_report.py."""
 
@@ -141,14 +173,21 @@ def build_validation_receipt(
             row["failures"] = list(group_state["failures"])
         assertion_rows.append(row)
 
-    passed = bool(evaluation.get("passed")) and cleanup_status == "PASS"
+    eval_passed = bool(evaluation.get("passed"))
+    is_planned = case_meta["source_status"] == "planned"
+    passed = eval_passed and cleanup_status == "PASS" and not is_planned
+    if is_planned:
+        verdict = "BLOCKED" if (eval_passed and cleanup_status == "PASS") else "FAIL"
+    else:
+        verdict = "PASS" if passed else "FAIL"
     receipt: dict[str, Any] = {
         "schema_version": 1,
         "case_id": case_id,
         "source_status": case_meta["source_status"],
+        "execution_mode": execution_mode,
         "profile": profile,
         "migration_status": "verified" if passed else "unverified",
-        "verdict": "PASS" if passed else "FAIL",
+        "verdict": verdict,
         "started_at": started_at,
         "finished_at": finished_at,
         "cleanup_status": cleanup_status,
@@ -157,7 +196,16 @@ def build_validation_receipt(
         "assertions": assertion_rows,
         "evidence": list(evidence_files),
     }
-    if not passed:
+    if execution_mode == "offline-evaluator":
+        receipt["offline_evaluation_passed"] = eval_passed
+    if verdict == "BLOCKED":
+        receipt["reason"] = (
+            f"{case_id} remains BLOCKED for live qualification: offline evaluator coverage "
+            f"({'passed' if eval_passed else 'failed'}) does not substitute for a separately "
+            "authorized, isolated-fleet qualification receipt through a supported degraded-pool "
+            "fault controller"
+        )
+    elif not passed:
         reasons = list(evaluation.get("failures") or [])
         if cleanup_status != "PASS":
             reasons.append("cleanup failed or fleet lease was not released")
@@ -179,7 +227,7 @@ def render_markdown_summary(
     ]
     for res in results:
         status = res["verdict"]
-        if status not in {"PASS", "FAIL", "SKIP", "UNSUPPORTED", "RUNNING"}:
+        if status not in {"PASS", "FAIL", "BLOCKED", "SKIP", "UNSUPPORTED", "RUNNING"}:
             status = "FAIL"
         assertions = res.get("assertions") or []
         passed = sum(1 for item in assertions if item.get("status") == "PASS")
@@ -203,6 +251,19 @@ def render_markdown_summary(
                 lines.append(
                     f"| {wl} | {r['tput_b_over_a']:.3f} | {r['tput_c_over_a']:.3f} | "
                     f"{r['p99_b_over_a']:.3f}x | {r['p99_c_over_a']:.3f}x | {r['p999_c_over_a']:.3f}x |"
+                )
+        elif case_id == "perf.chaos-degraded-foreground-abba" and ev.get("comparisons"):
+            lines.extend(
+                [
+                    "| Workload | Chaos/Base Tput | Chaos/Base P95 | Chaos/Base P99 | Chaos/Base P99.9 |",
+                    "| --- | --- | --- | --- | --- |",
+                ]
+            )
+            for wl, data in sorted(ev["comparisons"].items()):
+                r = data["ratios"]
+                lines.append(
+                    f"| {wl} | {r['tput_b_over_a']:.3f} | {r['p95_b_over_a']:.3f}x | "
+                    f"{r['p99_b_over_a']:.3f}x | {r['p999_b_over_a']:.3f}x |"
                 )
         elif case_id == "perf.scanner-speed-budget-compliance" and ev.get("speed_rates"):
             lines.extend(["| Speed Profile | Scan Throughput (obj/s) |", "| --- | --- |"])
