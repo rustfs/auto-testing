@@ -4,6 +4,9 @@ from __future__ import annotations
 
 import argparse
 from collections import Counter
+from datetime import datetime, timezone
+import hashlib
+import hmac
 import json
 import math
 import os
@@ -14,6 +17,7 @@ import tempfile
 import threading
 import time
 from typing import Any, Callable, Mapping
+from urllib import error, parse, request
 
 ROOT = Path(__file__).resolve().parents[2]
 if str(ROOT) not in sys.path:
@@ -40,6 +44,7 @@ from scripts.perf_gate.report import (
     render_markdown_summary,
 )
 from scripts.perf_gate.telemetry import (
+    SCANNER_WORK_SOURCES,
     TelemetryCollector,
     compute_diskstats_delta,
     compute_process_delta,
@@ -58,7 +63,9 @@ from scripts.validation_scanner_all_in_one.topology import (
 from scripts.validation_scanner_usage.client import (
     Client,
     Evidence,
+    NoSignedRedirects,
     ProbeError,
+    canonical_sigv4_target,
     endpoint_url,
     run_command,
     utc_now,
@@ -94,6 +101,7 @@ def evaluate_perf_case(
     media: str = "flash",
     thresholds: PerfGateThresholds | None = None,
     historical_baseline: Mapping[str, Any] | None = None,
+    environment_profile: str | None = None,
 ) -> dict[str, Any]:
     if case_id == "perf.scanner-impact-abba":
         return evaluate_abba_matrix(
@@ -101,6 +109,7 @@ def evaluate_perf_case(
             thresholds=thresholds,
             media=media,
             historical_baseline=historical_baseline,
+            environment_profile=environment_profile,
         )
     if case_id == "perf.scanner-speed-budget-compliance":
         return evaluate_speed_budget_compliance(
@@ -126,12 +135,71 @@ def evaluate_perf_case(
             thresholds=thresholds,
             media=media,
             historical_baseline=historical_baseline,
+            environment_profile=environment_profile,
         )
     raise ValueError(f"unsupported perf gate case: {case_id}")
 
 
+def _scanner_window_point(
+    parsed_st: Mapping[str, Any],
+    *,
+    sampled_at_secs: float,
+    stage: str,
+    workload_id: str | None = None,
+) -> dict[str, Any]:
+    work_sources = parsed_st.get("work_sources") or {}
+    active_ops = sum(
+        int((work_sources.get(src) or {}).get("queued", 0))
+        + int((work_sources.get(src) or {}).get("executed", 0))
+        for src in SCANNER_WORK_SOURCES
+    )
+    point: dict[str, Any] = {
+        "sampled_at_secs": float(sampled_at_secs),
+        "stage": stage,
+        "objects_scanned": int(parsed_st.get("objects_scanned", 0)),
+        "active_ops": active_ops,
+    }
+    if workload_id is not None:
+        point["workload_id"] = workload_id
+    return point
+
+
+def _heal_window_point(
+    obs_map: Mapping[str, Any],
+    fault_base: Mapping[str, Any],
+    *,
+    sampled_at_secs: float,
+    stage: str,
+    workload_id: str | None = None,
+) -> dict[str, Any]:
+    healed_raw = obs_map.get(
+        "healed_items",
+        obs_map.get("healed_items_total", fault_base.get("healed_items", 0)),
+    )
+    err_raw = obs_map.get("heal_errors", fault_base.get("heal_errors", 0))
+    deg_pools = obs_map.get("degraded_pools", fault_base.get("degraded_pools", 0))
+    deg_drives = obs_map.get("degraded_drives", fault_base.get("degraded_drives", 0))
+    point: dict[str, Any] = {
+        "sampled_at_secs": float(sampled_at_secs),
+        "stage": stage,
+        "healed_items": int(healed_raw or 0),
+        "heal_errors": int(err_raw or 0),
+        "degraded_pools": int(deg_pools or 0),
+        "degraded_drives": int(deg_drives or 0),
+    }
+    if workload_id is not None:
+        point["workload_id"] = workload_id
+    return point
+
+
 class AdminSnapshotPoller:
-    """Runs N-way concurrent Admin snapshot polling (/rustfs/admin/v5/dataUsage & /scanner)."""
+    """Runs N-way concurrent Admin snapshot polling (/rustfs/admin/v5/dataUsage & /scanner).
+
+    Uses per-worker thread-local HTTP openers when backed by a live ``Client`` so
+    requests execute in parallel without touching ``Client.evidence.save`` on each
+    poll (eliminating unlocked filename races and unbounded local disk I/O), while
+    recording bounded aggregate & per-worker foreground-overlap telemetry.
+    """
 
     def __init__(
         self,
@@ -142,6 +210,8 @@ class AdminSnapshotPoller:
         join_timeout_seconds: float = 5.0,
         clock_fn: Callable[[], float] = time.monotonic,
         sleep_fn: Callable[[float], None] = time.sleep,
+        time_origin: float | None = None,
+        max_evidence_samples: int = 8,
     ) -> None:
         if concurrency < 1:
             raise ValueError("AdminSnapshotPoller requires concurrency >= 1")
@@ -153,36 +223,222 @@ class AdminSnapshotPoller:
         self._join_timeout_seconds = float(join_timeout_seconds)
         self._clock_fn = clock_fn
         self._sleep_fn = sleep_fn
+        self._time_origin = time_origin
+        self._max_evidence_samples = max(1, int(max_evidence_samples))
         self._stop = threading.Event()
+        self._all_started = threading.Event()
         self._lock = threading.Lock()
         self._threads: list[threading.Thread] = []
+        self._started_workers = 0
+        self._in_flight = 0
+        self._peak_in_flight = 0
         self._requests_completed = 0
         self._error_count = 0
         self._max_poll_latency_ms = 0.0
         self._max_stall_secs = 0.0
+        self._current_workload_id: str | None = None
+        self._worker_stats: list[dict[str, Any]] = []
+        self._workload_stats: dict[str, dict[str, Any]] = {}
+        self._sampled_polls: list[dict[str, Any]] = []
 
     @property
     def alive_threads(self) -> tuple[threading.Thread, ...]:
         return tuple(thread for thread in self._threads if thread.is_alive())
 
+    def enter_foreground_window(self, workload_id: str, start_secs: float) -> None:
+        with self._lock:
+            self._current_workload_id = workload_id
+            self._workload_stats.setdefault(
+                workload_id,
+                {
+                    "window_start_secs": float(start_secs),
+                    "window_end_secs": None,
+                    "requests_completed": 0,
+                    "error_count": 0,
+                    "active_worker_ids": set(),
+                    "peak_in_flight": self._in_flight,
+                },
+            )
+
+    def exit_foreground_window(self, workload_id: str, end_secs: float) -> None:
+        with self._lock:
+            entry = self._workload_stats.get(workload_id)
+            if entry is not None:
+                entry["window_end_secs"] = float(end_secs)
+            if self._current_workload_id == workload_id:
+                self._current_workload_id = None
+
+    def _poll_live_client(self, worker_idx: int, step: int, path: str, opener: Any) -> None:
+        client: Client = self._admin
+        ep_idx = (worker_idx + step) % len(client.admin_endpoints)
+        if not path.startswith("/rustfs/admin/v5/") or client.admin_endpoints[ep_idx] in client.endpoints:
+            raise ProbeError("Expected V5 on a distinct management listener", "BLOCKED")
+        url = client.admin_endpoints[ep_idx] + path
+        now = datetime.now(timezone.utc)
+        stamp, day = now.strftime("%Y%m%dT%H%M%SZ"), now.strftime("%Y%m%d")
+        host = parse.urlsplit(url).netloc
+        payload = hashlib.sha256(b"").hexdigest()
+        headers = {"host": host, "x-amz-content-sha256": payload, "x-amz-date": stamp}
+        if client.session:
+            headers["x-amz-security-token"] = client.session
+        signed = ";".join(sorted(headers))
+        canonical_uri, canonical_query = canonical_sigv4_target(path)
+        canonical = "GET\n" + canonical_uri + "\n" + canonical_query + "\n"
+        canonical += "".join(f"{k}:{headers[k]}\n" for k in sorted(headers))
+        canonical += "\n" + signed + "\n" + payload
+        scope = f"{day}/{client.region}/s3/aws4_request"
+        msg = "AWS4-HMAC-SHA256\n" + stamp + "\n" + scope + "\n" + hashlib.sha256(canonical.encode()).hexdigest()
+        signing_key = ("AWS4" + client.secret).encode()
+        for part in (day, client.region, "s3", "aws4_request"):
+            signing_key = hmac.new(signing_key, part.encode(), hashlib.sha256).digest()
+        sig = hmac.new(signing_key, msg.encode(), hashlib.sha256).hexdigest()
+        headers["Authorization"] = (
+            f"AWS4-HMAC-SHA256 Credential={client.access}/{scope}, SignedHeaders={signed}, Signature={sig}"
+        )
+        try:
+            response = opener.open(request.Request(url, headers=headers, method="GET"), timeout=client.timeout)
+        except error.HTTPError as exc:
+            response = exc
+        with response:
+            status = response.code
+            raw = response.read(8 * 1024 * 1024 + 1)
+        if len(raw) > 8 * 1024 * 1024:
+            raise ProbeError("Admin poll response exceeded 8 MiB limit", "FAIL")
+        if status != 200:
+            raise ProbeError(f"Admin poll returned HTTP {status}", "FAIL")
+        parsed = json.loads(raw)
+        if not isinstance(parsed, dict):
+            raise ProbeError("Admin poll returned non-object JSON", "FAIL")
+
+    def _redact_error(self, text: str) -> str:
+        out = text
+        for attr in ("access", "secret", "session"):
+            secret_val = getattr(self._admin, attr, None)
+            if isinstance(secret_val, str) and secret_val:
+                out = out.replace(secret_val, "[REDACTED]")
+        return out[:240]
+
+    def _record_poll_outcome(
+        self,
+        *,
+        worker_idx: int,
+        path: str,
+        req_start_secs: float,
+        req_end_secs: float,
+        elapsed_s: float,
+        active_wl_at_start: str | None,
+        err_msg: str | None,
+    ) -> None:
+        wrec = self._worker_stats[worker_idx]
+        if wrec["first_start_secs"] is None or req_start_secs < wrec["first_start_secs"]:
+            wrec["first_start_secs"] = req_start_secs
+        if wrec["last_end_secs"] is None or req_end_secs > wrec["last_end_secs"]:
+            wrec["last_end_secs"] = req_end_secs
+
+        overlapped_any_fg = False
+        matched_wls: set[str] = set()
+        if active_wl_at_start and active_wl_at_start in self._workload_stats:
+            matched_wls.add(active_wl_at_start)
+        if self._current_workload_id and self._current_workload_id in self._workload_stats:
+            matched_wls.add(self._current_workload_id)
+        for wid, wstat in self._workload_stats.items():
+            ws = wstat["window_start_secs"]
+            we = wstat["window_end_secs"]
+            if we is None:
+                if req_end_secs >= ws - 1e-6:
+                    matched_wls.add(wid)
+            elif req_start_secs <= we + 1e-6 and req_end_secs >= ws - 1e-6:
+                matched_wls.add(wid)
+
+        if err_msg is None:
+            self._requests_completed += 1
+            wrec["requests_completed"] += 1
+            self._max_poll_latency_ms = max(self._max_poll_latency_ms, elapsed_s * 1000.0)
+            self._max_stall_secs = max(self._max_stall_secs, elapsed_s)
+            for wid in matched_wls:
+                overlapped_any_fg = True
+                wstat = self._workload_stats[wid]
+                wstat["requests_completed"] += 1
+                wstat["active_worker_ids"].add(worker_idx)
+                wstat["peak_in_flight"] = max(wstat["peak_in_flight"], 1)
+            if overlapped_any_fg:
+                wrec["foreground_requests_completed"] += 1
+        else:
+            self._error_count += 1
+            wrec["error_count"] += 1
+            self._max_stall_secs = max(self._max_stall_secs, elapsed_s)
+            for wid in matched_wls:
+                self._workload_stats[wid]["error_count"] += 1
+
+        if len(self._sampled_polls) < self._max_evidence_samples or (
+            err_msg is not None and sum(1 for s in self._sampled_polls if not s["ok"]) < 4
+        ):
+            sample_row: dict[str, Any] = {
+                "worker_id": worker_idx,
+                "path": path,
+                "start_secs": req_start_secs,
+                "end_secs": req_end_secs,
+                "ok": err_msg is None,
+            }
+            if err_msg is not None:
+                sample_row["error"] = err_msg
+            if len(self._sampled_polls) >= self._max_evidence_samples:
+                for r_idx, existing in enumerate(self._sampled_polls):
+                    if existing["ok"]:
+                        self._sampled_polls[r_idx] = sample_row
+                        break
+            else:
+                self._sampled_polls.append(sample_row)
+
     def _worker(self, worker_idx: int) -> None:
         paths = ("/rustfs/admin/v5/dataUsage?view=DETAIL", "/rustfs/admin/v5/scanner?view=DETAIL")
+        is_live_client = isinstance(self._admin, Client)
+        opener = (
+            request.build_opener(request.ProxyHandler({}), NoSignedRedirects())
+            if is_live_client
+            else None
+        )
+        with self._lock:
+            self._started_workers += 1
+            if self._started_workers >= self.concurrency:
+                self._all_started.set()
         step = 0
         while not self._stop.is_set():
             path = paths[(worker_idx + step) % len(paths)]
             t0 = self._clock_fn()
+            with self._lock:
+                origin = self._time_origin if self._time_origin is not None else t0
+                req_start_secs = max(0.0, t0 - origin)
+                self._in_flight += 1
+                self._peak_in_flight = max(self._peak_in_flight, self._in_flight)
+                active_wl_at_start = self._current_workload_id
+                if active_wl_at_start and active_wl_at_start in self._workload_stats:
+                    wstat = self._workload_stats[active_wl_at_start]
+                    wstat["peak_in_flight"] = max(wstat["peak_in_flight"], self._in_flight)
+            err_msg: str | None = None
             try:
-                self._admin.admin(path)
-                elapsed_s = max(0.0, self._clock_fn() - t0)
+                if is_live_client:
+                    self._poll_live_client(worker_idx, step, path, opener)
+                else:
+                    self._admin.admin(path)
+            except Exception as exc:  # noqa: BLE001
+                err_msg = self._redact_error(f"{type(exc).__name__}: {exc}")
+            finally:
+                t1 = self._clock_fn()
+                elapsed_s = max(0.0, t1 - t0)
                 with self._lock:
-                    self._requests_completed += 1
-                    self._max_poll_latency_ms = max(self._max_poll_latency_ms, elapsed_s * 1000.0)
-                    self._max_stall_secs = max(self._max_stall_secs, elapsed_s)
-            except Exception:  # noqa: BLE001
-                elapsed_s = max(0.0, self._clock_fn() - t0)
-                with self._lock:
-                    self._error_count += 1
-                    self._max_stall_secs = max(self._max_stall_secs, elapsed_s)
+                    origin = self._time_origin if self._time_origin is not None else t0
+                    req_end_secs = max(req_start_secs, t1 - origin)
+                    self._in_flight = max(0, self._in_flight - 1)
+                    self._record_poll_outcome(
+                        worker_idx=worker_idx,
+                        path=path,
+                        req_start_secs=req_start_secs,
+                        req_end_secs=req_end_secs,
+                        elapsed_s=elapsed_s,
+                        active_wl_at_start=active_wl_at_start,
+                        err_msg=err_msg,
+                    )
             step += 1
             if self._interval_seconds > 0 and not self._stop.is_set():
                 self._stop.wait(self._interval_seconds)
@@ -194,12 +450,38 @@ class AdminSnapshotPoller:
                 f"AdminSnapshotPoller cannot start while {len(leftover)} prior worker thread(s) are still alive"
             )
         self._stop.clear()
+        self._all_started.clear()
+        if self._time_origin is None:
+            self._time_origin = self._clock_fn()
+        with self._lock:
+            self._started_workers = 0
+            self._in_flight = 0
+            self._peak_in_flight = 0
+            self._requests_completed = 0
+            self._error_count = 0
+            self._max_poll_latency_ms = 0.0
+            self._max_stall_secs = 0.0
+            self._current_workload_id = None
+            self._sampled_polls = []
+            self._workload_stats = {}
+            self._worker_stats = [
+                {
+                    "worker_id": idx,
+                    "requests_completed": 0,
+                    "foreground_requests_completed": 0,
+                    "error_count": 0,
+                    "first_start_secs": None,
+                    "last_end_secs": None,
+                }
+                for idx in range(self.concurrency)
+            ]
         self._threads = [
             threading.Thread(target=self._worker, args=(idx,), daemon=True, name=f"admin-snapshot-poll-{idx}")
             for idx in range(self.concurrency)
         ]
         for thread in self._threads:
             thread.start()
+        self._all_started.wait(timeout=min(1.0, self._join_timeout_seconds))
 
     def stop(self) -> dict[str, Any]:
         self._stop.set()
@@ -210,15 +492,38 @@ class AdminSnapshotPoller:
         alive = [thread for thread in self._threads if thread.is_alive()]
         self._threads = alive
         with self._lock:
+            worker_activity = [dict(row) for row in self._worker_stats]
+            active_workers = sum(1 for row in worker_activity if row["requests_completed"] > 0)
+            fg_active_workers = sum(1 for row in worker_activity if row["foreground_requests_completed"] > 0)
+            fg_requests = sum(int(row["foreground_requests_completed"]) for row in worker_activity)
+            workload_overlap = {
+                wid: {
+                    "window_start_secs": wstat["window_start_secs"],
+                    "window_end_secs": wstat["window_end_secs"],
+                    "requests_completed": wstat["requests_completed"],
+                    "error_count": wstat["error_count"],
+                    "active_workers": len(wstat["active_worker_ids"]),
+                    "peak_in_flight": wstat["peak_in_flight"],
+                }
+                for wid, wstat in self._workload_stats.items()
+            }
             return {
                 "concurrency": self.concurrency,
+                "configured_concurrency": self.concurrency,
+                "active_workers": active_workers,
+                "foreground_active_workers": fg_active_workers,
+                "peak_in_flight": self._peak_in_flight,
                 "requests_completed": self._requests_completed,
+                "foreground_requests_completed": fg_requests,
                 "error_count": self._error_count,
                 "max_poll_latency_ms": self._max_poll_latency_ms,
                 "max_stall_secs": self._max_stall_secs,
                 "dangling_threads": len(alive),
                 "dangling_thread_names": [thread.name for thread in alive],
                 "stopped_cleanly": len(alive) == 0,
+                "worker_activity": worker_activity,
+                "workload_overlap": workload_overlap,
+                "sampled_polls": list(self._sampled_polls),
             }
 
 
@@ -750,143 +1055,280 @@ class LivePerfGateDriver:
                 phases: list[dict[str, Any]] = []
                 current_mode: str | None = None
                 fg_methods = ("put", "get", "head", "list")
-                for spec in chaos_abba_schedule(self.profile.abba_groups):
-                    mode = str(spec["mode"]).upper()
-                    if mode != current_mode:
-                        env_cfg = (
-                            self._env_for_abba_mode("A") if mode == "A" else self._env_for_abba_mode("C")
-                        )
-                        self._apply_cluster_env(env_cfg, admin)
-                        current_mode = mode
-                    snap_start = collector.collect_once()
-                    status_before = (
-                        admin.admin("/rustfs/admin/v5/scanner?view=DETAIL") if mode == "B" else {}
-                    )
-                    poller: AdminSnapshotPoller | None = None
-                    fault_active = False
-                    fault_info: dict[str, Any] = {}
-                    workloads: list[dict[str, Any]] = []
-                    progress_samples: list[dict[str, Any]] = []
-                    measured_stalls: list[float] = []
-                    phase_start = self._clock_fn()
-                    try:
-                        if mode == "B":
-                            fault_info = dict(self._fault_controller("inject", dict(spec)) or {})
-                            fault_active = True
-                            poller = AdminSnapshotPoller(
-                                admin,
-                                concurrency=CHAOS_MIN_ADMIN_POLL_CONCURRENCY,
-                                interval_seconds=0.02,
-                                join_timeout_seconds=self._poller_join_timeout_seconds,
-                                clock_fn=self._clock_fn,
-                                sleep_fn=self._sleep_fn,
+                unrecovered_fault_spec: dict[str, Any] | None = None
+                try:
+                    for spec in chaos_abba_schedule(self.profile.abba_groups):
+                        mode = str(spec["mode"]).upper()
+                        if mode != current_mode:
+                            env_cfg = (
+                                self._env_for_abba_mode("A") if mode == "A" else self._env_for_abba_mode("C")
                             )
-                            poller.start()
-                        for method in fg_methods:
-                            sizes = ("default",) if method in {"head", "list"} else (self.profile.object_sizes[0],)
-                            for size in sizes:
-                                resolved_size = "4KiB" if size == "default" else size
-                                workload_id = f"g{spec['group']}-p{spec['phase']}-{mode.lower()}-{method}-{resolved_size}"
-                                wl_start = max(0.0, self._clock_fn() - phase_start)
-                                wl = dict(
-                                    self._run_tracked_warp(
-                                        method,
-                                        hosts=self.hosts,
-                                        bucket=f"perf-chaos-{mode.lower()}-g{spec['group']}p{spec['phase']}",
-                                        output_dir=self.evidence.root / f"chaos-g{spec['group']}-p{spec['phase']}-{mode}-{method}",
-                                        object_size=resolved_size,
-                                        concurrency=self.profile.concurrency,
-                                        duration=self.profile.duration,
-                                        objects=self.profile.get_objects,
-                                        warp_bin=self.warp_bin,
+                            self._apply_cluster_env(env_cfg, admin)
+                            current_mode = mode
+                        snap_start = collector.collect_once()
+                        poller: AdminSnapshotPoller | None = None
+                        recovery_armed = False
+                        fault_info: dict[str, Any] = {}
+                        recovery_info: dict[str, Any] = {}
+                        recovery_error: str | None = None
+                        fault_injected_at_secs: float | None = None
+                        recovery_started_secs: float | None = None
+                        status_before: dict[str, Any] = {}
+                        status_after: dict[str, Any] = {}
+                        scanner_window_samples: list[dict[str, Any]] = []
+                        heal_window_samples: list[dict[str, Any]] = []
+                        workloads: list[dict[str, Any]] = []
+                        progress_samples: list[dict[str, Any]] = []
+                        measured_stalls: list[float] = []
+                        phase_start = self._clock_fn()
+                        primary_exc: BaseException | None = None
+                        poll_summary: dict[str, Any] | None = None
+                        try:
+                            if mode == "B":
+                                # Arm recovery BEFORE calling inject so partially applied faults
+                                # that raise during degradation confirmation still run idempotent rollback.
+                                recovery_armed = True
+                                unrecovered_fault_spec = dict(spec)
+                                fault_info = dict(self._fault_controller("inject", dict(spec)) or {})
+                                fault_injected_at_secs = max(0.0, self._clock_fn() - phase_start)
+                                poller = AdminSnapshotPoller(
+                                    admin,
+                                    concurrency=CHAOS_MIN_ADMIN_POLL_CONCURRENCY,
+                                    interval_seconds=0.02,
+                                    join_timeout_seconds=self._poller_join_timeout_seconds,
+                                    clock_fn=self._clock_fn,
+                                    sleep_fn=self._sleep_fn,
+                                    time_origin=phase_start,
+                                )
+                                poller.start()
+                                # Capture Scanner and EC Heal baselines AFTER injection, right as
+                                # foreground workloads begin, so pre-foreground injection work is excluded.
+                                fg_open_secs = max(0.0, self._clock_fn() - phase_start)
+                                status_before = admin.admin("/rustfs/admin/v5/scanner?view=DETAIL")
+                                scanner_window_samples.append(
+                                    _scanner_window_point(
+                                        parse_scanner_status(status_before),
+                                        sampled_at_secs=fg_open_secs,
+                                        stage="foreground_start",
                                     )
                                 )
-                                wl_end = max(wl_start, self._clock_fn() - phase_start)
-                                wl.setdefault("workload_id", workload_id)
-                                if wl.get("window_start_secs") is None and wl.get("window_end_secs") is None and wl_end > wl_start:
-                                    wl["window_start_secs"] = wl_start
-                                    wl["window_end_secs"] = wl_end
-                                if wl.get("duration_seconds") is None and wl_end > wl_start:
-                                    wl["duration_seconds"] = wl_end - wl_start
-                                workloads.append(wl)
-                                # Keep summary counts strictly separate from stall timing; only
-                                # emit measured per-operation stalls or genuine intra-workload
-                                # timestamped progress samples bound to this workload identity.
-                                wl_progress = wl.get("progress_samples")
-                                if isinstance(wl_progress, list) and wl_progress:
-                                    for pt in wl_progress:
-                                        if isinstance(pt, Mapping):
-                                            progress_samples.append(
-                                                {
-                                                    "workload_id": wl["workload_id"],
-                                                    "method": method,
-                                                    "object_size": wl.get("object_size", resolved_size),
-                                                    **dict(pt),
-                                                }
+                                obs_start = dict(
+                                    self._fault_controller(
+                                        "observe",
+                                        {**dict(spec), "stage": "foreground_start"},
+                                    )
+                                    or {}
+                                )
+                                heal_window_samples.append(
+                                    _heal_window_point(
+                                        obs_start,
+                                        fault_info,
+                                        sampled_at_secs=fg_open_secs,
+                                        stage="foreground_start",
+                                    )
+                                )
+                            for method in fg_methods:
+                                sizes = ("default",) if method in {"head", "list"} else (self.profile.object_sizes[0],)
+                                for size in sizes:
+                                    resolved_size = "4KiB" if size == "default" else size
+                                    workload_id = (
+                                        f"g{spec['group']}-p{spec['phase']}-{mode.lower()}-{method}-{resolved_size}"
+                                    )
+                                    wl_start = max(0.0, self._clock_fn() - phase_start)
+                                    if poller is not None:
+                                        poller.enter_foreground_window(workload_id, wl_start)
+                                    try:
+                                        wl = dict(
+                                            self._run_tracked_warp(
+                                                method,
+                                                hosts=self.hosts,
+                                                bucket=f"perf-chaos-{mode.lower()}-g{spec['group']}p{spec['phase']}",
+                                                output_dir=self.evidence.root
+                                                / f"chaos-g{spec['group']}-p{spec['phase']}-{mode}-{method}",
+                                                object_size=resolved_size,
+                                                concurrency=self.profile.concurrency,
+                                                duration=self.profile.duration,
+                                                objects=self.profile.get_objects,
+                                                warp_bin=self.warp_bin,
                                             )
-                                source_fmt = str(wl.get("source_format") or "").strip().lower()
-                                is_summary_only = source_fmt in {"summary", "text-summary", "warp-summary-json"}
-                                raw_stall = None if is_summary_only else wl.get("max_stall_secs")
-                                if raw_stall is None and not is_summary_only:
-                                    raw_stall = wl.get("stall_secs")
-                                if (
-                                    isinstance(raw_stall, (int, float))
-                                    and not isinstance(raw_stall, bool)
-                                    and math.isfinite(float(raw_stall))
-                                    and float(raw_stall) >= 0.0
-                                ):
-                                    stall_val = float(raw_stall)
-                                    measured_stalls.append(stall_val)
-                                    stall_pt: dict[str, Any] = {
-                                        "workload_id": wl["workload_id"],
-                                        "method": method,
-                                        "object_size": wl.get("object_size", resolved_size),
-                                        "elapsed_secs": wl_end,
-                                        "stall_secs": stall_val,
-                                    }
-                                    if wl.get("observed_span_secs") is not None:
-                                        stall_pt["observed_span_secs"] = wl["observed_span_secs"]
-                                    if (
+                                        )
+                                    finally:
+                                        wl_end = max(wl_start, self._clock_fn() - phase_start)
+                                        if poller is not None:
+                                            poller.exit_foreground_window(workload_id, wl_end)
+                                    wl.setdefault("workload_id", workload_id)
+                                    wl["phase_window_start_secs"] = wl_start
+                                    wl["phase_window_end_secs"] = wl_end
+                                    # Do not synthesize phase-relative window_* when Warp already emitted
+                                    # observed_window_* in its own sample clock domain.
+                                    has_own_observed_bounds = (
                                         wl.get("observed_window_start_secs") is not None
-                                        and wl.get("observed_window_end_secs") is not None
+                                        or wl.get("observed_window_end_secs") is not None
+                                    )
+                                    if (
+                                        not has_own_observed_bounds
+                                        and wl.get("window_start_secs") is None
+                                        and wl.get("window_end_secs") is None
+                                        and wl_end > wl_start
                                     ):
-                                        stall_pt["observed_window_start_secs"] = wl["observed_window_start_secs"]
-                                        stall_pt["observed_window_end_secs"] = wl["observed_window_end_secs"]
-                                    progress_samples.append(stall_pt)
-                    finally:
-                        poll_summary = poller.stop() if poller is not None else None
-                        if fault_active:
-                            rec_info = dict(self._fault_controller("recover", dict(spec)) or {})
-                            fault_info.update(rec_info)
-                    if poll_summary is not None and int(poll_summary.get("dangling_threads", 0)) > 0:
-                        dangling_names = ", ".join(poll_summary.get("dangling_thread_names") or [])
-                        raise ProbeError(
-                            f"AdminSnapshotPoller left {poll_summary['dangling_threads']} live thread(s) "
-                            f"after {self._poller_join_timeout_seconds:.2f}s stop timeout ({dangling_names}); "
-                            "aborting phase to prevent Mode A contamination",
-                            "FAIL",
-                            cleanup_status="FAIL",
-                        )
-                    status_after = (
-                        admin.admin("/rustfs/admin/v5/scanner?view=DETAIL") if mode == "B" else {}
-                    )
-                    snap_end = collector.collect_once()
-                    phase_entry: dict[str, Any] = {
-                        **spec,
-                        "workloads": workloads,
-                        "host_telemetry": self._summarize_host_window(snap_start, snap_end),
-                        "progress_samples": progress_samples,
-                    }
-                    if measured_stalls and len(measured_stalls) == len(workloads):
-                        phase_entry["foreground_stall_secs"] = max(measured_stalls)
-                    if mode == "B":
-                        phase_entry["scanner_status_before"] = status_before
-                        phase_entry["scanner_status_after"] = status_after
-                        phase_entry["admin_polling"] = poll_summary
-                        phase_entry["ec_heal_fault"] = fault_info
-                    phases.append(phase_entry)
+                                        wl["window_start_secs"] = wl_start
+                                        wl["window_end_secs"] = wl_end
+                                    if wl.get("duration_seconds") is None and wl_end > wl_start:
+                                        wl["duration_seconds"] = wl_end - wl_start
+                                    workloads.append(wl)
+                                    wl_progress = wl.get("progress_samples")
+                                    if isinstance(wl_progress, list) and wl_progress:
+                                        for pt in wl_progress:
+                                            if isinstance(pt, Mapping):
+                                                progress_samples.append(
+                                                    {
+                                                        "workload_id": wl["workload_id"],
+                                                        "method": method,
+                                                        "object_size": wl.get("object_size", resolved_size),
+                                                        **dict(pt),
+                                                    }
+                                                )
+                                    source_fmt = str(wl.get("source_format") or "").strip().lower()
+                                    is_summary_only = source_fmt in {"summary", "text-summary", "warp-summary-json"}
+                                    raw_stall = None if is_summary_only else wl.get("max_stall_secs")
+                                    if raw_stall is None and not is_summary_only:
+                                        raw_stall = wl.get("stall_secs")
+                                    if (
+                                        isinstance(raw_stall, (int, float))
+                                        and not isinstance(raw_stall, bool)
+                                        and math.isfinite(float(raw_stall))
+                                        and float(raw_stall) >= 0.0
+                                    ):
+                                        measured_stalls.append(float(raw_stall))
+
+                                    if mode == "B":
+                                        # Sample Scanner and EC Heal progress DURING active fault and
+                                        # foreground window (strictly before recovery runs).
+                                        cur_st_raw = admin.admin("/rustfs/admin/v5/scanner?view=DETAIL")
+                                        status_after = cur_st_raw
+                                        scanner_window_samples.append(
+                                            _scanner_window_point(
+                                                parse_scanner_status(cur_st_raw),
+                                                sampled_at_secs=wl_end,
+                                                stage="foreground_workload",
+                                                workload_id=str(wl["workload_id"]),
+                                            )
+                                        )
+                                        obs_mid = dict(
+                                            self._fault_controller(
+                                                "observe",
+                                                {
+                                                    **dict(spec),
+                                                    "stage": "foreground_workload",
+                                                    "workload_id": str(wl["workload_id"]),
+                                                },
+                                            )
+                                            or {}
+                                        )
+                                        heal_window_samples.append(
+                                            _heal_window_point(
+                                                obs_mid,
+                                                fault_info,
+                                                sampled_at_secs=wl_end,
+                                                stage="foreground_workload",
+                                                workload_id=str(wl["workload_id"]),
+                                            )
+                                        )
+                        except BaseException as exc:  # noqa: BLE001
+                            primary_exc = exc
+                        finally:
+                            poll_summary = poller.stop() if poller is not None else None
+                            if poll_summary is not None:
+                                self.evidence.save(
+                                    f"chaos-g{spec['group']}-p{spec['phase']}-admin-polling",
+                                    poll_summary,
+                                )
+                            if recovery_armed:
+                                recovery_started_secs = max(0.0, self._clock_fn() - phase_start)
+                                try:
+                                    recovery_info = dict(self._fault_controller("recover", dict(spec)) or {})
+                                except Exception as rec_exc:  # noqa: BLE001
+                                    recovery_error = f"{type(rec_exc).__name__}: {rec_exc}"
+                                    recovery_info = {"fault_recovered": False, "recovery_error": recovery_error}
+                                if recovery_error is None and recovery_info.get("fault_recovered") is True:
+                                    unrecovered_fault_spec = None
+
+                        if recovery_armed and (
+                            unrecovered_fault_spec is not None or recovery_info.get("fault_recovered") is not True
+                        ):
+                            suffix = (
+                                f" (triggered after {type(primary_exc).__name__}: {primary_exc})"
+                                if primary_exc is not None
+                                else ""
+                            )
+                            raise ProbeError(
+                                f"Mode B group={spec['group']} phase={spec['phase']} degraded-pool fault recovery "
+                                f"was not confirmed (fault_recovered={recovery_info.get('fault_recovered')!r}, "
+                                f"error={recovery_error!r}); aborting immediately before subsequent phases{suffix}",
+                                "FAIL",
+                                cleanup_status="FAIL",
+                            )
+                        if primary_exc is not None:
+                            raise primary_exc
+                        if poll_summary is not None and int(poll_summary.get("dangling_threads", 0)) > 0:
+                            dangling_names = ", ".join(poll_summary.get("dangling_thread_names") or [])
+                            raise ProbeError(
+                                f"AdminSnapshotPoller left {poll_summary['dangling_threads']} live thread(s) "
+                                f"after {self._poller_join_timeout_seconds:.2f}s stop timeout ({dangling_names}); "
+                                "aborting phase to prevent Mode A contamination",
+                                "FAIL",
+                                cleanup_status="FAIL",
+                            )
+                        snap_end = collector.collect_once()
+                        phase_entry: dict[str, Any] = {
+                            **spec,
+                            "workloads": workloads,
+                            "host_telemetry": self._summarize_host_window(snap_start, snap_end),
+                            "progress_samples": progress_samples,
+                        }
+                        if measured_stalls and len(measured_stalls) == len(workloads):
+                            phase_entry["foreground_stall_secs"] = max(measured_stalls)
+                        if mode == "B":
+                            in_win_healed_before = heal_window_samples[0]["healed_items"] if heal_window_samples else 0
+                            in_win_healed_after = heal_window_samples[-1]["healed_items"] if heal_window_samples else 0
+                            in_win_healed_delta = max(0, in_win_healed_after - in_win_healed_before)
+                            in_win_heal_errors = max(
+                                (int(pt["heal_errors"]) for pt in heal_window_samples),
+                                default=0,
+                            )
+                            phase_entry["scanner_status_before"] = status_before
+                            phase_entry["scanner_status_after"] = status_after
+                            phase_entry["scanner_window_samples"] = scanner_window_samples
+                            phase_entry["admin_polling"] = poll_summary
+                            phase_entry["ec_heal_fault"] = {
+                                **fault_info,
+                                "fault_injected_at_secs": fault_injected_at_secs,
+                                "healed_items_before": in_win_healed_before,
+                                "healed_items_after": in_win_healed_after,
+                                "healed_items_delta": in_win_healed_delta,
+                                "heal_errors": in_win_heal_errors,
+                                "heal_window_samples": heal_window_samples,
+                                "recovery_started_secs": recovery_started_secs,
+                                "fault_recovered": recovery_info.get("fault_recovered") is True,
+                                "recovery": recovery_info,
+                            }
+                        phases.append(phase_entry)
+                finally:
+                    if unrecovered_fault_spec is not None and self._fault_controller is not None:
+                        try:
+                            last_rec = dict(self._fault_controller("recover", dict(unrecovered_fault_spec)) or {})
+                            if last_rec.get("fault_recovered") is True:
+                                unrecovered_fault_spec = None
+                        except Exception:  # noqa: BLE001
+                            pass
                 collector.stop()
                 cleanup_report = self._cleanup_cluster(admin)
+                if unrecovered_fault_spec is not None:
+                    cleanup_report = {
+                        **cleanup_report,
+                        "status": "FAIL",
+                        "unrecovered_fault": dict(unrecovered_fault_spec),
+                    }
                 cleanup_done = True
                 return {"phases": phases, "cleanup": cleanup_report}
 
@@ -955,6 +1397,7 @@ def execute_perf_case(
             media=media,
             thresholds=thresholds,
             historical_baseline=historical_baseline,
+            environment_profile=environment_profile,
         )
         eval_file = evidence.save("gate-evaluation", evaluation)
 
