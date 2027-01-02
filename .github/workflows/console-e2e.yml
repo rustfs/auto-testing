@@ -75,10 +75,6 @@ jobs:
 
       - name: Build the Console static export
         working-directory: console-source
-        # Static exports do not receive the endpoint meta tags injected by RustFS.
-        env:
-          NEXT_PUBLIC_S3_ENDPOINT: http://127.0.0.1:19000
-          NEXT_PUBLIC_STS_ENDPOINT: http://127.0.0.1:19000
         run: |
           pnpm ci
           pnpm build
@@ -92,7 +88,7 @@ jobs:
         working-directory: console-e2e
         run: npx playwright install --with-deps chromium
 
-      - name: Extract the V5 server for bucket tests
+      - name: Verify and extract the historical and current test servers
         working-directory: ${{ runner.temp }}
         run: |
           # rustfs/rustfs d56eac3, nightly-gnu run 52561222186, attempt 1.
@@ -100,19 +96,30 @@ jobs:
           curl -fsSL --retry 3 -o rustfs.deb \
             "https://dl.rustfs.com/artifacts/rustfs/packages/nightly/runs/52561222186/1/$digest/rustfs.deb"
           echo "$digest  rustfs.deb" | sha256sum --check
-          dpkg-deb --extract rustfs.deb bucket-rustfs
+          dpkg-deb --extract rustfs.deb account-info-rustfs
+
+          # rustfs/rustfs f14cdb4491491dd8898b3d7a617ef53ca8adeef2, immutable validation run 53292033751.
+          digest=def34eee6e8c7c6beda4b01aed8c28703e1c18dfd900266185349d2e8f20de58
+          curl -fsSL --retry 3 -o current.deb \
+            "https://dl.rustfs.com/artifacts/rustfs/packages/validation/runs/53292033751/1/$digest/rustfs.deb"
+          echo "$digest  current.deb" | sha256sum --check
+          dpkg-deb --extract current.deb bucket-rustfs
 
       - name: Start disposable RustFS servers
         run: |
           docker compose up -d --wait --wait-timeout 180
           curl --noproxy '*' -fsS --retry 30 --retry-all-errors --retry-delay 1 \
             http://127.0.0.1:19000/health/ready | jq -e '.ready == true and .status == "ok"'
+          curl --noproxy '*' -fsS --retry 30 --retry-all-errors --retry-delay 1 \
+            http://127.0.0.1:29001/health/ready | jq -e '.ready == true'
 
       - name: Run Console E2E suite
         working-directory: console-e2e
         env:
           CONSOLE_URL: http://127.0.0.1:9001
-          BUCKET_CONSOLE_URL: http://127.0.0.1:19001
+          ACCOUNT_INFO_CONSOLE_URL: http://127.0.0.1:19001
+          BUCKET_CONSOLE_URL: http://127.0.0.1:29001
+          RUSTFS_CONSOLE_3633: "1"
           BUCKET_CONSOLE_DIST: ${{ github.workspace }}/console-source/out/rustfs/console
           RUSTFS_CONSOLE_10810: "1"
           RUSTFS_KMS_KEY_DIR: /data/.kms
