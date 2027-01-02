@@ -11,6 +11,9 @@ on:
       - test_encrypted_version_reads.py
       - test_sse_contract_cases.py
       - test_validation_kms.sh
+      - scripts/validation_v5.py
+      - scripts/validation_kms_driver.py
+      - scripts/prepare_validation_signer.sh
       - .github/workflows/kms-script-tests.yml
   push:
     branches: [main]
@@ -23,6 +26,9 @@ on:
       - test_encrypted_version_reads.py
       - test_sse_contract_cases.py
       - test_validation_kms.sh
+      - scripts/validation_v5.py
+      - scripts/validation_kms_driver.py
+      - scripts/prepare_validation_signer.sh
       - .github/workflows/kms-script-tests.yml
 
 permissions:
@@ -36,6 +42,9 @@ jobs:
       - uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7
         with:
           persist-credentials: false
+      - name: Prepare V5 request signing
+        run: bash scripts/prepare_validation_signer.sh
+
       - name: Validate shell syntax
         run: bash -n rustfs-kms-test.sh
       - name: Test presigned KMS case without a server

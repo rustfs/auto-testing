@@ -186,7 +186,7 @@ def run_branch(args, topology, nodes, branch, donor):
             node, disk = member["node"], member["disk"]
             original_format = next(item for item in before[node]["formats"] if item["disk"] == disk)
             fleet.start()
-            original = member_state(fleet.record("original-member-Admin", probe.admin("/rustfs/admin/v3/info", [], b"", method="GET")),
+            original = member_state(fleet.record("original-member-Admin", probe.admin("/rustfs/admin/v5/cluster", [("view", "DETAIL")], b"", method="GET")),
                                     target, len(target["cohort"]))
             fleet.stop()
             replacement_node = node
@@ -207,7 +207,7 @@ def run_branch(args, topology, nodes, branch, donor):
                 current = next(item for item in state["formats"] if item["disk"] == disk)
                 require(state.get("originalArchiveUnchanged") is True and current.get("sha256") == foreign["sha256"]
                         and current.get("value") == foreign["value"], "candidate altered or reidentified foreign/future format")
-                samples.append(refusal(fleet.record("structured-format-refusal", probe.admin("/rustfs/admin/v3/info", [], b"", method="GET")),
+                samples.append(refusal(fleet.record("structured-format-refusal", probe.admin("/rustfs/admin/v5/cluster", [("view", "DETAIL")], b"", method="GET")),
                     target, original["endpoint"], foreign))
                 if time.monotonic() >= deadline: break
                 time.sleep(5)
@@ -252,7 +252,7 @@ def run_branch(args, topology, nodes, branch, donor):
                 result["failureEvidenceError"] = str(evidence_error)
     finally:
         for path, token in active:
-            try: fleet.record("stop-unresolved", probe.admin(path, [("clientToken", token), ("forceStop", "true")], b""))
+            try: fleet.record("stop-unresolved", probe.admin(path, [("jobId", token), ("cancel", "true")], b""))
             except Exception as exc: fleet.record("stop-error", {"error": str(exc)})
         if replacement_node:
             try:

@@ -7,8 +7,9 @@
 #   1. Cleanup: stop & purge rustfs, remove data dirs on all nodes
 #   2. Download the RustFS package on all nodes
 #   3. Install RustFS on all nodes (dpkg -i), recreate volume dirs
-#   4. Write /etc/default/rustfs (4-node x 4-drive MNMD), start all nodes
-#      in parallel and verify the service is Running
+#   4. Write /etc/default/rustfs (4-node x 4-drive MNMD), grant systemd
+#      ReadWritePaths for /data/rustfsN, start all nodes in parallel and
+#      verify the service is Running
 #   5. Run the benchmark (warp GET/PUT/MIXED via rustfs-performance-testing.sh)
 #   6. Analyze results (summary.tsv / summary.md)
 #   7. Final cleanup: stop & purge rustfs, remove data dirs
@@ -65,6 +66,11 @@ VOLUMES="http://rustfs-node{1...4}:9000/data/rustfs{1...4}/mnmd"
 
 # RustFS service configuration (written to /etc/default/rustfs)
 RUSTFS_CONFIG_FILE="/etc/default/rustfs"
+# Packaged rustfs.service uses ProtectSystem=strict and only grants
+# /data/rustfs by default. Step 3 removes rustfs.service.d, so step 4 must
+# restore writable access to the performance data-disk mounts before start.
+RUSTFS_SYSTEMD_DROPIN_DIR="/etc/systemd/system/rustfs.service.d"
+RUSTFS_SYSTEMD_PATHS_DROPIN="${RUSTFS_SYSTEMD_DROPIN_DIR}/20-performance-data-paths.conf"
 RUSTFS_SERVICE="rustfs"
 RUSTFS_PACKAGE_NAME="rustfs"
 RUSTFS_USER="rustfs"
@@ -190,14 +196,30 @@ RUSTFS_VOLUMES="${VOLUMES}"
 RUSTFS_ADDRESS="${RUSTFS_ADDRESS}"
 RUSTFS_CONSOLE_ADDRESS="${RUSTFS_CONSOLE_ADDRESS}"
 RUSTFS_CONSOLE_ENABLE=${RUSTFS_CONSOLE_ENABLE}
+RUSTFS_ADMIN_LEGACY_ON_S3=false
 RUSTFS_OBS_LOGGER_LEVEL=${RUSTFS_OBS_LOGGER_LEVEL}
 RUSTFS_OBS_LOG_DIRECTORY="${RUSTFS_OBS_LOG_DIRECTORY}"
 EOF
 }
 
+# Mount points the packaged unit must be allowed to write. Grant the disk
+# roots (/data/rustfsN), not the mnmd subdirectories: ReadWritePaths covers
+# children, and the helper refresh-systemd-paths rejects these mounts because
+# they are owned by rustfs rather than root.
+performance_data_mounts() {
+  local i mounts=()
+  [[ "${DRIVES_PER_NODE}" =~ ^[1-9][0-9]*$ ]] \
+    || die "DRIVES_PER_NODE must be a positive integer, got: ${DRIVES_PER_NODE}"
+  for i in $(seq 1 "${DRIVES_PER_NODE}"); do
+    mounts+=("/data/rustfs${i}")
+  done
+  printf '%s' "${mounts[*]}"
+}
+
 write_rustfs_config() {
-  local node="$1" body
+  local node="$1" body mounts
   body="$(rustfs_config_body)"
+  mounts="$(performance_data_mounts)"
   log "${node}: writing config ${RUSTFS_CONFIG_FILE}"
   {
     printf 'set -euo pipefail\n'
@@ -205,6 +227,11 @@ write_rustfs_config() {
     printf '%s tee %s >/dev/null <<RUSTFS_EOF\n' '${SUDO}' "${RUSTFS_CONFIG_FILE}"
     printf '%s' "${body}"
     printf '\nRUSTFS_EOF\n'
+    printf '%s mkdir -p %s\n' '${SUDO}' "${RUSTFS_SYSTEMD_DROPIN_DIR}"
+    printf '%s tee %s >/dev/null <<RUSTFS_DROPIN_EOF\n' '${SUDO}' "${RUSTFS_SYSTEMD_PATHS_DROPIN}"
+    printf '[Service]\n'
+    printf 'ReadWritePaths=%s\n' "${mounts}"
+    printf 'RUSTFS_DROPIN_EOF\n'
     printf '${SUDO} systemctl daemon-reload\n'
   } | run_remote "${node}"
 }
@@ -460,7 +487,7 @@ EOF
 }
 
 step4_configure_start() {
-  log "step 4: write config, start and verify the service on all nodes"
+  log "step 4: write config, grant data-disk ReadWritePaths, start and verify the service on all nodes"
   enforce_hosts_map
   local node pids=() i=0 fail=0 pid
   for node in "${NODES[@]}"; do

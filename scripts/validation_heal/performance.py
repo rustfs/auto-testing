@@ -274,13 +274,13 @@ def run_phase(spec, fleet, probe, binding, bucket, expected, load_bucket, hardwa
         observed = fleet.record("warmup-" + label, probe.s3("get_object", {"Bucket": load_bucket, "Key": f"load/{index:02d}.bin"}))
         require(observed.get("acknowledged") is True and observed.get("payload") == load_manifest(load_bucket)[index]["payload"], "fixed warmup failed")
     initial_metrics = sample_metrics(fleet, "metrics-before-" + label)
-    path, token, windows, terminal = "/rustfs/admin/v3/heal/" + quote(bucket, safe=""), None, [], None
+    path, token, windows, terminal = "heal/" + quote(bucket, safe=""), None, [], None
     repair_started = None
     if spec["mode"] == "B":
         repair_started = time.monotonic()
         start = fleet.record("trigger-" + label, probe.admin(path, [], json.dumps({**BASE_OPTIONS, "recursive": True}).encode()))
         require(start.get("httpStatus") == 200 and isinstance(start.get("response"), dict), "ABBA repair admission failed")
-        token = start["response"].get("clientToken")
+        token = start["response"].get("jobId")
         require(isinstance(token, str) and token, "ABBA repair omitted task identity")
         active.append((path, token))
     else: idle_fleet(fleet, binding)
@@ -293,7 +293,7 @@ def run_phase(spec, fleet, probe, binding, bucket, expected, load_bucket, hardwa
                    for sequence in range(PROTOCOL["secondsPerPhase"] * PROTOCOL["requestsPerSecond"])]
         while not all(future.done() for future in futures) or token and terminal is None:
             if token and terminal is None:
-                observed = fleet.record("performance-running-" + label, probe.admin(path, [("clientToken", token)], b""))
+                observed = fleet.record("performance-running-" + label, probe.admin(path, [("jobId", token)], b""))
                 require(observed.get("httpStatus") == 200 and isinstance(observed.get("response"), dict), "ABBA task status failed")
                 windows.append(observed)
                 if observed["response"].get("summary") != "running":
@@ -407,7 +407,7 @@ def run(args, nodes):
         except Exception as error: result["failureEvidenceError"] = str(error)
     finally:
         for path, token in active:
-            try: fleet.record("stop-unresolved", probe.admin(path, [("clientToken", token), ("forceStop", "true")], b""))
+            try: fleet.record("stop-unresolved", probe.admin(path, [("jobId", token), ("cancel", "true")], b""))
             except Exception as exc: fleet.record("stop-error", {"error": str(exc)})
         result["cleanup"] = "PASS" if fleet.cleanup() else "FAIL"
         fleet.record("topology-result", result)

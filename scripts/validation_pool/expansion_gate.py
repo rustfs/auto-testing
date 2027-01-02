@@ -46,6 +46,7 @@ from .expansion_console import (
     diagnostic_messages,
     matches_diagnostic,
 )
+from .expansion_v5 import ExpansionControl
 from .expansion_disk import capture_object, capture_pools
 from .expansion_mounts import FixtureDrives
 from .pool_status import (
@@ -56,6 +57,7 @@ from .pool_status import (
 )
 
 ADMIN = "/rustfs/admin/v3"
+ADMIN_V5 = "/rustfs/admin/v5/"
 CONFIG_PATH = "/etc/rustfs-gate/startup.env"
 BUCKET = "expansion-fixtures"
 VERSION_BUCKET = "expansion-versions"
@@ -793,6 +795,8 @@ class Fixture:
     ):
         self.sandbox = sandbox
         self.binary = binary
+        self.historical_nodes = set()
+        self.controls = {}
         self.image = image
         self.evidence = evidence
         self.nodes = tuple(nodes)
@@ -893,11 +897,13 @@ class Fixture:
     def start_new(self, nodes, *, binary: Path | None = None) -> None:
         # The minimal Ubuntu image has no CA bundle for the internode HTTP client.
         ca_bundle = Path(ssl.get_default_verify_paths().cafile or httpsession.get_cert_path(True)).resolve(strict=True)
+        historical = binary is not None and binary != self.binary
         console_args = (
-            ("--publish", "127.0.0.1::9001", "--env", "RUSTFS_CONSOLE_ADDRESS=0.0.0.0:9001",
-             "--env", "RUSTFS_CONSOLE_ENABLE=true")
-            if self.console else ("--env", "RUSTFS_CONSOLE_ENABLE=false")
+            "--publish", "127.0.0.1::9001", "--env", "RUSTFS_CONSOLE_ADDRESS=0.0.0.0:9001",
+            "--env", f"RUSTFS_CONSOLE_ENABLE={str(self.console).lower()}",
         )
+        if not historical:
+            console_args += ("--env", "RUSTFS_ADMIN_LEGACY_ON_S3=false")
         for node in nodes:
             env = os.environ | self.server_env | {
                 "RUSTFS_ACCESS_KEY": self.credentials.access_key,
@@ -928,6 +934,11 @@ class Fixture:
                 env=env,
             )
             self.started.append(node)
+            self.controls.pop(node, None)
+            if historical:
+                self.historical_nodes.add(node)
+            else:
+                self.historical_nodes.discard(node)
 
     def replace_binary(self, nodes: tuple[int, ...], binary: Path, label: str) -> None:
         """Restart the selected services on the same drives and boot config."""
@@ -964,12 +975,13 @@ class Fixture:
         data = None if payload is None else json.dumps(payload).encode()
         headers = {"Content-Type": "application/json"} if data is not None else {}
         request = AWSRequest(method=method, url=url, data=data, headers=headers)
-        if path.startswith(ADMIN):
+        signed_admin = path.startswith((ADMIN + "/", ADMIN_V5))
+        if signed_admin:
             S3SigV4Auth(self.credentials, "s3", "us-east-1").add_auth(request)
         try:
             reply = self.http.open(
                 urllib.request.Request(url, data, dict(request.headers), method=method),
-                timeout=90 if path.startswith(ADMIN) else 2,
+                timeout=90 if signed_admin else 2,
             )
         except urllib.error.HTTPError as error:
             reply = error
@@ -999,7 +1011,18 @@ class Fixture:
 
         wait_for(f"S3 readiness on nodes {nodes}", all_ready)
 
+    def v5(self, node: int, method: str, resource: str, body=None, query=""):
+        if node in self.historical_nodes:
+            raise ValueError("a historical node cannot receive a V5 operation")
+        path = ADMIN_V5 + resource + ("?" + query if query else "")
+        code, raw = self.request(self.endpoint(node, 9001), method, path, body)
+        return code, json.loads(raw) if raw else {}
+
     def admin(self, node: int, method: str, path: str, body=None):
+        if node not in self.historical_nodes:
+            if node not in self.controls:
+                self.controls[node] = ExpansionControl(lambda *args: self.v5(node, *args))
+            return self.controls[node].request(method, path, body)
         code, raw = self.request(self.endpoint(node), method, ADMIN + path, body)
         try:
             document = json.loads(raw)
@@ -1656,7 +1679,11 @@ def verify_rebalance_conflict_during_maintenance(cluster, coordinator: int) -> N
             f"rebalance/start during active maintenance was not rejected cleanly: HTTP {code}: {reply}",
         )
         require(
-            re.search(r"maintenance", diagnostic_messages(reply), re.I),
+            re.search(r"maintenance", diagnostic_messages(reply), re.I)
+            or (code == 409 and isinstance(reply, dict) and reply.get("error", {}).get("status") == "ABORTED"
+                and [item.get("reason") for item in reply["error"].get("details", [])] == ["OPERATION_ABORTED"]
+                and cluster.admin_ok(coordinator, "GET", "/pools/maintenance/status").get("maintenanceId")
+                == entered.get("maintenanceId") and bool(entered.get("maintenanceId"))),
             f"rebalance/start conflict rejection lacked maintenance diagnostic: {reply}",
         )
     finally:
@@ -3006,7 +3033,10 @@ def probe_delete_recovery_status(
     if callable(admin_fn):
         attempts: list[dict[str, object]] = []
         healthy_without_section = False
-        for method, path in DELETE_RECOVERY_STATUS_ENDPOINTS:
+        endpoints = DELETE_RECOVERY_STATUS_ENDPOINTS
+        if isinstance(cluster, Fixture) and node not in cluster.historical_nodes:
+            endpoints = (("GET", "/scanner/status"),)
+        for method, path in endpoints:
             code, document = admin_fn(node, method, path)
             if code == 200 and isinstance(document, Mapping):
                 if _find_delete_recovery_section(document) is not None:
@@ -4670,7 +4700,8 @@ def begin_negative(cluster, mismatch: str, mode: str) -> None:
         final_runtime["topologyGeneration"] == original_runtime["topologyGeneration"]
         and final_runtime["activeVolumes"] == original_runtime["activeVolumes"]
         and final_runtime["active"] is False
-        and final_runtime.get("pendingCommit") is None,
+        and (final_runtime.get("pendingCommit") is False if final_runtime.get("name") == "poolMaintenance"
+             else final_runtime.get("pendingCommit") is None),
         "Rejected hot reload advanced or left a pending runtime topology",
     )
     unstaged_nodes = tuple(node for node in start if node not in staged_existing_nodes)

@@ -374,7 +374,7 @@ def wait_all_members_online(probe, fleet, snapshot, label):
                     "NOT_OBSERVED: multi-loss full-member startup exceeded 90 seconds")
             reader = Probe(probe.binding, endpoint)
             observed = fleet.record("multi-loss-members-" + label + "-" + endpoint,
-                reader.admin("/rustfs/admin/v3/info", [], b"", method="GET"))
+                reader.admin("/rustfs/admin/v5/cluster", [("view", "DETAIL")], b"", method="GET"))
             views[endpoint] = validate_all_members_online(observed, snapshot)
         proof = fleet.record("multi-loss-members-proof-" + label,
             {"views": views, "allEndpointViewsOnline": all(
@@ -1062,11 +1062,11 @@ def run_topology(args, topology, nodes, fixture):
                         option_overrides={"recursive": False}, admissions=admissions)
                     if status.get("admissionState") == "coordination-rejected":
                         require(len(admissions) == admissions_before_attempt + 1
-                                and admissions[-1]["clientToken"] not in {item["clientToken"]
+                                and admissions[-1]["jobId"] not in {item["jobId"]
                                     for item in admissions[:admissions_before_attempt]},
                                 "restored writable repair lacks a fresh unique task identity")
                     else:
-                        require(len(admissions) >= 2 and admissions[-1]["clientToken"] != admissions[-2]["clientToken"],
+                        require(len(admissions) >= 2 and admissions[-1]["jobId"] != admissions[-2]["jobId"],
                                 "restored writable repair reused the failed task identity")
                     status = restored_status
                     fleet.stop()
@@ -1122,7 +1122,7 @@ def run_topology(args, topology, nodes, fixture):
                     modes = (1,) if branch == "normal-repeat" else (2,)
                     if branch in {"repeat-after-restart", "versioned-repeat"}:
                         modes = (1, 2)
-                    first_token = admissions[-1]["clientToken"]
+                    first_token = admissions[-1]["jobId"]
                     for mode in modes:
                         # Restart the same run-owned units, keeping disks and
                         # candidate identity, before the process repeat branch.
@@ -1137,8 +1137,8 @@ def run_topology(args, topology, nodes, fixture):
                             fleet.record("process-restart-proof", {"before": old_processes, "after": new_processes})
                         repeat = run_task(probe, fleet, plan["scope"], mode, active,
                             option_overrides={"recursive": plan["recursive"]}, admissions=admissions)
-                        require(admissions[-1]["clientToken"] != first_token
-                                and len({entry["clientToken"] for entry in admissions}) == len(admissions),
+                        require(admissions[-1]["jobId"] != first_token
+                                and len({entry["jobId"] for entry in admissions}) == len(admissions),
                                 "repeat task reused a token instead of admitting independent responsibility")
                         proof = validate_version_receipts(repeat, bucket, plan["expected"], mode)
                         fleet.stop()
@@ -1197,7 +1197,7 @@ def run_topology(args, topology, nodes, fixture):
     finally:
         for path, token in active:
             try:
-                fleet.record("stop-unresolved", probe.admin(path, [("clientToken", token), ("forceStop", "true")], b""))
+                fleet.record("stop-unresolved", probe.admin(path, [("jobId", token), ("cancel", "true")], b""))
             except Exception as exc:
                 fleet.record("stop-error", {"error": str(exc)})
         cleaned = fleet.cleanup() if lock_context is None else cleanup_locked_fleet(probe, fleet, bucket, lock_context)

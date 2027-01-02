@@ -41,7 +41,19 @@ class DeleteResidueUpgradeTest(unittest.TestCase):
         self.sidecar.touch()
 
     def verify(self, first="inspect", previous=None):
-        return case.verify_bucket(self.client, self.metadata, self.bucket, first, self.version, previous)
+        return case.verify_bucket(self.client, self.metadata, self.bucket, first, self.version, previous, admin=self.client, legacy=True)
+
+    def test_v5_requires_complete_read_only_evidence_from_management(self):
+        admin = Mock()
+        admin.request.side_effect = [reply(body=self.page), reply(body=self.inspect),
+                                     reply(body={**self.inspect, "etag": "unexpected"})]
+        for operation, route in (("list", "deleteResidues"), ("inspect", "deleteResidueInspection")):
+            self.assertEqual(case.read_incarnation(admin, self.bucket, operation), self.identity)
+            self.assertEqual(admin.request.call_args.args, ("GET", "/rustfs/admin/v5/" + route))
+            if operation == "list":
+                self.assertEqual(admin.request.call_args.kwargs["query"]["view"], "DETAIL")
+        with self.assertRaises(CaseFailed):
+            case.read_incarnation(admin, self.bucket, "inspect")
 
     def test_independent_first_requests(self):
         self.assertEqual(len(case.BUCKETS), 4)

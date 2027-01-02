@@ -601,5 +601,87 @@ class PerformanceEnvironmentTests(unittest.TestCase):
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
 
 
+class PerformanceSystemdPathTests(unittest.TestCase):
+    script = ROOT / "rustfs_performance_test.sh"
+
+    def run_sourced(self, body, extra_env=None):
+        environment = {**os.environ, "RUSTFS_PERF_SCRIPT_SOURCE_ONLY": "1"}
+        if extra_env:
+            environment.update(extra_env)
+        return subprocess.run(
+            ["bash", "-c", body, "bash", str(self.script)],
+            env=environment, capture_output=True, text=True, timeout=10,
+        )
+
+    def capture_write_config(self, drives=None):
+        extra_env = {}
+        if drives is not None:
+            extra_env["RUSTFS_DRIVES_PER_NODE"] = str(drives)
+        result = self.run_sourced(
+            r'''
+set -Eeuo pipefail
+RUSTFS_PERF_SCRIPT_SOURCE_ONLY=1 source "$1"
+run_remote() {
+  local node="$1"
+  cat
+}
+write_rustfs_config fixture-node
+''',
+            extra_env,
+        )
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        return result.stdout
+
+    def test_step4_grants_default_data_disk_mounts_before_reload(self):
+        remote = self.capture_write_config()
+        config_at = remote.find("tee /etc/default/rustfs")
+        dropin_at = remote.find("tee /etc/systemd/system/rustfs.service.d/20-performance-data-paths.conf")
+        reload_at = remote.find("systemctl daemon-reload")
+        self.assertGreaterEqual(config_at, 0, remote)
+        self.assertGreater(dropin_at, config_at, remote)
+        self.assertGreater(reload_at, dropin_at, remote)
+        self.assertIn("ReadWritePaths=/data/rustfs1 /data/rustfs2 /data/rustfs3 /data/rustfs4", remote)
+        self.assertNotIn("/data/rustfs1/mnmd", remote.split("ReadWritePaths=", 1)[1])
+        self.assertNotIn("refresh-systemd-paths", remote)
+        self.assertNotIn("ProtectSystem=", remote)
+
+    def test_readwrite_paths_follow_configured_drive_count(self):
+        remote = self.capture_write_config(drives=2)
+        self.assertIn("ReadWritePaths=/data/rustfs1 /data/rustfs2\n", remote)
+        self.assertNotIn("/data/rustfs3", remote.split("ReadWritePaths=", 1)[1])
+        self.assertNotIn("/data/rustfs4", remote.split("ReadWritePaths=", 1)[1])
+
+    def test_step3_still_removes_stale_unit_overrides(self):
+        script = self.script.read_text()
+        self.assertIn("rm -f /etc/systemd/system/rustfs.service", script)
+        self.assertIn("rm -rf /etc/systemd/system/rustfs.service.d", script)
+
+    def test_step4_writes_dropin_before_starting_the_service(self):
+        result = self.run_sourced(
+            r'''
+set -Eeuo pipefail
+RUSTFS_PERF_SCRIPT_SOURCE_ONLY=1 source "$1"
+NODES=(node-a)
+ASSUME_YES=1
+DRY_RUN=0
+enforce_hosts_map() { :; }
+wait_service_active() { :; }
+verify_service_running() { :; }
+run_remote() {
+  local node="$1"
+  printf 'CONFIG %s\n' "${node}"
+  cat >/dev/null
+}
+service_action() {
+  printf 'START %s %s\n' "$1" "$2"
+}
+step4_configure_start
+'''
+        )
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertLess(result.stdout.find("CONFIG node-a"), result.stdout.find("START start node-a"))
+        self.assertIn("step 4 complete", result.stdout)
+
+
 if __name__ == "__main__":
     unittest.main()

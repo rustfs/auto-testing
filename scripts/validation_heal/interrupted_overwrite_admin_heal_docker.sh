@@ -4,7 +4,7 @@
 #
 # Subcases exercised on one disposable 3x2 EC:3 cluster (data=3, parity=3,
 # read_quorum=3, write_quorum=4):
-#   1. Positive: remote-node POST /rustfs/admin/v3/heal/<bucket>/<key> against
+#   1. Positive: remote-node V5 job for the exact bucket and object against
 #      [V2x2, V3x2(V2 bkp + 64-byte xl.meta.overwrite-aborted), V1x2] recovers
 #      V2 across all 6 drives and consumes both xl.meta.bkp and
 #      xl.meta.overwrite-aborted.
@@ -35,7 +35,8 @@ build_overwrite_abort_receipt() {
 heal_receipt_reports_success() {
   local status_file="$1"
   jq -e '
-    (.summary // "") == "finished"
+    ((.progress.state == "SUCCEEDED" and .progress.executionComplete and .progress.coverageComplete)
+       or (.progress.state == null and .summary == "finished"))
     and ((.outcome.counters.failed // .progress.objectsFailed // 0) == 0)
     and ((.outcome.counters.unknown // 0) == 0)
   ' "${status_file}" >/dev/null 2>&1
@@ -45,6 +46,7 @@ heal_receipt_reports_failure() {
   local status_file="$1"
   jq -e '
     ((.outcome.counters.failed // .progress.objectsFailed // 0) > 0)
+    or (.progress.state | IN("FAILED", "PARTIAL", "CANCELLED"))
     or ((.summary // "") == "failed")
     or ((.summary // "") == "stopped")
     or ((.detail // "") | length > 0)
@@ -235,24 +237,24 @@ assert_no_overwrite_residue() {
 }
 
 trigger_and_poll_admin_heal() {
-  local ep="$1" bucket="$2" key="$3" label="$4"
-  local body='{"recursive":false,"dryRun":false,"remove":false,"recreate":false,"scanMode":0}'
-  local hash token status_file="${evidence}/${label}-heal-status.json" deadline=$((SECONDS + 120))
-  hash="$(printf '%s' "${body}" | openssl dgst -sha256 | awk '{print $NF}')"
-  expect_status 200 -X POST \
-    -H 'Content-Type: application/json' \
-    -H "x-amz-content-sha256: ${hash}" \
-    --data-binary "${body}" \
-    "${ep}/rustfs/admin/v3/heal/${bucket}/${key}"
-  cp "${evidence}/last-response" "${evidence}/${label}-heal-trigger.json"
-  token="$(jq -er '.clientToken // empty' "${evidence}/${label}-heal-trigger.json")"
+  local node="$1" bucket="$2" key="$3" label="$4"
+  local ep body hash job status_file="${evidence}/${label}-heal-status.json" deadline=$((SECONDS + 120))
+  local admission="${evidence}/${label}-heal-trigger.json"
+  ep="http://$(docker port "$node" 9001/tcp)/rustfs/admin/v5"
+  body=$(jq -nc --arg bucket "$bucket" --arg key "$key" '
+    {bucket:$bucket,prefix:$key,requireNew:true,options:{recursive:false,dryRun:false,remove:false,recreate:false,scanMode:1}}')
+  hash=$(printf '%s' "$body" | openssl dgst -sha256 | awk '{print $NF}')
+  expect_status 200 -X POST -H 'Content-Type: application/json' -H "x-amz-content-sha256: $hash" \
+    --data-binary "$body" "$ep/healJobs?requestId=$(python3 -c 'import uuid;print(uuid.uuid4())')"
+  cp "${evidence}/last-response" "$admission"
+  job=$(jq -er --arg bucket "$bucket" --arg key "$key" 'select(.bucket == $bucket and .prefix == $key) |
+    .name | select(test("^healJobs/[0-9a-f-]{36}$"))' "$admission")
   while :; do
-    signed -o "${status_file}" -X POST \
-      -H 'Content-Type: application/json' \
-      -H "x-amz-content-sha256: ${hash}" \
-      --data-binary "${body}" \
-      "${ep}/rustfs/admin/v3/heal/${bucket}/${key}?clientToken=${token}" >/dev/null || true
-    if jq -e '(.summary // "") | IN("finished", "failed", "stopped")' "${status_file}" >/dev/null 2>&1; then
+    if signed -f -o "$status_file" "$ep/$job?view=EXECUTION" &&
+      jq -e --slurpfile started "$admission" '
+        .name == $started[0].name and .bucket == $started[0].bucket and .prefix == $started[0].prefix and
+        .etag and .etag == $started[0].etag and .taskIdDigest and .taskIdDigest == $started[0].taskIdDigest and
+        (.progress.state | IN("SUCCEEDED", "FAILED", "PARTIAL", "CANCELLED"))' "$status_file" >/dev/null; then
       return 0
     fi
     if (( SECONDS >= deadline )); then
@@ -298,11 +300,12 @@ main() {
   for index in 1 2 3; do
     node="${network}-node${index}"
     docker run --pull never -d --name "${node}" --hostname "node${index}" \
-      --network "${network}" --network-alias "node${index}" -p 127.0.0.1::9000 \
+      --network "${network}" --network-alias "node${index}" -p 127.0.0.1::9000 -p 127.0.0.1::9001 \
       -v /data/disk1 -v /data/disk2 \
       -e 'NO_PROXY=*' -e 'no_proxy=*' -e HTTP_PROXY= -e HTTPS_PROXY= -e ALL_PROXY= \
       -e http_proxy= -e https_proxy= -e all_proxy= \
       -e RUSTFS_ADDRESS=0.0.0.0:9000 -e RUSTFS_CONSOLE_ENABLE=false \
+    -e RUSTFS_CONSOLE_ADDRESS=0.0.0.0:9001 -e RUSTFS_ADMIN_LEGACY_ON_S3=false \
       -e RUSTFS_ACCESS_KEY="${access}" -e RUSTFS_SECRET_KEY="${secret}" \
       -e RUSTFS_STORAGE_CLASS_STANDARD=EC:3 -e RUSTFS_UNSAFE_BYPASS_DISK_CHECK=true \
       -e RUSTFS_HEAL_ENABLED=true -e RUSTFS_HEAL_MRF_ENABLE=false -e RUSTFS_SCANNER_ENABLED=false \
@@ -343,7 +346,7 @@ main() {
   start_cluster
 
   # Issue Admin Heal from node1 (remote to node2 which holds the aborted V3 + V2 witness).
-  trigger_and_poll_admin_heal "${endpoints[0]}" "${b_pos}" "${k_pos}" "positive"
+  trigger_and_poll_admin_heal "${containers[0]}" "${b_pos}" "${k_pos}" "positive"
   heal_receipt_reports_success "${evidence}/positive-heal-status.json" \
     || { echo "Positive Admin Heal did not report clean completion:" >&2; cat "${evidence}/positive-heal-status.json" >&2; exit 1; }
   assert_no_overwrite_residue "${b_pos}" "${k_pos}"
@@ -382,7 +385,7 @@ main() {
 
   expect_non_200 -I "${endpoints[2]}/${b_skew}/${k_skew}"
   expect_non_200 "${endpoints[2]}/${b_skew}/${k_skew}"
-  trigger_and_poll_admin_heal "${endpoints[2]}" "${b_skew}" "${k_skew}" "skew"
+  trigger_and_poll_admin_heal "${containers[2]}" "${b_skew}" "${k_skew}" "skew"
   heal_receipt_reports_failure "${evidence}/skew-heal-status.json" \
     || { echo "Clock-skew Admin Heal unexpectedly succeeded:" >&2; cat "${evidence}/skew-heal-status.json" >&2; exit 1; }
   snapshot_live_meta_hashes "${b_skew}" "${k_skew}" "${evidence}/skew-after.sha256"
@@ -421,7 +424,7 @@ main() {
 
   expect_non_200 -I "${endpoints[1]}/${b_consec}/${k_consec}"
   expect_non_200 "${endpoints[1]}/${b_consec}/${k_consec}"
-  trigger_and_poll_admin_heal "${endpoints[1]}" "${b_consec}" "${k_consec}" "consecutive"
+  trigger_and_poll_admin_heal "${containers[1]}" "${b_consec}" "${k_consec}" "consecutive"
   heal_receipt_reports_failure "${evidence}/consecutive-heal-status.json" \
     || { echo "Consecutive negative Admin Heal unexpectedly resurrected V3:" >&2; cat "${evidence}/consecutive-heal-status.json" >&2; exit 1; }
   snapshot_live_meta_hashes "${b_consec}" "${k_consec}" "${evidence}/consecutive-after.sha256"

@@ -18,13 +18,13 @@ from urllib.parse import quote
 import uuid
 
 try:
-    from .heal_probe import Probe, canonical, compare_inventories, payload, require, save
+    from .heal_probe import HealJobId, Probe, admitted_journal_task, canonical, compare_inventories, journal_status, payload, require, save
     from .heal_workload import Recorder, seed, verify_seed
     from .healthy import BASE_OPTIONS, Fleet, physical_content, validate_topology
     from .inspector import verify as verify_inspector
     from .matrix import select
 except ImportError:
-    from heal_probe import Probe, canonical, compare_inventories, payload, require, save
+    from heal_probe import HealJobId, Probe, admitted_journal_task, canonical, compare_inventories, journal_status, payload, require, save
     from heal_workload import Recorder, seed, verify_seed
     from healthy import BASE_OPTIONS, Fleet, physical_content, validate_topology
     from inspector import verify as verify_inspector
@@ -100,7 +100,7 @@ def validate_coordination_rejection(observation, *, path=None):
     return {"admissionState": "coordination-rejected", "path": observation.get("path"),
             "httpStatus": 500, "response": COORDINATION_REJECTION_BODY,
             "errorCode": "InternalError", "errorMessage": "cluster heal coordination unavailable",
-            "clientToken": None, "taskAdmitted": False, "responsibilityReported": False}
+            "jobId": None, "taskAdmitted": False, "responsibilityReported": False}
 
 
 def validate_coordination_rejection_logs(observations):
@@ -110,7 +110,7 @@ def validate_coordination_rejection_logs(observations):
     require(isinstance(request, dict) and isinstance(peers, dict),
             "coordinator rejection lacks its request window and peer logs")
     require(request.get("method") == "POST" and request.get("httpStatus") == 500
-            and isinstance(request.get("path"), str) and request["path"].startswith("/rustfs/admin/v3/heal/")
+            and isinstance(request.get("path"), str) and request["path"].startswith("heal/")
             and request.get("response") == COORDINATION_REJECTION_BODY,
             "coordinator rejection request identity differs from the reviewed Heal request")
     require(isinstance(request.get("requestId"), str) and request["requestId"]
@@ -458,7 +458,7 @@ def validate_absent_request(status, bucket, key, options):
 
 def run_task(probe, fleet, target, mode, active, *, status_endpoints=(), option_overrides=None, admissions=None,
              allow_coordination_rejection=False):
-    path = "/rustfs/admin/v3/heal/" + quote(target["bucket"], safe="")
+    path = "heal/" + quote(target["bucket"], safe="")
     if target["key"]:
         path += "/" + quote(target["key"], safe="/")
     started = fleet.record("trigger", probe.admin(path, [], json.dumps(
@@ -476,14 +476,14 @@ def run_task(probe, fleet, target, mode, active, *, status_endpoints=(), option_
                               serviceNode=fleet.nodes[int(match.group(1)) - 1], unitFragment=fleet.run_id)
         return {**rejection, "requestWindow": request_window}
     require(started.get("httpStatus") == 200 and isinstance(started.get("response"), dict), "repair admission failed")
-    token = started["response"].get("clientToken")
+    token = started["response"].get("jobId")
     require(isinstance(token, str) and token, "repair admission omitted token")
     if admissions is not None:
-        admissions.append({"path": path, "clientToken": token})
+        admissions.append({"path": path, "jobId": token})
     active.append((path, token))
     deadline = time.monotonic() + 180
     while True:
-        observation = fleet.record("control", probe.admin(path, [("clientToken", token)], b""))
+        observation = fleet.record("control", probe.admin(path, [("jobId", token)], b""))
         require(observation.get("httpStatus") == 200 and isinstance(observation.get("response"), dict), "repair status failed")
         status = observation["response"]
         if status.get("summary") != "running":
@@ -492,7 +492,7 @@ def run_task(probe, fleet, target, mode, active, *, status_endpoints=(), option_
         time.sleep(0.2)
     active.remove((path, token))
     for _ in range(2):
-        repeat = fleet.record("control-repeat", probe.admin(path, [("clientToken", token)], b""))
+        repeat = fleet.record("control-repeat", probe.admin(path, [("jobId", token)], b""))
         require(repeat.get("httpStatus") == 200 and repeat.get("response", {}).get("summary") == status.get("summary")
                 and canonical(repeat["response"].get("outcome")) == canonical(status.get("outcome")),
                 "terminal repair responsibility changed")
@@ -501,7 +501,7 @@ def run_task(probe, fleet, target, mode, active, *, status_endpoints=(), option_
         remote_probe = Probe(probe.binding, endpoint)
         require(remote_probe.endpoint != probe.endpoint, "peer status must query another actual endpoint")
         while True:
-            observed = fleet.record("cross-node-control", remote_probe.admin(path, [("clientToken", token)], b""))
+            observed = fleet.record("cross-node-control", remote_probe.admin(path, [("jobId", token)], b""))
             require(observed.get("httpStatus") == 200 and isinstance(observed.get("response"), dict),
                     "cross-node status is missing; 404/unknown cannot certify task completion")
             if peer_status_equal(status, observed["response"], task=(path, token), peer_task=(path, token)):
@@ -509,10 +509,12 @@ def run_task(probe, fleet, target, mode, active, *, status_endpoints=(), option_
             require(time.monotonic() < convergence_deadline, "peer responsibility did not converge within 30 seconds")
             time.sleep(0.2)
     if status_endpoints:
-        fleet.record("cross-node-convergence", {"path": path, "clientToken": token,
+        fleet.record("cross-node-convergence", {"path": path, "jobId": token,
             "coordinator": probe.endpoint_name, "queriedEndpoints": list(status_endpoints), "budgetSeconds": 30,
             "sameOriginalPathAndToken": True, "completeOutcomeEqual": True,
             "responseStartTimeIsTaskIdentity": False})
+    if isinstance(token, HealJobId) and status.get("summary") == "stopped" and target["key"]:
+        return journal_status(fleet, admitted_journal_task(fleet, started, scoped=True), status)
     return status
 
 
@@ -784,7 +786,7 @@ def run_topology(args, topology, nodes, *, fixture="DB"):
     finally:
         for path, token in active:
             try:
-                fleet.record("stop-unresolved", probe.admin(path, [("clientToken", token), ("forceStop", "true")], b""))
+                fleet.record("stop-unresolved", probe.admin(path, [("jobId", token), ("cancel", "true")], b""))
             except Exception as exc:
                 fleet.record("stop-error", {"error": str(exc)})
         result["cleanup"] = "PASS" if fleet.cleanup() else "FAIL"

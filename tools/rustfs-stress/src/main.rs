@@ -16,6 +16,21 @@ use std::net::SocketAddr;
 use std::process::ExitCode;
 use std::time::Duration;
 
+fn management_endpoints(endpoints: &[String], port: u16) -> Result<Vec<String>> {
+    endpoints
+        .iter()
+        .map(|endpoint| {
+            let mut url = url::Url::parse(endpoint)?;
+            if url.port_or_known_default() == Some(port) || port == 0 {
+                return Err(anyhow!("management requires a dedicated port"));
+            }
+            url.set_port(Some(port))
+                .map_err(|_| anyhow!("invalid management endpoint"))?;
+            Ok(url.to_string())
+        })
+        .collect()
+}
+
 #[tokio::main]
 async fn main() -> ExitCode {
     match try_main().await {
@@ -122,7 +137,7 @@ async fn execute_suite(args: RunArgs, enforce_gate_exit: bool) -> Result<ExitCod
     let mut local_cluster: Option<SpawnedLocalCluster> = None;
     let mut _orb_cluster: Option<OrbstackIsolatedCluster> = None;
 
-    let endpoints = match args.cluster_mode {
+    let (endpoints, management) = match args.cluster_mode {
         ClusterMode::SpawnLocal => {
             let bin = args.rustfs_bin.as_ref().ok_or_else(|| {
                 anyhow!(
@@ -148,8 +163,9 @@ async fn execute_suite(args: RunArgs, enforce_gate_exit: bool) -> Result<ExitCod
             )
             .await?;
             let eps = spawned.endpoints();
+            let management = spawned.management_endpoints();
             local_cluster = Some(spawned);
-            eps
+            (eps, management)
         }
         ClusterMode::Orbstack4x4 => {
             let bin = args.rustfs_bin.as_ref().ok_or_else(|| {
@@ -164,8 +180,9 @@ async fn execute_suite(args: RunArgs, enforce_gate_exit: bool) -> Result<ExitCod
                 true,
             )?;
             let eps = orb.endpoints().to_vec();
+            let management = management_endpoints(&eps, 9001)?;
             _orb_cluster = Some(orb);
-            eps
+            (eps, management)
         }
         ClusterMode::External => {
             if args.endpoints.is_empty() {
@@ -173,7 +190,10 @@ async fn execute_suite(args: RunArgs, enforce_gate_exit: bool) -> Result<ExitCod
                     "--endpoints is required when --cluster-mode=external"
                 ));
             }
-            args.endpoints.clone()
+            (
+                args.endpoints.clone(),
+                management_endpoints(&args.endpoints, args.management_port)?,
+            )
         }
     };
 
@@ -181,13 +201,20 @@ async fn execute_suite(args: RunArgs, enforce_gate_exit: bool) -> Result<ExitCod
     let signer = SigV4Signer::new(&args.access_key, &args.secret_key, &args.region);
     let client = ZeroRetryS3Client::new(
         &endpoints,
-        signer,
+        signer.clone(),
         args.protocol,
         args.unsigned_payload,
         Duration::from_secs(args.request_timeout_secs),
     )?;
 
-    let correlator = AdminDiagnosticsCorrelator::start(client.clone());
+    let admin = ZeroRetryS3Client::new(
+        &management,
+        signer,
+        rustfs_stress::config::HttpProtocolMode::Http1,
+        false,
+        Duration::from_secs(args.request_timeout_secs),
+    )?;
+    let correlator = AdminDiagnosticsCorrelator::start(client.clone(), admin);
     let mut scenario_results = Vec::new();
     let mut all_503_events = Vec::new();
 
@@ -276,4 +303,20 @@ fn parse_env_pairs(raw: &[String]) -> Result<Vec<(String, String)>> {
         out.push((k.trim().to_string(), v.to_string()));
     }
     Ok(out)
+}
+
+#[cfg(test)]
+mod management_tests {
+    use super::*;
+
+    #[test]
+    fn diagnostics_preserve_node_order_and_require_a_separate_port() {
+        let nodes = ["http://node-a:9000".into(), "http://[::1]:9000".into()];
+        assert_eq!(
+            management_endpoints(&nodes, 9201).unwrap(),
+            ["http://node-a:9201/", "http://[::1]:9201/"]
+        );
+        assert!(management_endpoints(&nodes, 9000).is_err());
+        assert!(management_endpoints(&["http://node-a".into()], 80).is_err());
+    }
 }

@@ -2,16 +2,16 @@
 # HEAL-9669: Live 3-node x 3-drive EC:3 Docker regression for finished delete
 # plus unjournaled legacy xl.meta.bkp residue (rustfs/rustfs#9669).
 #
-# Verifies on real RustFS peers, drives, S3/Admin v4 endpoints, and JSON logs:
+# Verifies on real RustFS peers, drives, S3/Admin V5 endpoints, and JSON logs:
 #   1. Seeded unjournaled TxB xl.meta.bkp residue coexisting with deleted object
 #      (0/9 live xl.meta, S3 HEAD 404) is preserved byte-for-byte across heal.
 #   2. Durable MRF partial-write responsibility parks in
 #      status="blocked_delete_legacy_ambiguous" with heldCount >= 1,
 #      bucket/object/versionId/poolIndex/setIndex/bucketIncarnationId/heldSinceMs,
 #      and stops re-dispatching (activeResponsibilityCount == 0).
-#   3. Admin v4 acceptUnverifiedRisk is rejected (cluster-routed state="error",
-#      code="invalid_action", and parked status remains unchanged).
-#   4. Repeated Admin v3 object heals emit keyed heal_storage_repair_op
+#   3. Admin V5 acceptUnverifiedRisk is rejected on the owning node (
+#      HTTP 400 INVALID_ARGUMENT, and parked status remains unchanged).
+#   4. Repeated Admin V5 object heals emit keyed heal_storage_repair_op
 #      (result="failed") and scheduler heal_scheduler_state
 #      (state="blocked_delete_legacy_ambiguous") once within the 15-min window.
 #   5. After operator removes TxB residue and invokes recheck, MRF converges
@@ -91,7 +91,7 @@ wait_for() {
 }
 
 summary_matches() {
-  signed -f "$endpoint/rustfs/admin/v4/heal/mrf/cluster" > "$evidence/$1-mrf.json" &&
+  signed -f "$admin/healResponsibilities?view=SUMMARY" > "$evidence/$1-mrf.json" &&
     jq -e "$2" "$evidence/$1-mrf.json" >/dev/null
 }
 
@@ -100,11 +100,12 @@ network_id="$(docker network create "$network")"
 for index in 1 2 3; do
   node="$network-node$index"
   docker run --pull never -d --name "$node" --hostname "node$index" \
-    --network "$network" --network-alias "node$index" -p 127.0.0.1::9000 \
+    --network "$network" --network-alias "node$index" -p 127.0.0.1::9000 -p 127.0.0.1::9001 \
     -v /data/disk1 -v /data/disk2 -v /data/disk3 \
     -e 'NO_PROXY=*' -e 'no_proxy=*' -e HTTP_PROXY= -e HTTPS_PROXY= -e ALL_PROXY= \
     -e http_proxy= -e https_proxy= -e all_proxy= \
     -e RUSTFS_ADDRESS=0.0.0.0:9000 -e RUSTFS_CONSOLE_ENABLE=false \
+    -e RUSTFS_CONSOLE_ADDRESS=0.0.0.0:9001 -e RUSTFS_ADMIN_LEGACY_ON_S3=false \
     -e RUSTFS_OBS_LOG_STDOUT_ENABLED=true -e RUSTFS_OBS_USE_STDOUT=true \
     -e RUSTFS_OBS_LOGGER_LEVEL='info,rustfs::heal::manager=debug,rustfs::heal::task=debug,rustfs::heal::storage=debug,rustfs::heal::mrf=debug' \
     -e RUST_LOG='info,rustfs::heal::manager=debug,rustfs::heal::task=debug,rustfs::heal::storage=debug,rustfs::heal::mrf=debug' \
@@ -117,6 +118,7 @@ for index in 1 2 3; do
   endpoints+=("$(endpoint_for "$node")")
 done
 endpoint="${endpoints[0]}"
+admin="http://$(docker port "${containers[0]}" 9001/tcp)/rustfs/admin/v5"
 wait_for 'all three peers to become ready' 180 all_ready
 
 dd if=/dev/zero of="$evidence/payload" bs=4096 count=1 2>/dev/null
@@ -160,7 +162,7 @@ wait_for 'all three peers after rejoin' 120 all_ready
 
 # Wait for MRF to park the responsibility in blocked_delete_legacy_ambiguous.
 parked_ready() {
-  signed -f "$endpoint/rustfs/admin/v4/heal/mrf/cluster/responsibilities" > "$evidence/responsibilities-parked.json" &&
+  signed -f "$admin/healResponsibilities?view=DETAIL" > "$evidence/responsibilities-parked.json" &&
     jq -e --arg bucket "$bucket" --arg key "$key" '
       .pageComplete == true and ([.nodes[].reply.snapshot.responsibilities[]? |
         select(.bucket == $bucket and .object == $key and .status == "blocked_delete_legacy_ambiguous")] | length == 1)
@@ -187,33 +189,32 @@ read -r owner_node_id rid incarnation < <(jq -r --arg bucket "$bucket" --arg key
   "\($node.nodeId) \(.responsibilityId) \(.bucketIncarnationId)"
 ' "$evidence/responsibilities-parked.json")
 req_id="$(python3 -c 'import uuid; print(uuid.uuid4())')"
-risk_body="$(jq -nc --arg node "$owner_node_id" --arg rid "$rid" --arg inc "$incarnation" --arg req "$req_id" '{
-  nodeId: $node,
-  request: {
-    action: "acceptUnverifiedRisk",
-    responsibilityId: $rid,
-    expectedBucketIncarnationId: $inc,
-    acknowledgeUnverifiedDataRisk: true,
-    acknowledgeUnknownSourceIncarnation: false,
-    acknowledgeBucketIncarnationMismatch: false,
-    reason: "9669 must reject risk acceptance",
-    reference: "ISSUE-9669",
-    requestId: $req
-  }
-}')"
+[[ $owner_node_id =~ ^[0-9a-f]{64}$ && $rid =~ ^[0-9a-f-]{36}$ ]] || exit 1
+resource="nodes/$owner_node_id/healResponsibilities/$rid"
+node_api="$admin/$resource"
+revision() {
+  signed -f "$node_api" | jq -er --arg name "$resource" --arg inc "$incarnation" '
+    select(.name == $name and .bucketIncarnationId == $inc) | .revision | strings | select(length > 0)'
+}
+observed_revision=$(revision)
+risk_body=$(jq -nc --arg rev "$observed_revision" --arg inc "$incarnation" --arg req "$req_id" '{
+  expectedRevision: $rev,
+  expectedBucketIncarnationId: $inc,
+  acknowledgeUnverifiedDataRisk: true,
+  acknowledgeUnknownSourceIncarnation: false,
+  acknowledgeBucketIncarnationMismatch: false,
+  reason: "9669 must reject risk acceptance",
+  reference: "ISSUE-9669",
+  requestId: $req
+}')
 risk_hash="$(printf '%s' "$risk_body" | openssl dgst -sha256 | awk '{print $NF}')"
-expect_status 200 -X POST -H 'Content-Type: application/json' -H "x-amz-content-sha256: $risk_hash" \
-  --data-binary "$risk_body" "$endpoint/rustfs/admin/v4/heal/mrf/cluster/responsibilities/actions"
-jq -e --arg node "$owner_node_id" '
-  .nodes | length == 1 and
-  .[0].nodeId == $node and
-  .[0].state == "error" and
-  .[0].reply.result == "error" and
-  .[0].reply.code == "invalid_action"
-' "$evidence/last-response" >/dev/null
+expect_status 400 -X POST -H 'Content-Type: application/json' -H "x-amz-content-sha256: $risk_hash" \
+  --data-binary "$risk_body" "$node_api:acceptUnverifiedRisk"
+jq -e '.error.code == 400 and .error.status == "INVALID_ARGUMENT"' "$evidence/last-response" >/dev/null
+[[ $(revision) == "$observed_revision" ]]
 
 # Re-verify responsibility remains blocked_delete_legacy_ambiguous with accepted == null after invalid_action.
-signed -f "$endpoint/rustfs/admin/v4/heal/mrf/cluster/responsibilities" > "$evidence/responsibilities-after-risk.json"
+signed -f "$admin/healResponsibilities?view=DETAIL" > "$evidence/responsibilities-after-risk.json"
 jq -e --arg node "$owner_node_id" --arg rid "$rid" --arg bucket "$bucket" --arg key "$key" '
   .pageComplete == true and
   any(.nodes[]; .nodeId == $node and (.reply.snapshot.heldCount >= 1) and
@@ -225,18 +226,25 @@ jq -e --arg node "$owner_node_id" --arg rid "$rid" --arg bucket "$bucket" --arg 
       .accepted == null))
 ' "$evidence/responsibilities-after-risk.json" >/dev/null
 
-# Trigger explicit Admin v3 object heal twice within the 15-min suppression window.
-heal_body='{"recursive":false,"dryRun":false,"remove":false,"recreate":false,"scanMode":0}'
-heal_hash="$(printf '%s' "$heal_body" | openssl dgst -sha256 | awk '{print $NF}')"
+# Trigger explicit Admin V5 object heal twice within the 15-min suppression window.
+heal_body=$(jq -nc --arg bucket "$bucket" --arg key "$key" '
+  {bucket:$bucket,prefix:$key,requireNew:true,options:{recursive:false,dryRun:false,remove:false,recreate:false,scanMode:1}}')
+heal_hash=$(printf '%s' "$heal_body" | openssl dgst -sha256 | awk '{print $NF}')
+heal_finished() {
+  local label=$1 id=$2
+  signed -f "$admin/$id?view=EXECUTION" > "$evidence/heal-$label.json" &&
+    jq -e --slurpfile admission "$evidence/start-$label.json" '
+      .name == $admission[0].name and .bucket == $admission[0].bucket and .prefix == $admission[0].prefix and
+      .etag and .etag == $admission[0].etag and .taskIdDigest and .taskIdDigest == $admission[0].taskIdDigest and
+      (.progress.state | IN("SUCCEEDED", "FAILED", "PARTIAL", "CANCELLED"))' "$evidence/heal-$label.json" >/dev/null
+}
 for attempt in 1 2; do
   expect_status 200 -X POST -H 'Content-Type: application/json' -H "x-amz-content-sha256: $heal_hash" \
-    --data-binary "$heal_body" "$endpoint/rustfs/admin/v3/heal/$bucket/$key"
-  token="$(jq -er '.clientToken' "$evidence/last-response")"
-  wait_for "admin heal attempt $attempt completion" 45 sh -c '
-    curl --noproxy "*" -sS --max-time 15 --aws-sigv4 "aws:amz:us-east-1:s3" --user "'"$access:$secret"'" \
-      -X POST "'"$endpoint/rustfs/admin/v3/heal/$bucket/$key?clientToken=$token"'" > "'"$evidence/heal-$attempt.json"'" &&
-      jq -e ".summary == \"finished\" or .summary == \"stopped\"" "'"$evidence/heal-$attempt.json"'" >/dev/null
-  '
+    --data-binary "$heal_body" "$admin/healJobs?requestId=$(python3 -c 'import uuid;print(uuid.uuid4())')"
+  cp "$evidence/last-response" "$evidence/start-$attempt.json"
+  job=$(jq -er --arg bucket "$bucket" --arg key "$key" 'select(.bucket == $bucket and .prefix == $key) |
+    .name | select(test("^healJobs/[0-9a-f-]{36}$"))' "$evidence/last-response")
+  wait_for "admin heal attempt $attempt completion" 45 heal_finished "$attempt" "$job"
 done
 
 # Collect real node logs since rejoin and validate with Python contract helpers.
@@ -293,10 +301,10 @@ validate_mrf_parked_listing_and_quiescence(
 )
 PY
 
-# Verify TxB xl.meta.bkp byte preservation, 0/9 live xl.meta, and 404 HEAD AFTER both Admin v3 heals and BEFORE cleanup.
+# Verify TxB xl.meta.bkp byte preservation, 0/9 live xl.meta, and 404 HEAD AFTER both Admin V5 heals and BEFORE cleanup.
 post_heal_sha="$(docker exec "${containers[0]}" openssl dgst -sha256 "/data/disk1/$bucket/$key/$txb_uuid/xl.meta.bkp" | awk '{print $NF}')"
 if [[ "$post_heal_sha" != "$txb_sha" ]]; then
-  echo "TxB xl.meta.bkp mutated after Admin v3 heals: $post_heal_sha != $txb_sha" >&2
+  echo "TxB xl.meta.bkp mutated after Admin V5 heals: $post_heal_sha != $txb_sha" >&2
   exit 1
 fi
 for node in "${containers[@]}"; do
@@ -312,28 +320,16 @@ done
 
 # Operator resolves TxB residue and calls recheck; MRF converges cleanly while S3 HEAD stays 404.
 docker exec "${containers[0]}" rm -rf "/data/disk1/$bucket/$key/$txb_uuid"
-recheck_body="$(jq -nc --arg node "$owner_node_id" --arg rid "$rid" --arg inc "$incarnation" '{
-  nodeId: $node,
-  request: {
-    action: "recheck",
-    responsibilityId: $rid,
-    expectedBucketIncarnationId: $inc
-  }
-}')"
-recheck_hash="$(printf '%s' "$recheck_body" | openssl dgst -sha256 | awk '{print $NF}')"
+recheck_body=$(jq -nc --arg rev "$(revision)" --arg inc "$incarnation" '
+  {expectedRevision:$rev,expectedBucketIncarnationId:$inc}')
+recheck_hash=$(printf '%s' "$recheck_body" | openssl dgst -sha256 | awk '{print $NF}')
 expect_status 200 -X POST -H 'Content-Type: application/json' -H "x-amz-content-sha256: $recheck_hash" \
-  --data-binary "$recheck_body" "$endpoint/rustfs/admin/v4/heal/mrf/cluster/responsibilities/actions"
-jq -e --arg node "$owner_node_id" '
-  .nodes | length == 1 and
-  .[0].nodeId == $node and
-  .[0].state == "ok" and
-  .[0].reply.result == "action" and
-  .[0].reply.action.state == "active"
-' "$evidence/last-response" >/dev/null
+  --data-binary "$recheck_body" "$node_api:recheck"
+jq -e --arg name "$resource" '.name == $name and .state == "ACTIVE"' "$evidence/last-response" >/dev/null
 
 wait_for 'MRF responsibility to retire after recheck' 60 sh -c '
   curl --noproxy "*" -fsS --max-time 15 --aws-sigv4 "aws:amz:us-east-1:s3" --user "'"$access:$secret"'" \
-    "'"$endpoint/rustfs/admin/v4/heal/mrf/cluster/responsibilities"'" > "'"$evidence/responsibilities-after.json"'" &&
+    "'"$admin/healResponsibilities?view=DETAIL"'" > "'"$evidence/responsibilities-after.json"'" &&
     jq -e --arg bucket "'"$bucket"'" --arg key "'"$key"'" "
       .pageComplete == true and
       all(.nodes[]; (.reply.snapshot.heldCount == 0) and

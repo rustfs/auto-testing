@@ -2,8 +2,7 @@
 
 from base64 import b64encode
 from datetime import datetime, timezone
-from urllib.parse import urlencode
-from uuid import UUID
+from uuid import UUID, uuid4
 
 from . import expansion_gate as pool
 from .expansion_disk import capture_object, capture_pools
@@ -57,7 +56,11 @@ class AdminAdmission:
 
     def admin(self, label, method, path, body=None, *, node=None):
         request_node = self.nodes[0] if node is None else node
-        status, response = self.cluster.admin(request_node, method, path, body)
+        if path in ("/pools/decommission?pool=0&by-id=true", "/decommission/status"):
+            status, response = self.cluster.admin(request_node, method, path, body)
+        else:
+            resource, _, query = path.partition("?")
+            status, response = self.cluster.v5(request_node, method, resource, body, query)
         self.receipts["calls"][label] = {
             "node": request_node, "status": status, "response": response,
             "at": datetime.now(timezone.utc).isoformat(),
@@ -70,32 +73,37 @@ class AdminAdmission:
         return response
 
     def heal(self, *, dry_run):
-        path = f"/heal/{VERSIONED}"
         label = "dry-run" if dry_run else "heal"
-        status, response = self.admin(label, "POST", path, {"recursive": True, "scanMode": 2, "dryRun": dry_run})
-        if dry_run and status == 500 and not self.receipts["beforeOperations"][VERSIONED]:
-            # The storage-backed admission check can reject a dry run when the
-            # legacy bucket has no durable identity. The disk check below still
-            # requires that this request leave the original metadata alone.
-            return
+        job = self.json(label, "POST", f"healJobs?requestId={uuid4()}", {
+            "bucket": VERSIONED, "requireNew": True,
+            "options": {"recursive": True, "scanMode": 2, "dryRun": dry_run},
+        })
+        name = job["name"]
+        identifier = UUID(name.removeprefix("healJobs/"))
         pool.require(
-            status == 200 and isinstance(response, dict) and response.get("clientToken"),
-            f"{label}: no heal token in HTTP {status}",
+            identifier.int and name == f"healJobs/{identifier}" and job.get("bucket") == VERSIONED
+            and job.get("etag") and job.get("taskIdDigest"),
+            f"{label}: invalid heal receipt",
         )
-        target = f"{path}?{urlencode({'clientToken': response['clientToken']})}"
 
         def finished():
-            report = self.json(f"{label}-status", "POST", target)
-            return report if report.get("summary") in {"finished", "stopped", "notFound"} else None
+            report = self.json(f"{label}-status", "GET", name)
+            pool.require(
+                all(report.get(key) == job[key] for key in ("name", "bucket", "taskIdDigest")),
+                f"{label}: heal identity changed",
+            )
+            progress = report["progress"]
+            return progress if progress["state"] not in {"ACCEPTED", "RUNNING", "QUEUED"} else None
 
-        outcome = pool.wait_for(label, finished, self.timeout).get("outcome", {})
+        outcome = pool.wait_for(label, finished, self.timeout)
         pool.require(
-            outcome.get("execution", {}).get("state") == "completed" and outcome.get("coverage") == "complete",
+            outcome["state"] == "SUCCEEDED" and outcome.get("executionComplete") is True
+            and outcome.get("coverageComplete") is True,
             f"{label}: heal did not complete with full coverage",
         )
 
     def incarnation_from_inventory(self, bucket, phase, *, nodes=None):
-        path = f"/integrity/{bucket}/inventory?limit=1"
+        path = f"buckets/{bucket}/integrityInventory?view=DETAIL&limit=1"
         nodes = self.nodes if nodes is None else nodes
         observed = {}
         for node in nodes:
@@ -110,7 +118,7 @@ class AdminAdmission:
         if self.receipts["beforeOperations"][bucket]:
             self.initial_incarnations[bucket] = self.incarnation_from_inventory(bucket, "read-only")
         else:
-            status, _ = self.admin(f"read-only-{bucket}", "GET", f"/integrity/{bucket}/inventory?limit=1")
+            status, _ = self.admin(f"read-only-{bucket}", "GET", f"buckets/{bucket}/integrityInventory?view=DETAIL&limit=1")
             pool.require(status in (200, 500), f"{bucket}: unexpected inventory HTTP {status}")
 
     def require_incarnation(self, bucket):
@@ -122,10 +130,10 @@ class AdminAdmission:
         return observed
 
     def migrate(self):
-        ready = self.json("integrity-readiness", "GET", "/integrity/readiness")
+        ready = self.json("integrity-readiness", "GET", "integrityReadiness?view=DETAIL")
         pool.require(ready["new_writes_enabled_here"] is True, "Fixture Integrity writes were not enabled")
         expected = self.ledger.plain[INTEGRITY_BUCKET][SOURCE_KEY]
-        path = f"/integrity/{INTEGRITY_BUCKET}/jobs"
+        path = f"buckets/{INTEGRITY_BUCKET}/integrityJobs"
         body = {
             "mode": "migrate",
             "items": [{
@@ -135,17 +143,18 @@ class AdminAdmission:
             "bytes_per_second": 1048576,
             "max_object_bytes": max(expected.size, 1),
         }
-        job = self.json("create-integrity-job", "POST", path, body, expected=201)
+        job = self.json("create-integrity-job", "POST", f"{path}:createFromManifest", body, expected=201)
         pool.require(job["state"] == "paused", "Integrity job was not persisted in its initial state")
         identity = self.require_incarnation(INTEGRITY_BUCKET)
         pool.require(job["bucket_incarnation"] == identity, "Integrity job did not retain its admitted bucket identity")
         self.job_id = str(UUID(job["id"]))
         pool.require(UUID(self.job_id).int != 0, "Integrity job has a nil ID")
         target = f"{path}/{self.job_id}"
-        self.json("resume-integrity-job", "POST", f"{target}/control", {"operation": "resume"})
+        pool.require(job.get("etag"), "Integrity job did not return a revision")
+        self.json("resume-integrity-job", "POST", f"{target}:resume", {"etag": job["etag"], "requestId": str(uuid4())})
 
         def finished():
-            status = self.json("integrity-job-status", "GET", target)
+            status = self.json("integrity-job-status", "GET", f"{target}?view=DETAIL")
             return status if status["state"] in {"complete", "failed", "cancelled"} else None
 
         result = pool.wait_for("Integrity migration", finished, self.timeout)
@@ -164,7 +173,7 @@ class AdminAdmission:
             actual = self.incarnation_from_inventory(bucket, "restart")
             pool.require(actual == expected, f"{bucket}: bucket identity changed after restart")
         if MIGRATED_KEY in self.ledger.plain[INTEGRITY_BUCKET]:
-            job = self.json("restart-integrity-job", "GET", f"/integrity/{INTEGRITY_BUCKET}/jobs/{self.job_id}")
+            job = self.json("restart-integrity-job", "GET", f"buckets/{INTEGRITY_BUCKET}/integrityJobs/{self.job_id}?view=DETAIL")
             pool.require(
                 job["state"] == "complete" and job["bucket_incarnation"] == self.incarnations[INTEGRITY_BUCKET],
                 "Completed Integrity job changed after restart",

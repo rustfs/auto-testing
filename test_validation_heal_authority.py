@@ -146,7 +146,7 @@ class AuthorityResponsibilityTests(unittest.TestCase):
         value = negative_status(True)
         fleet = types.SimpleNamespace(record=lambda label, value: value)
         probe = types.SimpleNamespace(binding={'endpoints': {'node1': 'url'}}, admin=unittest.mock.Mock(side_effect=[
-            {'httpStatus': 200, 'response': {'clientToken': 'token'}}, {'httpStatus': 200, 'response': value}]))
+            {'httpStatus': 200, 'response': {'jobId': 'token'}}, {'httpStatus': 200, 'response': value}]))
         active = []
         with patch.object(runner, 'Probe') as remote, patch.object(runner.time, 'sleep'):
             remote.return_value.admin.side_effect = [{'httpStatus': 200, 'response': {'summary': 'running'}},
@@ -160,7 +160,7 @@ class AuthorityResponsibilityTests(unittest.TestCase):
         fleet = types.SimpleNamespace(record=lambda label, value: value)
         contract = {'unrecoverableGet': {'httpStatus': 503, 'code': 'SlowDownRead'}}
         probe = types.SimpleNamespace(binding={'endpoints': {'node1': 'url'}}, admin=unittest.mock.Mock(side_effect=[
-            {'httpStatus': 200, 'response': {'clientToken': 'token'}}, {'httpStatus': 200, 'response': negative_status()}]))
+            {'httpStatus': 200, 'response': {'jobId': 'token'}}, {'httpStatus': 200, 'response': negative_status()}]))
         active = []
         with patch.object(runner, 'Probe') as remote, self.assertRaisesRegex(ValueError, '404/unknown'):
             remote.return_value.admin.return_value = {'httpStatus': 404, 'response': {}}

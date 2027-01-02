@@ -14,7 +14,7 @@ import shutil
 import signal
 import sys
 import time
-from uuid import UUID
+from uuid import UUID, uuid4
 
 from .client import Client, Evidence, ProbeError, bucket_view, endpoint_url, integer, run_command, sha256, utc_now
 from .contracts import CASES, assertion_id, select_cases
@@ -394,7 +394,7 @@ class PublicProbe:
                 "Account snapshot estimate timestamp moved backwards across admin reads", "FAIL")
 
     def _snapshot_observed_entry(self, bucket):
-        snapshot = self.client.admin("/rustfs/admin/v3/datausageinfo?view=snapshot")
+        snapshot = self.client.admin("/rustfs/admin/v5/dataUsage?view=DETAIL")
         if "snapshot_view" not in snapshot:
             raise ProbeError("Candidate lacks the strict usage snapshot view", "UNSUPPORTED")
         require(snapshot.get("snapshot_view") is True, "Strict usage snapshot view is not enabled", "FAIL")
@@ -403,7 +403,7 @@ class PublicProbe:
         return snapshot, observed, bucket_view(snapshot, bucket)
 
     def _account_snapshot_entry(self, bucket):
-        account = self.client.admin("/rustfs/admin/v3/accountinfo?view=snapshot")
+        account = self.client.admin("/rustfs/admin/v5/account/usage?view=DETAIL")
         buckets = account.get("buckets")
         require(isinstance(buckets, list), "Account snapshot response has no buckets list", "FAIL")
         entries = [item for item in buckets if isinstance(item, dict) and item.get("name") == bucket]
@@ -499,14 +499,14 @@ class PublicProbe:
                 and not snapshot.get("usage_snapshot_pending_buckets"))
 
     def _validate_server_info(self, min_objects, min_size):
-        server_info = self.client.admin("/rustfs/admin/v3/info")
+        server_info = self.client.admin("/rustfs/admin/v5/cluster?view=DETAIL")
         info_body = server_info.get("info") if isinstance(server_info.get("info"), dict) else server_info
         obj_entry = info_body.get("objects")
         usg_entry = info_body.get("usage")
         require(isinstance(obj_entry, dict) and isinstance(usg_entry, dict),
                 "Server info objects/usage sections are malformed", "FAIL")
         obj_err, usg_err = obj_entry.get("error"), usg_entry.get("error")
-        # /rustfs/admin/v3/info has two legal states while a bucket is uncertified:
+        # /rustfs/admin/v5/cluster?view=DETAIL has two legal states while a bucket is uncertified:
         # (1) fail-closed ("data usage snapshot unavailable") on partial / admin-projected snapshots;
         # (2) full-set non-partial observed totals >= observed bucket counts (admin_server_info.rs).
         if obj_err is not None or usg_err is not None:
@@ -820,8 +820,32 @@ class PublicProbe:
         epoch, cycle = before.get("scanner_epoch"), before.get("scanner_cycle")
         require(integer(epoch) and integer(cycle),
                 "Usage reset recovery requires the published scanner epoch and cycle identity", "UNSUPPORTED")
-        reset = self.client.admin_post("/rustfs/admin/v3/scanner/usage-state/reset",
-                                       b'{"mode":"full-rebuild"}')
+        scanner = self.client.admin("/rustfs/admin/v5/scanner")
+        require(scanner.get("name") == "scanner" and scanner.get("etag"), "Missing scanner revision", "FAIL")
+        request_id = str(uuid4())
+        payload = {"etag": scanner["etag"], "reason": "exercise full usage rebuild", "validateOnly": False,
+                   "requestId": request_id}
+        receipt = self.client.admin_post("/rustfs/admin/v5/scanner:resetUsage", json.dumps(payload).encode())
+        name = receipt.get("name")
+        prefix = "operations/scanner-reset-"
+        require(isinstance(name, str) and name.startswith(prefix), "Missing scanner reset operation", "FAIL")
+        try:
+            operation_id = UUID(name[len(prefix):])
+        except ValueError as exc:
+            raise ProbeError("Malformed scanner reset operation ID", "FAIL") from exc
+        require(operation_id.version == 4 and name == prefix + str(operation_id),
+                "Invalid scanner reset operation", "FAIL")
+        deadline = time.monotonic() + 120
+        while receipt.get("name") == name and receipt.get("done") is False and time.monotonic() < deadline:
+            time.sleep(0.5)
+            receipt = self.client.admin("/rustfs/admin/v5/" + name)
+        intent = receipt.get("response") or {}
+        require(receipt.get("name") == name and receipt.get("done") is True and "error" not in receipt
+                and receipt.get("metadata", {}).get("state") == "SUCCEEDED"
+                and receipt["metadata"].get("target") == "scanner"
+                and intent.get("state") == "COMPLETED" and isinstance(intent.get("reset"), dict),
+                "Full-rebuild usage reset was not confirmed", "FAIL")
+        reset = intent["reset"]
         require(reset.get("status") == "reset" and reset.get("mode") == "full-rebuild"
                 and reset.get("usage_state") == "bootstrap-pending",
                 "Full-rebuild usage reset did not report a bootstrap-pending reset", "FAIL")

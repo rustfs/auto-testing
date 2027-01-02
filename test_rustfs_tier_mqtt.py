@@ -308,8 +308,15 @@ test_aud106
 
     def test_tier102_fails_when_bad_credentials_accepted(self):
         result = self.run_shell("""
-rc_run() { RC_CODE=0; RC_OUT='{"name":"WARM","secretKey": "REDACTED"}'; }
-admin_api() { printf '200' > "${ADMIN_API_CODE_FILE}"; printf '{"secretKey":"REDACTED"}'; }
+rc_run() { RC_CODE=0; RC_OUT='{"tiers":[{"type":"rustfs","rustfs":{"name":"WARM"}}]}'; }
+admin_api() {
+  printf '200' > "$ADMIN_API_CODE_FILE"
+  case "$1 $2" in
+    "POST tiers/WARM:verify") echo '{"valid":true,"issues":[]}' ;;
+    "GET tiers") echo '[{"name":"WARM","credentialEtag":"previous"}]' ;;
+    *) return 1 ;;
+  esac
+}
 add_tier() { RC_CODE=0; RC_OUT='added'; }
 remove_tier() { return 0; }
 test_tier102
@@ -322,42 +329,51 @@ test_tier102
 admin_api() {
   printf '200' > "$ADMIN_API_CODE_FILE"
   case "$1 $2" in
-    "PUT /rustfs/admin/v3/add-service-accounts")
-      printf '%s' '{"credentials":{"accessKey":"rotated-id","secretKey":"fixture-secret"}}' ;;
-    "GET /rustfs/admin/v3/tier/WARM") printf '%s' "$HEALTH_CODE" > "$ADMIN_API_CODE_FILE" ;;
-    "GET /rustfs/admin/v3/tier") printf '%s' "$TIER_LIST" ;;
-    "DELETE /rustfs/admin/v3/delete-service-account") echo 'deleted test account' ;;
+    "POST serviceAccounts:issue")
+      echo '{"serviceAccount":{"accessKey":"rotated-id"},"secretKey":"fixture-secret"}' ;;
+    "POST tiers/WARM:verify")
+      printf '%s' "$HEALTH_CODE" > "$ADMIN_API_CODE_FILE"
+      echo '{"valid":true,"issues":[]}' ;;
+    "GET tiers")
+      if [ -f "$MQTT_FIXTURE/edited" ]; then
+        printf '%s' "$TIER_LIST"
+      else
+        echo '[{"name":"WARM","provider":"rustfs","credentialEtag":"previous"}]'
+      fi ;;
+    "DELETE serviceAccounts/rotated-id") echo '{}' ;;
     *) return 1 ;;
   esac
 }
-rc_run() { RC_CODE=0; RC_OUT=''; }
+rc_run() { RC_CODE=0; RC_OUT=''; touch "$MQTT_FIXTURE/edited"; }
 new_bucket() { :; }
 make_test_file() { :; }
 aws_run() { AWS_CODE=0; AWS_OUT='{"StorageClass":"WARM"}'; }
-run_transition() { echo '{"job_id":"transition-103"}'; }
+run_transition() { echo '{"name":"transitionJobs/transition-103"}'; }
 wait_transition_job() { printf '%s' "$1" > "$MQTT_FIXTURE/completed-job"; }
 rm_bucket() { :; }
 test_tier103
 """, TIER_LIST=json.dumps(tiers), HEALTH_CODE=str(health))
 
-    def test_tier103_checks_rotation_and_runs_transition_after_an_empty_health_response(self):
-        tier = {"type": "rustfs", "rustfs": {"name": "WARM", "accessKey": "rotated-id", "secretKey": "REDACTED"}}
+    def test_tier103_checks_rotation_and_runs_transition_after_a_verified_health_response(self):
+        tier = {"name": "WARM", "provider": "rustfs", "credentialEtag": "rotated"}
         result = self.run_tier103([tier])
         self.assertEqual(result.returncode, 0, result.stdout)
         self.assertEqual((self.path / "completed-job").read_text(), "transition-103")
 
     def test_tier103_rejects_unverified_credentials_before_transition(self):
-        good = {"name": "WARM", "accessKey": "rotated-id", "secretKey": "REDACTED"}
+        good = {"name": "WARM", "provider": "rustfs", "credentialEtag": "rotated"}
         for health, entries in (
             (503, [good]),
             (200, []),
             (200, [dict(good, name="COLD")]),
+            (200, [dict(good, credentialEtag="previous")]),
+            (200, [dict(good, credentialEtag="")]),
             (200, [dict(good, accessKey="previous-id")]),
             (200, [dict(good, secretKey="fixture-secret")]),
             (200, [good, good]),
         ):
             with self.subTest(health=health, entries=len(entries)):
-                result = self.run_tier103([{"type": "rustfs", "rustfs": item} for item in entries], health)
+                result = self.run_tier103(entries, health)
                 self.assertNotEqual(result.returncode, 0)
                 self.assertFalse((self.path / "completed-job").exists())
                 self.assertNotIn("rotated-id", result.stdout)

@@ -443,10 +443,10 @@ class Runner:
         self.active = []
 
     def admit(self, probe, bucket):
-        path = "/rustfs/admin/v3/heal/" + quote(bucket, safe="")
+        path = "heal/" + quote(bucket, safe="")
         options = {**BASE_OPTIONS, "recursive": True, "pool": None, "set": None}
         row = self.adapter.record("heal-admission", probe.admin(path, [], json.dumps(options).encode()))
-        token = row.get("response", {}).get("clientToken")
+        token = row.get("response", {}).get("jobId")
         require(row.get("httpStatus") == 200 and isinstance(token, str) and token, "Heal was not admitted with an owned token")
         self.active.append((probe, path, token))
         return path, token
@@ -454,7 +454,7 @@ class Runner:
     def wait_task(self, probe, path, token):
         deadline = self.clock() + 180
         while True:
-            row = self.adapter.record("heal-status", probe.admin(path, [("clientToken", token)], b""))
+            row = self.adapter.record("heal-status", probe.admin(path, [("jobId", token)], b""))
             require(row.get("httpStatus") == 200 and isinstance(row.get("response"), dict), "Heal status unavailable")
             status = row["response"]
             if status.get("summary") != "running": break
@@ -462,7 +462,7 @@ class Runner:
             self.sleep(.5)
         for name in probe.binding["endpoints"]:
             other = self.probe_factory(probe.binding, name)
-            repeated = self.adapter.record("heal-terminal-peer", other.admin(path, [("clientToken", token)], b""))
+            repeated = self.adapter.record("heal-terminal-peer", other.admin(path, [("jobId", token)], b""))
             require(repeated.get("httpStatus") == 200 and repeated.get("response", {}).get("summary") == status.get("summary")
                     and canonical(repeated["response"].get("outcome")) == canonical(status.get("outcome")), "peer terminal responsibility differs")
         self.active.remove((probe, path, token))
@@ -714,7 +714,7 @@ class Runner:
             if reserved:
                 try:
                     for owner, path, token in tuple(self.active):
-                        self.adapter.record("cancel-original-task", owner.admin(path, [("clientToken", token), ("forceStop", "true")], b""))
+                        self.adapter.record("cancel-original-task", owner.admin(path, [("jobId", token), ("cancel", "true")], b""))
                         self.active.remove((owner, path, token))
                     control("recover", lastACKsOnly=True, originalFailureRetained=result["verdict"] != "PASS")
                     cleaned = control("cleanup")

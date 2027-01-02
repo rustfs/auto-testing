@@ -15,9 +15,9 @@ This module provides:
   - ``GRAY-101``: Single slow drive tail-latency isolation (``dm-delay`` 800ms).
   - ``GRAY-102``: Severe 10s hung-drive Tokio blocking-pool starvation guard.
   - ``GRAY-103``: Fsyncgate / intermittent write EIO (``dm-flakey`` ``error_writes``
-    or ``drop_writes``) + Admin v3 Deep Heal convergence & acknowledged-write audit.
+    or ``drop_writes``) + Admin V5 Deep Heal convergence & acknowledged-write audit.
   - ``GRAY-104``: Block-layer silent byte corruption + page-cache eviction +
-    online HighwayHash bitrot reconstruction + Admin v3 physical shard repair.
+    online HighwayHash bitrot reconstruction + Admin V5 physical shard repair.
 """
 
 from __future__ import annotations
@@ -47,6 +47,7 @@ import threading
 import time
 from typing import Callable, Iterable, Protocol, Sequence
 import urllib.parse
+import uuid
 import xml.etree.ElementTree as ET
 
 SECTOR_SIZE = 512
@@ -908,7 +909,7 @@ class DmBlockFaultDriver:
 
 
 # ---------------------------------------------------------------------------
-# Stdlib SigV4 S3 + Admin v3 Client
+# Stdlib SigV4 S3 + Admin V5 Client
 # ---------------------------------------------------------------------------
 
 
@@ -1028,8 +1029,20 @@ class ChaosTargetClient(Protocol):
     def run_deep_heal(self, bucket: str, timeout_sec: float = 120.0) -> dict[str, object]: ...
 
 
+def management_origin(endpoint: str, admin_endpoint: str) -> urllib.parse.SplitResult:
+    data, admin = map(urllib.parse.urlsplit, (endpoint, admin_endpoint))
+    if (admin.scheme not in ("http", "https") or not admin.hostname or admin.username is not None
+            or admin.path not in ("", "/") or admin.query or admin.fragment or admin.port == 0):
+        raise ValueError("a valid management endpoint is required for Heal")
+    data_port = data.port or (443 if data.scheme == "https" else 80)
+    admin_port = admin.port or (443 if admin.scheme == "https" else 80)
+    if (data.hostname, data_port) == (admin.hostname, admin_port):
+        raise ValueError("Heal requires a separate management endpoint")
+    return admin
+
+
 class HttpS3ChaosClient:
-    """Thread-safe stdlib HTTP/HTTPS S3 + RustFS Admin v3 client."""
+    """Thread-safe stdlib HTTP/HTTPS S3 + RustFS Admin V5 client."""
 
     def __init__(
         self,
@@ -1041,10 +1054,12 @@ class HttpS3ChaosClient:
         ca_bundle: Path | None = None,
         request_timeout: float = 30.0,
         server_pid: int | None = None,
+        admin_endpoint: str = "",
     ) -> None:
         parsed = urllib.parse.urlsplit(endpoint)
         if parsed.scheme not in ("http", "https") or not parsed.hostname:
             raise ValueError(f"invalid S3 endpoint URL: {endpoint!r}")
+        self.admin = management_origin(endpoint, admin_endpoint) if admin_endpoint else None
         self.endpoint = endpoint.rstrip("/")
         self.scheme = parsed.scheme
         self.hostname = parsed.hostname
@@ -1056,18 +1071,22 @@ class HttpS3ChaosClient:
         self.request_timeout = request_timeout
         self.server_pid = server_pid
         self.ssl_context: ssl.SSLContext | None = None
-        if self.scheme == "https":
+        if self.scheme == "https" or (self.admin and self.admin.scheme == "https"):
             ctx = ssl.create_default_context(
                 cafile=str(ca_bundle) if ca_bundle is not None else None
             )
             self.ssl_context = ctx
 
-    def _open_conn(self, timeout: float) -> HTTPConnection | HTTPSConnection:
-        if self.scheme == "https":
-            return HTTPSConnection(
-                self.hostname, self.port, timeout=timeout, context=self.ssl_context
-            )
-        return HTTPConnection(self.hostname, self.port, timeout=timeout)
+    def _open_conn(self, timeout: float, *, management: bool = False) -> HTTPConnection | HTTPSConnection:
+        if management:
+            if self.admin is None or self.admin.hostname is None:
+                raise ValueError("a management endpoint is required for Heal")
+            scheme, host, port = self.admin.scheme, self.admin.hostname, self.admin.port
+        else:
+            scheme, host, port = self.scheme, self.hostname, self.port
+        if scheme == "https":
+            return HTTPSConnection(host, port, timeout=timeout, context=self.ssl_context)
+        return HTTPConnection(host, port, timeout=timeout)
 
     def signed_request(
         self,
@@ -1078,13 +1097,14 @@ class HttpS3ChaosClient:
         body: bytes = b"",
         headers: dict[str, str] | None = None,
         timeout: float | None = None,
+        management: bool = False,
     ) -> HttpResponseData:
         payload_hash = sha256_hex(body)
         extra = dict(headers or {})
         extra["content-length"] = str(len(body))
         wire_headers = build_sigv4_headers(
             method,
-            self.host_header,
+            self.admin.netloc if management and self.admin else self.host_header,
             path,
             query,
             extra,
@@ -1096,7 +1116,7 @@ class HttpS3ChaosClient:
         encoded_path = _uri_encode(path, encode_slash=False)
         target = f"{encoded_path}?{_canonical_query(query)}" if query else encoded_path
         t0 = time.monotonic()
-        with closing(self._open_conn(timeout or self.request_timeout)) as conn:
+        with closing(self._open_conn(timeout or self.request_timeout, management=management)) as conn:
             conn.request(method.upper(), target, body=body, headers=wire_headers)
             resp = conn.getresponse()
             resp_body = resp.read()
@@ -1195,91 +1215,51 @@ class HttpS3ChaosClient:
         return HttpResponseData(comp_resp.status, comp_resp.headers, comp_resp.body, total_ms)
 
     def run_deep_heal(self, bucket: str, timeout_sec: float = 120.0) -> dict[str, object]:
-        heal_opts = json.dumps(
-            {
-                "recursive": True,
-                "scanMode": 2,
-                "updateParity": True,
-                "dryRun": False,
-                "remove": False,
-                "recreate": False,
-            }
-        ).encode("utf-8")
-        start_resp = self.signed_request(
-            "POST",
-            f"/rustfs/admin/v3/heal/{bucket}",
-            body=heal_opts,
+        options = {
+            "recursive": True, "scanMode": "deep", "updateParity": True,
+            "dryRun": False, "remove": False, "recreate": False,
+        }
+        start = self.signed_request(
+            "POST", "/rustfs/admin/v5/healJobs", management=True,
+            query=f"requestId={uuid.uuid4()}",
+            body=json.dumps({"bucket": bucket, "options": options}).encode(),
             headers={"content-type": "application/json"},
         )
-        if start_resp.status != 200:
-            # Fallback to root heal endpoint if bucket-scoped start returns 404 on a build
-            start_resp = self.signed_request(
-                "POST",
-                "/rustfs/admin/v3/heal/",
-                body=heal_opts,
-                headers={"content-type": "application/json"},
-            )
-        if start_resp.status != 200:
-            raise RuntimeError(
-                f"Admin v3 heal start failed (HTTP {start_resp.status}): "
-                f"{start_resp.body.decode('utf-8', errors='replace')}"
-            )
-        payload = json.loads(start_resp.body.decode("utf-8") or "{}")
-        token = str(payload.get("clientToken") or "")
-        if not token:
-            return {"summary": "finished", "objectsFailed": 0, "raw": payload}
+        if start.status != 200:
+            raise RuntimeError(f"Admin V5 heal start failed (HTTP {start.status})")
+        job = json.loads(start.body)
+        name = job["name"]
+        prefix = "healJobs/"
+        if (not name.startswith(prefix) or str(uuid.UUID(name[len(prefix):])) != name[len(prefix):]
+                or job["progress"]["state"] != "ACCEPTED"):
+            raise ValueError("invalid V5 Heal admission")
 
         deadline = time.monotonic() + timeout_sec
-        last_data: dict[str, object] = {}
         while time.monotonic() < deadline:
-            poll_resp = self.signed_request(
-                "POST",
-                f"/rustfs/admin/v3/heal/{bucket}",
-                query=f"clientToken={urllib.parse.quote(token, safe='')}",
-            )
-            if poll_resp.status == 404:
-                poll_resp = self.signed_request(
-                    "POST",
-                    "/rustfs/admin/v3/heal/",
-                    query=f"clientToken={urllib.parse.quote(token, safe='')}",
-                )
-            if poll_resp.status == 200 and poll_resp.body:
-                last_data = json.loads(poll_resp.body.decode("utf-8"))
-                summary = str(last_data.get("summary") or "running").lower()
-                progress = last_data.get("progress")
-                failed = 0
-                healed = 0
-                scanned = 0
-                if isinstance(progress, dict):
-                    failed = int(
-                        progress.get("objectsFailed", progress.get("objects_failed", 0)) or 0
-                    )
-                    healed = int(
-                        progress.get("objectsHealed", progress.get("objects_healed", 0)) or 0
-                    )
-                    scanned = int(
-                        progress.get("objectsScanned", progress.get("objects_scanned", 0)) or 0
-                    )
-                if failed > 0 or any(
-                    bad in summary for bad in ("fail", "error", "stopped", "cancel")
-                ):
-                    return {
-                        "summary": summary,
-                        "objectsFailed": failed,
-                        "objectsHealed": healed,
-                        "objectsScanned": scanned,
-                        "raw": last_data,
-                    }
-                if summary in ("finished", "completed", "success", "done"):
-                    return {
-                        "summary": summary,
-                        "objectsFailed": failed,
-                        "objectsHealed": healed,
-                        "objectsScanned": scanned,
-                        "raw": last_data,
-                    }
-            time.sleep(0.5)
-        raise TimeoutError(f"Admin v3 heal timed out after {timeout_sec}s (last={last_data})")
+            poll = self.signed_request("GET", f"/rustfs/admin/v5/{name}", management=True)
+            if poll.status != 200:
+                raise RuntimeError(f"Admin V5 heal poll failed (HTTP {poll.status})")
+            job = json.loads(poll.body)
+            if job["name"] != name:
+                raise ValueError("V5 Heal job identity changed")
+            progress = job["progress"]
+            if progress["state"] in ("ACCEPTED", "RUNNING"):
+                time.sleep(0.5)
+                continue
+            if (progress["state"] != "SUCCEEDED" or progress.get("executionComplete") is not True
+                    or progress.get("coverageComplete") is not True):
+                raise RuntimeError("V5 Heal did not finish with complete coverage")
+            report: dict[str, object] = {"summary": "finished", "raw": job}
+            for key, field in (("objectsFailed", "objectsFailed"), ("objectsHealed", "objectsHealed"),
+                               ("objectsScanned", "completed")):
+                count = progress.get(field)
+                if count is None and field != "objectsFailed":
+                    continue
+                if not isinstance(count, str) or not count.isascii() or not count.isdecimal():
+                    raise ValueError(f"missing or invalid V5 Heal counter {field}")
+                report[key] = int(count)
+            return report
+        raise TimeoutError(f"Admin V5 heal timed out after {timeout_sec}s")
 
 
 # ---------------------------------------------------------------------------
@@ -1701,7 +1681,7 @@ class GrayFailureChaosSuite:
 
     def run_gray_103(self) -> GrayCaseResult:
         """GRAY-103: Fsyncgate / Intermittent Write EIO (dm-flakey) + Admin Heal."""
-        title = "Fsyncgate Intermittent Write EIO (dm-flakey) + Admin v3 Heal"
+        title = "Fsyncgate Intermittent Write EIO (dm-flakey) + Admin V5 Heal"
         t0 = time.monotonic()
         bucket = "gray-103-fsyncgate"
         try:
@@ -1795,7 +1775,7 @@ class GrayFailureChaosSuite:
             if not acked_writes:
                 failures.append("zero writes succeeded during GRAY-103 workload")
             if int(heal_report.get("objectsFailed", 0) or 0) > 0:
-                failures.append(f"Admin v3 heal reported failed objects: {heal_report}")
+                failures.append(f"Admin V5 heal reported failed objects: {heal_report}")
             if lost_or_corrupt_acked:
                 failures.append(
                     f"acknowledged write durability violated: {lost_or_corrupt_acked[:5]}"
@@ -1898,10 +1878,10 @@ class GrayFailureChaosSuite:
             if read_mismatches:
                 failures.append(f"online GET reconstruction failed: {read_mismatches}")
 
-            # Trigger Admin v3 Deep Heal and verify physical repair on drive 0.
+            # Trigger Admin V5 Deep Heal and verify physical repair on drive 0.
             heal_report = self.client.run_deep_heal(bucket)
             if int(heal_report.get("objectsFailed", 0) or 0) > 0:
-                failures.append(f"Admin v3 deep heal reported failures: {heal_report}")
+                failures.append(f"Admin V5 deep heal reported failures: {heal_report}")
 
             unrepaired_shards: list[str] = []
             for rec in corrupted_shards:
@@ -1976,8 +1956,11 @@ def start_rustfs_on_dm_drives(
     secret_key: str,
     region: str = "us-east-1",
     startup_timeout_sec: float = 60.0,
-) -> tuple[subprocess.Popen[bytes], str]:
+) -> tuple[subprocess.Popen[bytes], str, str]:
     port = _allocate_free_port("127.0.0.1")
+    admin_port = _allocate_free_port("127.0.0.1")
+    while admin_port == port:
+        admin_port = _allocate_free_port("127.0.0.1")
     logs_dir = work_dir / "rustfs-logs"
     logs_dir.mkdir(parents=True, exist_ok=True)
     volumes = " ".join(str(d.data_path) for d in drives)
@@ -1989,6 +1972,8 @@ def start_rustfs_on_dm_drives(
         "RUSTFS_SECRET_KEY": secret_key,
         "RUSTFS_REGION": region,
         "RUSTFS_CONSOLE_ENABLE": "false",
+        "RUSTFS_CONSOLE_ADDRESS": f"127.0.0.1:{admin_port}",
+        "RUSTFS_ADMIN_LEGACY_ON_S3": "false",
         "RUSTFS_HEAL_AUTO_HEAL_ENABLE": "false",
         "RUSTFS_UNSAFE_BYPASS_DISK_CHECK": "true",
         "RUSTFS_OBS_LOG_DIRECTORY": str(logs_dir),
@@ -2023,7 +2008,7 @@ def start_rustfs_on_dm_drives(
                 resp = conn.getresponse()
                 resp.read()
                 if resp.status == 200:
-                    return proc, endpoint
+                    return proc, endpoint, f"http://127.0.0.1:{admin_port}"
         except OSError:
             pass
         time.sleep(0.25)
@@ -2144,6 +2129,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
         default="",
         help="Existing RustFS endpoint if already mounted on the dmsetup drives.",
     )
+    parser.add_argument("--admin-endpoint", default=os.getenv("RUSTFS_ADMIN_ENDPOINT", ""), help="Management URL for an existing RustFS server.")
     parser.add_argument("--server-pid", type=int, default=None, help="RustFS PID for /proc/<pid>/task check.")
     parser.add_argument("--drives", type=int, default=4, help="Drive count (4..16, default: 4).")
     parser.add_argument("--image-size-mib", type=int, default=512, help="Per-drive sparse image size in MiB.")
@@ -2164,6 +2150,8 @@ def main(argv: Sequence[str] | None = None) -> int:
     try:
         args = parser.parse_args(argv)
         selected_cases = parse_case_selection(args.cases)
+        if args.mode == "run" and args.endpoint and args.rustfs_bin is None and {"GRAY-103", "GRAY-104"}.intersection(selected_cases):
+            management_origin(args.endpoint, args.admin_endpoint)
     except (SystemExit, ValueError) as exc:
         if isinstance(exc, SystemExit):
             return int(exc.code) if isinstance(exc.code, int) else EXIT_USAGE
@@ -2225,11 +2213,12 @@ def main(argv: Sequence[str] | None = None) -> int:
         teardown_errors: list[str] = []
         case_results: list[GrayCaseResult] = []
         active_endpoint = args.endpoint
+        admin_endpoint = args.admin_endpoint
 
         try:
             drives = driver.provision()
             if args.rustfs_bin is not None:
-                rustfs_proc, active_endpoint = start_rustfs_on_dm_drives(
+                rustfs_proc, active_endpoint, admin_endpoint = start_rustfs_on_dm_drives(
                     args.rustfs_bin,
                     drives,
                     work_dir,
@@ -2246,6 +2235,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                 args.secret_key,
                 region=args.region,
                 server_pid=pid,
+                admin_endpoint=admin_endpoint,
             )
             suite = GrayFailureChaosSuite(driver, client)
             case_results = suite.run_cases(selected_cases)

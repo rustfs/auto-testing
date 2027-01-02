@@ -250,11 +250,19 @@ class DurableMrfTests(unittest.TestCase):
         fleet = types.SimpleNamespace(nodes=["node1"], record=lambda label, value: value, remote=remote,
                                       snapshot=lambda label: scene)
         window = replay.JournalWindow(fleet, "MRF-rejoin")
-        def admin(path, query, body):
+        def admin(path, query, body, *, method):
             queries.append((path, query, body))
-            self.assertEqual(query, [("clientToken", self.responsibility)])
-            self.assertEqual(body, b"")
-            return {"httpStatus": 200, "response": self.receipt()}
+            self.assertEqual((method, path, body), ("GET", "/rustfs/admin/v5/healJobs/" + self.responsibility, b""))
+            self.assertEqual(query, [("view", "AUTOMATIC"), ("bucket", obligation["bucket"]), ("object", obligation["key"])])
+            outcome = self.receipt()["outcome"]
+            receipt = outcome["objects"][0]
+            return {"httpStatus": 200, "response": {
+                "name": "healJobs/" + self.responsibility,
+                "taskIdDigest": hashlib.sha256(self.responsibility.encode()).hexdigest(),
+                "bucket": obligation["bucket"], "prefix": obligation["key"],
+                "progress": {"state": "SUCCEEDED", "coverageComplete": True, "executionComplete": True},
+                "versionReceipt": {**receipt["identity"], "disposition": receipt["disposition"]["state"].upper(),
+                                   "counters": outcome["counters"]}}}
         task = {"node": "node1", "taskId": self.responsibility}
         absent = {"node1": {"present": False, "intents": [], "allAllowlistedFilesAbsent": True}}
         with patch.object(replay, "source_tasks", return_value=[task]), \

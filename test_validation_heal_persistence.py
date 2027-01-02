@@ -568,7 +568,7 @@ class PersistenceContractTests(unittest.TestCase):
             def records(fleet, token, label, **kwargs):
                 if label == "retained-write-admission-after-reads": return final_roots
                 return roots if kwargs.get("family") == "root" else observed
-            def run_task(*args, **kwargs): kwargs["admissions"].append({"clientToken": INCARNATION}); return rescanned
+            def run_task(*args, **kwargs): kwargs["admissions"].append({"jobId": INCARNATION}); return rescanned
             def recover_pending(*args):
                 issued.append("recover-pending-original-before-new-task")
                 if change == "pending-owner": raise ValueError("original durable scope remains owned")
@@ -649,7 +649,7 @@ class PersistenceContractTests(unittest.TestCase):
                 def run_task(*args, **kwargs):
                     self.assertIn("write-original-replay-complete-physical-proof", issued)
                     self.assertIn("write-original-replay-full-shard-integrity", issued)
-                    kwargs["admissions"].append({"clientToken": TOKEN if change == "same-token" else INCARNATION})
+                    kwargs["admissions"].append({"jobId": TOKEN if change == "same-token" else INCARNATION})
                     issued.append("independent-new-rescan")
                     rescan = copy.deepcopy(current)
                     if change != "rescan-heals": rescan["outcome"]["counters"].update(healed=0, unchanged=257)
@@ -711,7 +711,7 @@ class PersistenceContractTests(unittest.TestCase):
             fleet = ReplayFleet()
             rescan = copy.deepcopy(current); rescan["outcome"]["counters"].update(healed=0, unchanged=257)
             def run_task(*args, **kwargs):
-                kwargs["admissions"].append({"clientToken": TOKEN if change == "rescan-relabels-original" else INCARNATION})
+                kwargs["admissions"].append({"jobId": TOKEN if change == "rescan-relabels-original" else INCARNATION})
                 return rescan
             target = {"node": "node", "disk": 1, "relativePath": "bound/part.1",
                       "key": expected[-1]["key"], "versionId": "null"}

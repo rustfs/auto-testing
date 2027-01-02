@@ -69,7 +69,7 @@ class SDKProbe:
         return {'bucket':bucket,'entries':sorted(rows,key=lambda v:(v['key'],v['versionId']))}
 
     def admin(self,path,query,body):
-        return {'httpStatus':200,'response':{'clientToken':str(uuid.UUID(int=1))}}
+        return {'httpStatus':200,'response':{'jobId':str(uuid.UUID(int=1))}}
 
 
 class FakeFleet:
@@ -102,10 +102,10 @@ class VersionRunnerTests(unittest.TestCase):
                     value=real(operation,params,body);value.update(callStartedMonotonicNs=start,callFinishedMonotonicNs=time.monotonic_ns())
                     return value
                 probe.s3=call;writer=Recorder(probe,Path(tmp)/'foreground');fleet=FakeFleet(['node1'],Path(tmp),'gh-12345-1-h1')
-                path='/rustfs/admin/v3/heal/'+ledger.bucket;token=str(uuid.UUID(int=1))
+                path='heal/'+ledger.bucket;token=str(uuid.UUID(int=1))
                 def status(*unused):
                     self.assertTrue(entered.wait(5));a=time.monotonic_ns();b=time.monotonic_ns()
-                    value={'httpStatus':200,'path':path,'query':[('clientToken',token)],'clockDomain':CLOCK_DOMAIN,
+                    value={'httpStatus':200,'path':f'/rustfs/admin/v5/healJobs/{token}','query':[('view','EXECUTION')],'clockDomain':CLOCK_DOMAIN,
                            'callStartedMonotonicNs':a,'callFinishedMonotonicNs':b,
                            'response':{'summary':'running','settings':race.MARKER_REFERENCE['effective'],
                                        'outcome':{'counters':{'processed':1}}}}

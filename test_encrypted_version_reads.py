@@ -91,7 +91,10 @@ class SuiteCounterexamples(unittest.TestCase):
             aws_run() { AWS_CODE=0; }
             python3() { echo receipt; }
             kms204_key_generation() { echo 1; }
-            admin_api() { echo '{"success":true,"key_id":"key"}'; }
+            admin_api() {
+              [ "$1 $2" = "POST kmsKeys/key:rotate" ] || return 1
+              echo '{"done":true,"metadata":{"state":"SUCCEEDED"},"response":{"name":"kmsKeys/key","state":"ENABLED","etag":"r2"}}'
+            }
             admin_api_code() { echo 200; }
             kms204_version_roundtrip bucket key
         ''', "generation stayed at 1")
@@ -104,7 +107,12 @@ class SuiteCounterexamples(unittest.TestCase):
             rc_run() { RC_CODE=0; RC_OUT='{"key_id":"key"}'; }; assert_rc_ok() { :; }
             python3() { if [ "$2" = put ]; then echo "id-$6"; fi; }
             aws_run() { AWS_CODE=0; AWS_OUT="$(jq -nc --arg tier "$tier" '{StorageClass:$tier,VersionId:"id-v1"}')"; }
-            run_transition() { echo '{"state":"completed","report":{}}'; }
+            run_transition() { echo '{"name":"transitionJobs/fixture"}'; }
+            admin_api() {
+              [ "$1 $2" = "GET transitionJobs/fixture" ] || return 1
+              echo '{"name":"transitionJobs/fixture","status":"completed","report":{}}'
+            }
+            admin_api_code() { echo 200; }
             aws_target_run_with_timeout() {
               local content=remote
               if [ "$mutation" = empty ]; then content=""; fi

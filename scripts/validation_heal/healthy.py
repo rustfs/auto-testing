@@ -21,11 +21,11 @@ from urllib.parse import quote
 import xml.etree.ElementTree as ET
 
 try:
-    from .heal_probe import Probe, canonical, compare_inventories, require, save
+    from .heal_probe import Probe, canonical, compare_inventories, require, require_invalid_job, save
     from .heal_workload import Recorder, seed, verify_seed
     from .inspector import verify as verify_inspector
 except ImportError:
-    from heal_probe import Probe, canonical, compare_inventories, require, save
+    from heal_probe import Probe, canonical, compare_inventories, require, require_invalid_job, save
     from heal_workload import Recorder, seed, verify_seed
     from inspector import verify as verify_inspector
 
@@ -45,8 +45,12 @@ class ReplacementAdmissionBlocked(ValueError):
 
 
 def validate_rejection(observed, expected_code):
-    require(observed.get("httpStatus") == 400, "invalid Heal request was not rejected with HTTP 400")
     body = observed.get("response")
+    if observed.get("path") == "/rustfs/admin/v5/healJobs":
+        require(expected_code in {"InvalidArgument", "EntityTooLarge"}, "unknown V5 negative fixture")
+        require_invalid_job(observed, oversize=expected_code == "EntityTooLarge")
+        return
+    require(observed.get("httpStatus") == 400, "invalid Heal request was not rejected with HTTP 400")
     if isinstance(body, str):
         code = next((element.text for element in ET.fromstring(body).iter()
                      if element.tag.rsplit("}", 1)[-1] == "Code"), None)
@@ -59,22 +63,15 @@ def validate_rejection(observed, expected_code):
 
 
 def invalid_requests(probe, fleet, bucket, before, baseline):
-    path = "/rustfs/admin/v3/heal/" + quote(bucket, safe="") + "/objects/0000.bin"
-    variants = [
-        ("duplicate-query", BASE_OPTIONS, [("clientToken", "a"), ("clientToken", "b")], "InvalidArgument", None),
-        ("invalid-bool", BASE_OPTIONS, [("forceStop", "not-a-bool")], "InvalidArgument", None),
-        ("invalid-scan", {**BASE_OPTIONS, "scanMode": 99}, [], "InvalidRequest", None),
-        ("conflicting-flags", BASE_OPTIONS, [("forceStart", "true"), ("forceStop", "true")], "InvalidRequest", None),
-        ("invalid-selector", {**BASE_OPTIONS, "pool": -1}, [], "InvalidRequest", None),
-        ("oversize-body", BASE_OPTIONS, [], "EntityTooLarge", b" " * (1024**2 + 1)),
-    ]
+    path = "heal/" + quote(bucket, safe="") + "/objects/0000.bin"
+    variants = ("duplicate-query", "invalid-bool", "invalid-scan", "conflicting-flags", "invalid-selector", "oversize-body")
     branches = {}
-    for name, options, query, code, raw in variants:
-        observed = fleet.record("trigger-" + name, probe.admin(path, query, raw if raw is not None else json.dumps(options).encode()))
-        validate_rejection(observed, code)
+    for name in variants:
+        observed = fleet.record("trigger-" + name, probe.admin(path, [("invalidCase", name)], json.dumps(BASE_OPTIONS).encode()))
+        validate_rejection(observed, "EntityTooLarge" if name == "oversize-body" else "InvalidArgument")
         for endpoint in probe.binding["endpoints"]:
             state = fleet.record("control-" + name, Probe(probe.binding, endpoint).admin(
-                "/rustfs/admin/v3/background-heal/status", [], b""))
+                "/rustfs/admin/v5/healSummary", [("view", "DETAIL")], b"", method="GET"))
             require(state.get("httpStatus") == 200 and isinstance(state.get("response"), dict),
                     "invalid-request task isolation status is unavailable")
             value = state["response"]
@@ -83,7 +80,8 @@ def invalid_requests(probe, fleet, bucket, before, baseline):
                     and coverage.get("expected") == len(fleet.nodes) and coverage.get("responded") == len(fleet.nodes)
                     and coverage.get("unknown") == 0 and value.get("healActiveTasks") == 0 and value.get("healQueueLength") == 0,
                     "invalid request left active responsibility or incomplete peer coverage")
-        branches[name] = {"verdict": "PASS", "httpStatus": 400, "code": code, "noActiveResponsibility": True}
+        branches[name] = {"verdict": "PASS", "httpStatus": observed["httpStatus"],
+                          "code": observed["response"]["error"]["details"][0]["reason"], "noActiveResponsibility": True}
     after = fleet.snapshot("physical-after-negatives")
     require(physical_content(before) == physical_content(after), "invalid requests changed the physical fixture")
     inventory = fleet.record("s3-after-negatives", probe.inventory(bucket, unversioned_current_tags=True))
@@ -503,6 +501,7 @@ def run_topology(args, topology, nodes):
                "leaseExpiresAt": (datetime.now(timezone.utc) + timedelta(minutes=30)).isoformat(),
                "bucketPrefix": bucket, "endpoints": {f"node{index}": f"http://rustfs-node{index}:9000"
                    for index in range(1, len(nodes) + 1)}, "defaultEndpoint": "node1",
+               "managementPorts": {f"node{index}": 9001 for index in range(1, len(nodes) + 1)},
                "candidateCommit": candidate["source_sha"], "harnessCommit": args.testing_commit,
                "candidatePackageSha256": candidate["package_sha256"], "candidateBinarySha256": args.binary_sha,
                "rcBinarySha256": hashlib.sha256(args.rc_bin.read_bytes()).hexdigest(),
@@ -536,17 +535,17 @@ def run_topology(args, topology, nodes):
             receipts = []
             for entry in expected:
                 key = entry["key"]
-                path = "/rustfs/admin/v3/heal/" + quote(bucket, safe="") + "/" + quote(key, safe="/")
+                path = "heal/" + quote(bucket, safe="") + "/" + quote(key, safe="/")
                 options = {**BASE_OPTIONS, "scanMode": mode}
                 started = fleet.record("trigger-" + branch, probe.admin(path, [], json.dumps(options).encode()))
                 require(started.get("httpStatus") == 200 and isinstance(started.get("response"), dict),
                         f"healthy Heal task admission failed (HTTP {started.get('httpStatus')})")
-                token = started["response"].get("clientToken")
+                token = started["response"].get("jobId")
                 require(isinstance(token, str) and bool(token), "healthy Heal task admission omitted its token")
                 active.append((path, token))
                 deadline = time.monotonic() + 120
                 while True:
-                    observed = fleet.record("status-" + branch, probe.admin(path, [("clientToken", token)], b""))
+                    observed = fleet.record("status-" + branch, probe.admin(path, [("jobId", token)], b""))
                     require(observed.get("httpStatus") == 200 and isinstance(observed.get("response"), dict),
                             "Heal status request failed")
                     terminal = observed.get("response") or {}
@@ -557,7 +556,7 @@ def run_topology(args, topology, nodes):
                 validate_healthy(terminal, bucket, key, disposition)
                 active.remove((path, token))
                 for _ in range(2):
-                    repeated = fleet.record("repeat-" + branch, probe.admin(path, [("clientToken", token)], b""))
+                    repeated = fleet.record("repeat-" + branch, probe.admin(path, [("jobId", token)], b""))
                     require(repeated.get("httpStatus") == 200, "repeated Heal status request failed")
                     validate_healthy(repeated.get("response") or {}, bucket, key, disposition)
                     require(canonical(repeated["response"]["outcome"]) == canonical(terminal["outcome"]),
@@ -580,7 +579,7 @@ def run_topology(args, topology, nodes):
     finally:
         for path, token in active:
             try:
-                fleet.record("stop-unresolved", probe.admin(path, [("clientToken", token), ("forceStop", "true")], b""))
+                fleet.record("stop-unresolved", probe.admin(path, [("jobId", token), ("cancel", "true")] if path.startswith("heal/") else [("clientToken", token), ("forceStop", "true")], b""))
             except Exception as exc:
                 fleet.record("stop-error", {"error": str(exc)})
         result["cleanup"] = "PASS" if fleet.cleanup() else "FAIL"

@@ -28,6 +28,16 @@ from scripts.validation_pool.expansion_console import (
 )
 
 
+def inline(spec):
+    return {"config": {"source": "INLINE", "pools": [{"endpoints": [entry]} for entry in spec.split()]},
+            "etag": "snapshot", "maintenanceId": "owned"}
+
+
+def ready(spec):
+    return {"maintenanceActive": True, "valid": True, "issues": [], "planId": "approved",
+            "candidateVolumes": spec.split(), "etag": "snapshot"}
+
+
 class _RecordingExpect:
     def __init__(self):
         self.assertions = []
@@ -77,22 +87,22 @@ class ExpansionConsoleTests(TestCase):
     def test_requires_exact_real_console_submission(self):
         page = MagicMock(url="http://127.0.0.1:9001/rustfs/console/pool-expand")
         response = MagicMock(
-            url="http://127.0.0.1:9001/rustfs/admin/v3/pools/preflight",
-            request=SimpleNamespace(method="POST", post_data_json={"mode": "expand", "volumesSpec": "poolA poolB"}),
+            url="http://127.0.0.1:9001/rustfs/admin/v5/pools:preflightReload",
+            request=SimpleNamespace(method="POST", post_data_json=inline("poolA poolB")),
             ok=True,
             status=200,
         )
-        response.json.return_value = {"readyForHotReload": True}
+        response.json.return_value = ready("poolA poolB")
         page.expect_response.return_value.__enter__.return_value.value = response
         click = MagicMock()
-        reply = _submit(page, "preflight", click, sent={"mode": "expand", "volumesSpec": "poolA poolB"})
+        reply = _submit(page, "preflight", click, sent={"volumesSpec": "poolA poolB"})
         self.assertTrue(reply["readyForHotReload"])
         click.assert_called_once()
         matches = page.expect_response.call_args.args[0]
         self.assertTrue(matches(response))
         self.assertFalse(matches(SimpleNamespace(url=response.url.replace("127.0.0.1", "127.0.0.2"))))
         with self.assertRaisesRegex(ValueError, "different preflight"):
-            _submit(page, "preflight", click, sent={"mode": "expand", "volumesSpec": "wrong"})
+            _submit(page, "preflight", click, sent={"volumesSpec": "wrong"})
 
     def test_format_geometry_pattern_matches_single_and_multi_set_ec(self):
         self.assertIsNotNone(format_geometry_pattern(1, 4, 2).search("Pool 0: 1 x 4 (EC:2+2)"))
@@ -132,8 +142,8 @@ class ExpansionConsoleTests(TestCase):
 
         invalid = "http://node1:9000/data/rustfs{1...4} http://node99:9000/data/rustfs{1...2}"
         rejected_response = MagicMock(
-            url="http://127.0.0.1:9001/rustfs/admin/v3/pools/config/check",
-            request=SimpleNamespace(method="POST", post_data_json={"mode": "expand", "volumesSpec": invalid}),
+            url="http://127.0.0.1:9001/rustfs/admin/v5/pools:checkConfig",
+            request=SimpleNamespace(method="POST", post_data_json=inline(invalid)),
             ok=True,
             status=200,
         )
@@ -258,8 +268,8 @@ class ExpansionConsoleTests(TestCase):
         def make_page(status: int, payload: dict, alert_texts: list[str] | str):
             page = MagicMock(url="http://127.0.0.1:9001/rustfs/console/pool-expand")
             resp = MagicMock(
-                url="http://127.0.0.1:9001/rustfs/admin/v3/pools/config/check",
-                request=SimpleNamespace(method="POST", post_data_json={"mode": "expand", "volumesSpec": invalid}),
+                url="http://127.0.0.1:9001/rustfs/admin/v5/pools:checkConfig",
+                request=SimpleNamespace(method="POST", post_data_json=inline(invalid)),
                 ok=(200 <= status < 300),
                 status=status,
             )
@@ -322,7 +332,7 @@ class ExpansionConsoleTests(TestCase):
             _check_invalid_candidate(page, invalid, expect_fn=_RecordingExpect())
 
     def test_preflight_text_nested_envelopes_fatal_parity_and_no_http200_retry_loop(self):
-        candidate = {"mode": "expand", "volumesSpec": "pool0 pool1"}
+        candidate = {"volumesSpec": "pool0 pool1"}
 
         # _preflight_text must inspect nested configCheck, diff, nodes (list & dict), and dict errors.
         nested_payload = {
@@ -355,8 +365,8 @@ class ExpansionConsoleTests(TestCase):
 
         def make_response(status: int, payload: dict):
             resp = MagicMock(
-                url="http://127.0.0.1:9001/rustfs/admin/v3/pools/preflight",
-                request=SimpleNamespace(method="POST", post_data_json=candidate),
+                url="http://127.0.0.1:9001/rustfs/admin/v5/pools:preflightReload",
+                request=SimpleNamespace(method="POST", post_data_json=inline(candidate["volumesSpec"])),
                 ok=(200 <= status < 300),
                 status=status,
             )
@@ -392,7 +402,7 @@ class ExpansionConsoleTests(TestCase):
         seq = iter([
             make_response(412, {"nodes": [{"node": "node5", "error": "standby candidate format.json initializing"}]}),
             make_response(200, {"nodes": {"node5": {"reason": "peer not ready"}}, "readyForHotReload": False}),
-            make_response(200, {"readyForHotReload": True}),
+            make_response(200, ready("pool0 pool1")),
         ])
         page_retry.expect_response.return_value.__enter__.side_effect = lambda: SimpleNamespace(value=next(seq))
         ok_reply = _wait_for_console_preflight(page_retry, candidate, deadline_seconds=5.0, poll_interval=0.001)
@@ -484,6 +494,17 @@ class ExpansionConsoleTests(TestCase):
         recorded_aborts: list[dict] = []
 
         class _AbortHandler(BaseHTTPRequestHandler):
+            def do_GET(self):
+                if self.path != "/rustfs/admin/v5/poolMaintenance?view=DETAIL":
+                    return self.send_error(404)
+                reply = json.dumps({"name": "poolMaintenance", "active": True, "maintenanceId": "owned",
+                                    "activePoolCount": 1, "activePools": ["pools/a"], "etag": "current",
+                                    "pendingCommit": False}).encode()
+                self.send_response(200)
+                self.send_header("Content-Length", str(len(reply)))
+                self.end_headers()
+                self.wfile.write(reply)
+
             def do_POST(self):
                 length = int(self.headers.get("Content-Length", "0"))
                 raw_body = self.rfile.read(length).decode("utf-8") if length else ""
@@ -492,7 +513,7 @@ class ExpansionConsoleTests(TestCase):
                     "auth": self.headers.get("Authorization", ""),
                     "body": json.loads(raw_body) if raw_body else None,
                 })
-                reply = json.dumps({"aborted": True, "maintenanceExited": True}).encode("utf-8")
+                reply = json.dumps({"active": False, "pendingCommit": False}).encode("utf-8")
                 self.send_response(200)
                 self.send_header("Content-Type", "application/json")
                 self.send_header("Content-Length", str(len(reply)))
@@ -524,7 +545,7 @@ class ExpansionConsoleTests(TestCase):
             parent_mod.sync_api = mod
             return {"playwright": parent_mod, "playwright.sync_api": mod}, browser
 
-        # 1. Fatal preflight rejection after maintenance/enter MUST submit SigV4 maintenance/exit {apply: false}!
+        # 1. Fatal preflight rejection after maintenance/enter must sign the V5 exit for the same maintenance window!
         recorded_aborts.clear()
         fake_mods, browser = make_fake_playwright_module()
         with patch.dict(sys.modules, fake_mods), \
@@ -535,8 +556,8 @@ class ExpansionConsoleTests(TestCase):
              patch.object(
                  console, "_submit",
                  side_effect=[
-                     {"active": True, "configLocked": True},
-                     {"valid": True, "canExitMaintenance": True},
+                     {"active": True, "configLocked": True, "mode": "EXPAND", "maintenanceId": "owned"},
+                     {"valid": True, "canExitMaintenance": True, "etag": "snapshot"},
                  ],
              ), \
              patch.object(
@@ -550,8 +571,10 @@ class ExpansionConsoleTests(TestCase):
             )
         browser.close.assert_called_once()
         self.assertEqual(len(recorded_aborts), 1)
-        self.assertEqual(recorded_aborts[0]["path"], "/rustfs/admin/v3/pools/maintenance/exit")
-        self.assertEqual(recorded_aborts[0]["body"], {"mode": "expand", "apply": False})
+        self.assertEqual(recorded_aborts[0]["path"], "/rustfs/admin/v5/pools:exitMaintenance")
+        payload = dict(recorded_aborts[0]["body"])
+        self.assertEqual(console.UUID(payload.pop("requestId")).version, 4)
+        self.assertEqual(payload, {"maintenanceId": "owned", "etag": "current"})
         self.assertIn("AWS4-HMAC-SHA256", recorded_aborts[0]["auth"])
 
         # 2. Failure during invalid-candidate check or config/check after maintenance/enter ALSO aborts maintenance!
@@ -562,7 +585,7 @@ class ExpansionConsoleTests(TestCase):
              patch.object(console, "_check_decommission_page", return_value={"ok": True}), \
              patch.object(console, "_check_rebalance_page", return_value={"ok": True}), \
              patch.object(console, "_check_expand_geometry", return_value=["1 x 4 (EC:2+2)"]), \
-             patch.object(console, "_submit", return_value={"active": True, "configLocked": True}), \
+             patch.object(console, "_submit", return_value={"active": True, "configLocked": True, "mode": "EXPAND", "maintenanceId": "owned"}), \
              patch.object(
                  console, "_check_invalid_candidate",
                  side_effect=RuntimeError("Console invalid-candidate check failed with unexpected HTTP 500"),
@@ -574,7 +597,9 @@ class ExpansionConsoleTests(TestCase):
             )
         browser.close.assert_called_once()
         self.assertEqual(len(recorded_aborts), 1)
-        self.assertEqual(recorded_aborts[0]["body"], {"mode": "expand", "apply": False})
+        payload = dict(recorded_aborts[0]["body"])
+        self.assertEqual(console.UUID(payload.pop("requestId")).version, 4)
+        self.assertEqual(payload, {"maintenanceId": "owned", "etag": "current"})
 
         # 3. Failure BEFORE maintenance/enter MUST NOT submit maintenance/exit.
         recorded_aborts.clear()
@@ -606,12 +631,13 @@ class ExpansionConsoleTests(TestCase):
              patch.object(
                  console, "_submit",
                  side_effect=[
-                     {"active": True, "configLocked": True},
-                     {"valid": True, "canExitMaintenance": True},
+                     {"active": True, "configLocked": True, "mode": "EXPAND", "maintenanceId": "owned"},
+                     {"valid": True, "canExitMaintenance": True, "etag": "snapshot"},
                      {"reloaded": True, "maintenanceExited": True, "newPoolCount": 2},
                  ],
              ), \
-             patch.object(console, "_wait_for_console_preflight", return_value={"readyForHotReload": True}), \
+             patch.object(console, "_wait_for_console_preflight", return_value=ready("pool0 pool1")), \
+             patch.object(console, "_verify_reload", side_effect=lambda c, w, p, result: result), \
              self.assertRaisesRegex(AssertionError, "post-expand geometry mismatch"):
             apply_via_console(
                 console_url, "test-ak", "test-sk", "pool0 pool1", lambda: None,
@@ -630,7 +656,7 @@ class ExpansionConsoleTests(TestCase):
              patch.object(
                  console, "_submit",
                  side_effect=[
-                     {"active": True, "configLocked": True},
+                     {"active": True, "configLocked": True, "mode": "EXPAND", "maintenanceId": "owned"},
                      {"valid": False, "canExitMaintenance": False},
                  ],
              ), \

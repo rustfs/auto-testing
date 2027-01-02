@@ -203,7 +203,7 @@ def run_branch(recorder, fleet, bucket, branch, expected, active, admissions, co
     plan = fleet.record("disk-loss-quorum-plan", quorum_plan(target, contract))
     fleet.start()
     baseline = member_state(fleet.record("disk-loss-admin-baseline", recorder.probe.admin(
-        "/rustfs/admin/v3/info", [], b"", method="GET")), target, plan["totalDrives"])
+        "/rustfs/admin/v5/cluster", [("view", "DETAIL")], b"", method="GET")), target, plan["totalDrives"])
     fleet.stop()
     node = target["node"]
     fleet.drive_gates.add(node)
@@ -216,7 +216,7 @@ def run_branch(recorder, fleet, bucket, branch, expected, active, admissions, co
         deadline = time.monotonic() + 90
         while True:
             observed = fleet.record("disk-loss-admin-offline-" + label, recorder.probe.admin(
-                "/rustfs/admin/v3/info", [], b"", method="GET"))
+                "/rustfs/admin/v5/cluster", [("view", "DETAIL")], b"", method="GET"))
             try:
                 proof = member_state(observed, target, plan["totalDrives"], baseline)
                 break
