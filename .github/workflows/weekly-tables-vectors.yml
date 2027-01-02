@@ -1,0 +1,154 @@
+name: Weekly S3 Tables and S3 Vectors regressions
+
+on:
+  schedule:
+    - cron: '37 19 * * 6' # Sunday 03:37 in Asia/Shanghai
+  workflow_dispatch:
+  pull_request:
+    paths:
+      - .github/workflows/weekly-tables-vectors.yml
+      - scripts/weekly_data/**
+
+permissions:
+  contents: read
+
+concurrency:
+  group: weekly-data-${{ github.event_name }}-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  candidate:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    outputs:
+      asset: ${{ steps.nightly.outputs.asset }}
+      digest: ${{ steps.nightly.outputs.digest }}
+    steps:
+      - name: Resolve one nightly asset for every suite
+        id: nightly
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          gh api repos/rustfs/auto-testing/releases/tags/nightly > release.json
+          jq -e '
+            [.assets[] | select(.name == "rustfs-nightly-latest.deb")] |
+            select(length == 1) | .[0] |
+            select(.state == "uploaded" and (.id | type == "number") and
+                   (.digest | test("^sha256:[a-f0-9]{64}$")))
+          ' release.json > asset.json
+          jq -r '"asset=\(.id)\ndigest=\(.digest[7:])"' asset.json >> "$GITHUB_OUTPUT"
+          jq -r '"RustFS nightly asset \(.id), `\(.digest)`, uploaded \(.updated_at)"' asset.json >> "$GITHUB_STEP_SUMMARY"
+
+  regression:
+    needs: candidate
+    runs-on: ubuntu-24.04
+    timeout-minutes: 35
+    strategy:
+      fail-fast: false
+      matrix:
+        suite: [tables, catalog, spark, vectors]
+    env:
+      REPORT_DIR: ${{ github.workspace }}/reports
+      SUITE: ${{ matrix.suite }}
+    steps:
+      - uses: actions/checkout@f548e57e544e1ff5a4c46bf1e1b8685f8e4a348a # v7
+        with:
+          persist-credentials: false
+
+      - name: Verify and unpack the candidate without installing system services
+        env:
+          GH_TOKEN: ${{ github.token }}
+          ASSET: ${{ needs.candidate.outputs.asset }}
+          DIGEST: ${{ needs.candidate.outputs.digest }}
+        run: |
+          set -euo pipefail
+          mkdir -p "$REPORT_DIR"
+          echo "$DIGEST  rustfs.deb" > "$REPORT_DIR/candidate.sha256"
+          cd "$RUNNER_TEMP"
+          gh api -H 'Accept: application/octet-stream' "repos/rustfs/auto-testing/releases/assets/$ASSET" > rustfs.deb
+          sha256sum --check "$REPORT_DIR/candidate.sha256"
+          dpkg-deb --extract rustfs.deb nightly
+          binary=$(find "$RUNNER_TEMP/nightly" -type f -name rustfs -executable -print)
+          test -x "$binary"
+          "$binary" --version | tee "$REPORT_DIR/version.txt"
+          echo "RUSTFS_BINARY=$binary" >> "$GITHUB_ENV"
+
+      - uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97 # v7.0.0
+        with:
+          python-version: '3.12'
+
+      - uses: actions/setup-java@b6effb05e454b25005698d916606bdc6ffcbf961 # v5
+        if: matrix.suite == 'spark' || matrix.suite == 'catalog'
+        with:
+          distribution: temurin
+          java-version: '21'
+
+      - name: Fetch AWS Labs conformance specifications and builders
+        if: matrix.suite == 'tables'
+        uses: actions/checkout@f548e57e544e1ff5a4c46bf1e1b8685f8e4a348a # v7
+        with:
+          repository: awslabs/conformance-tests-apache-iceberg
+          ref: 4375e704aa66648dd6ae041f0d3329ae0b74b294
+          path: upstream/conformance
+          persist-credentials: false
+
+      - name: Fetch Apache Iceberg verification fixtures
+        if: matrix.suite == 'tables'
+        uses: actions/checkout@f548e57e544e1ff5a4c46bf1e1b8685f8e4a348a # v7
+        with:
+          repository: apache/iceberg-verification
+          ref: 96df2c684720a3080fed60d0c3502d2194b7da28
+          path: upstream/verification
+          persist-credentials: false
+
+      - name: Fetch ANN-Benchmarks adapter interface and recall metric
+        if: matrix.suite == 'vectors'
+        uses: actions/checkout@f548e57e544e1ff5a4c46bf1e1b8685f8e4a348a # v7
+        with:
+          repository: erikbern/ann-benchmarks
+          ref: 2e081ad32c1eccab72dcb739ad886c310b90f715
+          path: upstream/ann-benchmarks
+          sparse-checkout: ann_benchmarks
+          persist-credentials: false
+
+      - name: Install suite dependencies
+        run: |
+          set -euo pipefail
+          python -m pip install -r "scripts/weekly_data/requirements-$SUITE.txt"
+          if [[ "$SUITE" == vectors ]]; then
+            python -m pip install --no-deps vectordb-bench==2.0.0
+          fi
+
+      - name: Run on a fresh loopback server
+        env:
+          ICEBERG_CONFORMANCE_DIR: ${{ github.workspace }}/upstream/conformance
+          ICEBERG_VERIFICATION_DIR: ${{ github.workspace }}/upstream/verification
+          PYTHONPATH: ${{ github.workspace }}/upstream/ann-benchmarks
+        run: |
+          set -euo pipefail
+          if [[ -f "scripts/weekly_data/test_$SUITE.py" ]]; then
+            python "scripts/weekly_data/test_$SUITE.py"
+          fi
+          python scripts/weekly_data/run.py python "scripts/weekly_data/$SUITE.py"
+
+      - name: Show the recorded results
+        if: always()
+        run: |
+          if [[ -f "$REPORT_DIR/$SUITE.json" ]]; then
+            {
+              echo "### $SUITE"
+              echo '```json'
+              cat "$REPORT_DIR/$SUITE.json"
+              echo '```'
+            } >> "$GITHUB_STEP_SUMMARY"
+          fi
+
+      - name: Save per-suite evidence
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        if: always()
+        with:
+          name: weekly-data-${{ matrix.suite }}-${{ github.run_attempt }}
+          path: reports/
+          retention-days: 30
+          if-no-files-found: error

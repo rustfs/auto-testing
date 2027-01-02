@@ -1,6 +1,10 @@
 # auto-testing
 Auto testing scripts
 
+## Weekly S3 Tables and S3 Vectors regressions
+
+[Run the workflow](https://github.com/rustfs/auto-testing/actions/workflows/weekly-tables-vectors.yml) to check the current nightly on disposable GitHub-hosted runners. See the [coverage, known differences and local commands](scripts/weekly_data/README.md).
+
 ## Portable execution environments
 
 The suite defaults and CI topology remain unchanged. Local fleets can run the
