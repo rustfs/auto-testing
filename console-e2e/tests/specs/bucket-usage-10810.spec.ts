@@ -1,5 +1,5 @@
 import type { Page } from "@playwright/test";
-import { bucketServerTest, bucketTest, expect } from "../fixtures";
+import { accountInfoTest, bucketTest, expect } from "../fixtures";
 import { listBucketsXml } from "../helpers/console-mocks";
 import { BucketsPage } from "../pages/buckets-page";
 import { createTestData } from "../test-data";
@@ -63,7 +63,7 @@ if (process.env.RUSTFS_CONSOLE_10810 === "1") {
   );
 
   // The bundled Console still renders AccountInfo estimates. V5 summaries expose only measurements.
-  bucketServerTest(
+  accountInfoTest(
     "CONSOLE-BKT-10810 keeps a completed estimate across scans without counting it as measured usage",
     { tag: ["@console", "@environment:local", "@issue-10810"] },
     async ({ consolePage: page }) => {

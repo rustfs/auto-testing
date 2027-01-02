@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import csv
 from dataclasses import asdict, dataclass
+from datetime import datetime
 import io
 import json
 import math
@@ -11,9 +12,10 @@ import os
 from pathlib import Path
 import re
 import subprocess
+import time
 from typing import Any, Mapping, Sequence
 
-SUPPORTED_METHODS: tuple[str, ...] = ("put", "get", "mixed", "list")
+SUPPORTED_METHODS: tuple[str, ...] = ("put", "get", "head", "stat", "mixed", "list")
 DEFAULT_OBJECT_SIZES: tuple[str, ...] = ("4KiB", "256KiB", "4MiB")
 DEFAULT_MIXED_WEIGHTS: tuple[int, int, int, int] = (45, 35, 10, 10)  # GET, PUT, STAT, DELETE
 
@@ -240,6 +242,7 @@ def build_warp_command(
     op = method.strip().lower()
     if op not in SUPPORTED_METHODS:
         raise ValueError(f"unsupported warp method: {method!r}")
+    warp_op = "stat" if op == "head" else op
     host_str = hosts if isinstance(hosts, str) else ",".join(hosts)
     if not host_str.strip():
         raise ValueError("warp requires at least one host")
@@ -249,7 +252,7 @@ def build_warp_command(
 
     cmd = [
         warp_bin,
-        op,
+        warp_op,
         "--host",
         host_str,
         "--bucket",
@@ -266,11 +269,11 @@ def build_warp_command(
     if json_output:
         cmd.append("--json")
 
-    if op in {"put", "get", "mixed"}:
+    if warp_op in {"put", "get", "mixed"}:
         cmd.extend(["--obj.size", object_size])
-    if op in {"get", "mixed", "list"}:
+    if warp_op in {"get", "stat", "mixed", "list"}:
         cmd.extend(["--objects", str(objects)])
-    if op == "mixed":
+    if warp_op == "mixed":
         get_w, put_w, stat_w, del_w = mixed_weights
         if get_w + put_w + stat_w + del_w != 100:
             raise ValueError(f"mixed weights must sum to 100; got {mixed_weights}")
@@ -286,7 +289,7 @@ def build_warp_command(
                 str(del_w),
             ]
         )
-    if op == "list":
+    if warp_op == "list":
         cmd.extend(["--max-objects", str(list_max_keys)])
     cmd.extend(str(item) for item in extra_args)
     return cmd
@@ -440,36 +443,41 @@ def _summarize_raw_samples(
     object_size: str,
     concurrency: int,
     duration_seconds: float | None = None,
+    run_start_s: float | None = None,
+    run_end_s: float | None = None,
 ) -> dict[str, Any]:
     if not records:
         raise ValueError("no warp samples found")
 
+    explicit_run_dur: float | None = None
+    if run_start_s is not None or run_end_s is not None:
+        if (
+            run_start_s is None
+            or run_end_s is None
+            or not math.isfinite(run_start_s)
+            or not math.isfinite(run_end_s)
+            or run_end_s <= run_start_s
+        ):
+            raise ValueError("invalid Warp benchmark window")
+        explicit_run_dur = run_end_s - run_start_s
+
+    total_ops = 0
+    measured_byte_ops = 0
     latencies: list[float] = []
     ttfbs: list[float] = []
     total_bytes = 0
     errors = 0
     status_503 = 0
     timestamps_s: list[float] = []
+    start_ts_s: list[float] = []
+    end_ts_s: list[float] = []
+    completed_ts_s: list[float] = []
 
     for row in records:
         dur = _extract_sample_duration_ms(row)
-        if dur is not None:
-            latencies.append(dur)
-        ttfb = _extract_sample_ttfb_ms(row)
-        if ttfb is not None:
-            ttfbs.append(ttfb)
-        size_val = row.get("bytes")
-        if size_val is None:
-            size_val = row.get("size")
-        coerced_size = _coerce_finite_nonneg_float(size_val, field_name="bytes")
-        if coerced_size is not None:
-            total_bytes += int(coerced_size)
-        if _is_error_sample(row):
-            errors += 1
-        code = row.get("http_status") or row.get("status_code")
-        err_text = str(row.get("error") or row.get("err") or "")
-        if str(code) == "503" or (not code and err_text and _HTTP_503_TOKEN_RE.search(err_text)):
-            status_503 += 1
+        row_start_s: float | None = None
+        row_end_s: float | None = None
+        row_point_s: float | None = None
         for ts_field, scale in (
             ("start_ns", 1e-9),
             ("end_ns", 1e-9),
@@ -480,12 +488,78 @@ def _summarize_raw_samples(
         ):
             ts_val = _coerce_finite_nonneg_float(row.get(ts_field), field_name=ts_field)
             if ts_val is not None:
-                timestamps_s.append(ts_val * scale)
+                scaled = ts_val * scale
+                if ts_field in {"start_ns", "start"} and row_start_s is None:
+                    row_start_s = scaled
+                elif ts_field in {"end_ns", "end"} and row_end_s is None:
+                    row_end_s = scaled
+                elif row_point_s is None:
+                    row_point_s = scaled
+        completion_s = row_end_s
+        if completion_s is None and row_start_s is not None and dur is not None:
+            completion_s = row_start_s + (dur / 1000.0)
+        if completion_s is None:
+            completion_s = row_point_s
+        # Apply the same bounds to rates, errors, latency and completion gaps.
+        if run_start_s is not None and run_end_s is not None:
+            if completion_s is None:
+                raise ValueError("cannot place Warp operation within the benchmark window")
+            if not run_start_s <= completion_s <= run_end_s:
+                continue
+            if row_start_s is not None and row_start_s < run_start_s:
+                continue
+
+        total_ops += 1
+        timestamps_s.extend(t for t in (row_start_s, row_end_s, row_point_s) if t is not None)
+        if row_start_s is not None:
+            start_ts_s.append(row_start_s)
+        if row_end_s is not None:
+            end_ts_s.append(row_end_s)
+        if dur is not None:
+            latencies.append(dur)
+        ttfb = _extract_sample_ttfb_ms(row)
+        if ttfb is not None:
+            ttfbs.append(ttfb)
+        size_val = row.get("bytes")
+        if size_val is None:
+            size_val = row.get("size")
+        coerced_size = _coerce_finite_nonneg_float(size_val, field_name="bytes")
+        if coerced_size is not None:
+            measured_byte_ops += 1
+            total_bytes += int(coerced_size)
+        is_err = _is_error_sample(row)
+        if is_err:
+            errors += 1
+        code = row.get("http_status") or row.get("status_code")
+        err_text = str(row.get("error") or row.get("err") or "")
+        if str(code) == "503" or (not code and err_text and _HTTP_503_TOKEN_RE.search(err_text)):
+            status_503 += 1
+        if not is_err and completion_s is not None:
+            completed_ts_s.append(completion_s)
 
     if not latencies:
         raise ValueError("warp sample payload contained no valid latency measurements")
 
-    elapsed = duration_seconds
+    # Measure real inter-completion stall only when actual per-operation timestamps exist,
+    # accounting for measured run boundaries (run_start_s/run_end_s and/or duration_seconds)
+    # rather than only the earliest/latest recorded operations.
+    measured_max_stall_secs: float | None = None
+    observed_span_secs: float | None = None
+    min_start_s = min(start_ts_s) if start_ts_s else None
+    max_end_s = max(end_ts_s) if end_ts_s else None
+
+    has_independent_duration = (
+        duration_seconds is not None and math.isfinite(duration_seconds) and duration_seconds > 0
+    )
+    has_independent_benchmark_bounds = bool(has_independent_duration or explicit_run_dur is not None)
+
+    effective_run_dur = explicit_run_dur
+    if effective_run_dur is None and has_independent_duration:
+        effective_run_dur = duration_seconds
+
+    # Whenever independent benchmark bounds exist (duration_seconds or run_start_s/run_end_s),
+    # use effective_run_dur as the throughput denominator so dead heads/tails cannot inflate rates.
+    elapsed = effective_run_dur
     if elapsed is None:
         if len(timestamps_s) >= 2 and max(timestamps_s) > min(timestamps_s):
             elapsed = max(timestamps_s) - min(timestamps_s)
@@ -493,26 +567,99 @@ def _summarize_raw_samples(
             # Fall back to effective active wall duration implied by concurrency.
             elapsed = max(1e-3, sum(latencies) / 1000.0 / max(1, concurrency))
 
-    total_ops = len(records)
+    same_domain = explicit_run_dur is not None
+    aligned_start_s = run_start_s if same_domain else min_start_s
+    aligned_end_s = run_end_s if same_domain else max_end_s
+
+    if len(completed_ts_s) >= 2:
+        ordered_completions = sorted(completed_ts_s)
+        gaps = [max(0.0, b - a) for a, b in zip(ordered_completions, ordered_completions[1:])]
+        if aligned_start_s is not None:
+            gaps.append(max(0.0, ordered_completions[0] - aligned_start_s))
+        if aligned_end_s is not None:
+            gaps.append(max(0.0, aligned_end_s - ordered_completions[-1]))
+        if not same_domain and effective_run_dur is not None:
+            recorded_span = max(0.0, ordered_completions[-1] - ordered_completions[0])
+            if effective_run_dur > recorded_span:
+                gaps.append(effective_run_dur - recorded_span)
+        measured_max_stall_secs = max(gaps)
+        observed_span_secs = max(0.0, ordered_completions[-1] - ordered_completions[0])
+        if aligned_start_s is not None and aligned_end_s is not None:
+            observed_span_secs = max(observed_span_secs, max(0.0, aligned_end_s - aligned_start_s))
+    elif len(completed_ts_s) == 1:
+        only_ts = completed_ts_s[0]
+        gaps = []
+        if aligned_start_s is not None:
+            gaps.append(max(0.0, only_ts - aligned_start_s))
+        if aligned_end_s is not None:
+            gaps.append(max(0.0, aligned_end_s - only_ts))
+        if not same_domain and effective_run_dur is not None:
+            gaps.append(effective_run_dur)
+        if gaps:
+            measured_max_stall_secs = max(gaps)
+            if aligned_start_s is not None and aligned_end_s is not None:
+                observed_span_secs = max(0.0, aligned_end_s - aligned_start_s)
+            elif effective_run_dur is not None:
+                observed_span_secs = effective_run_dur
+            else:
+                observed_span_secs = 0.0
+    elif not completed_ts_s and len(timestamps_s) >= 2:
+        ts_span = max(0.0, max(timestamps_s) - min(timestamps_s))
+        if aligned_start_s is not None and aligned_end_s is not None:
+            ts_span = max(ts_span, max(0.0, aligned_end_s - aligned_start_s))
+        if effective_run_dur is not None:
+            ts_span = max(ts_span, effective_run_dur)
+        measured_max_stall_secs = ts_span
+        observed_span_secs = ts_span
+
     successful_ops = total_ops - errors
-    if total_bytes == 0 and method != "list":
+    if measured_byte_ops == 0 and method.strip().lower() not in {"list", "head", "stat"}:
         total_bytes = successful_ops * parse_size_bytes(object_size)
 
-    return {
+    sample_span_s: float | None = None
+    if len(timestamps_s) >= 2 and max(timestamps_s) > min(timestamps_s):
+        sample_span_s = max(timestamps_s) - min(timestamps_s)
+
+    summary: dict[str, Any] = {
         "method": method,
         "object_size": object_size,
         "concurrency": concurrency,
-        "duration_seconds": elapsed,
+        "duration_seconds": effective_run_dur if has_independent_benchmark_bounds else None,
+        "sample_span_seconds": sample_span_s,
+        "benchmark_bounds_independent": has_independent_benchmark_bounds,
         "sample_count": total_ops,
         "error_count": errors,
         "http_503_count": status_503,
         "error_rate": errors / total_ops,
         "ops_per_sec": successful_ops / elapsed,
         "throughput_mib_s": (total_bytes / (1024.0 * 1024.0)) / elapsed,
+        "byte_throughput_measured": measured_byte_ops == total_ops,
         "latency_ms": compute_percentiles(latencies),
+        "measured_percentiles": ["p50", "p90", "p95", "p99", "p999"],
+        "synthesized_percentiles": [],
         "ttfb_ms": compute_percentiles(ttfbs) if ttfbs else None,
         "source_format": "raw-samples",
     }
+    if measured_max_stall_secs is not None:
+        summary["max_stall_secs"] = measured_max_stall_secs
+    # Emit full-window observed coverage fields ONLY when backed by independently measured
+    # benchmark bounds; sample-only runs retain inter-sample max_stall_secs and sample_span_seconds
+    # without claiming full-window stall coverage.
+    if has_independent_benchmark_bounds:
+        if observed_span_secs is not None:
+            summary["observed_span_secs"] = observed_span_secs
+        if same_domain and aligned_start_s is not None and aligned_end_s is not None:
+            summary["window_start_secs"] = aligned_start_s
+            summary["window_end_secs"] = aligned_end_s
+            summary["observed_window_start_secs"] = aligned_start_s
+            summary["observed_window_end_secs"] = aligned_end_s
+        elif timestamps_s and measured_max_stall_secs is not None:
+            obs_min = min(timestamps_s)
+            obs_max = max(timestamps_s)
+            if obs_max > obs_min:
+                summary["observed_window_start_secs"] = obs_min
+                summary["observed_window_end_secs"] = obs_max
+    return summary
 
 
 def parse_warp_json_samples(
@@ -522,6 +669,8 @@ def parse_warp_json_samples(
     object_size: str,
     concurrency: int = 64,
     duration_seconds: float | None = None,
+    run_start_s: float | None = None,
+    run_end_s: float | None = None,
 ) -> dict[str, Any]:
     """Parse warp JSON or JSONL raw operation samples into exact percentiles and rates."""
 
@@ -537,12 +686,31 @@ def parse_warp_json_samples(
         elif isinstance(parsed, Mapping):
             if isinstance(parsed.get("samples"), list):
                 records = [item for item in parsed["samples"] if isinstance(item, Mapping)]
-                if duration_seconds is None and isinstance(parsed.get("duration_seconds"), (int, float)):
-                    duration_seconds = float(parsed["duration_seconds"])
             elif isinstance(parsed.get("operations"), list):
                 records = [item for item in parsed["operations"] if isinstance(item, Mapping)]
             else:
                 records = [parsed]
+            if (
+                duration_seconds is None
+                and isinstance(parsed.get("duration_seconds"), (int, float))
+                and not isinstance(parsed.get("duration_seconds"), bool)
+                and math.isfinite(float(parsed["duration_seconds"]))
+            ):
+                duration_seconds = float(parsed["duration_seconds"])
+            if (
+                run_start_s is None
+                and isinstance(parsed.get("run_start_s"), (int, float))
+                and not isinstance(parsed.get("run_start_s"), bool)
+                and math.isfinite(float(parsed["run_start_s"]))
+            ):
+                run_start_s = float(parsed["run_start_s"])
+            if (
+                run_end_s is None
+                and isinstance(parsed.get("run_end_s"), (int, float))
+                and not isinstance(parsed.get("run_end_s"), bool)
+                and math.isfinite(float(parsed["run_end_s"]))
+            ):
+                run_end_s = float(parsed["run_end_s"])
     except json.JSONDecodeError:
         for line in stripped.splitlines():
             line = line.strip()
@@ -558,6 +726,8 @@ def parse_warp_json_samples(
         object_size=object_size,
         concurrency=concurrency,
         duration_seconds=duration_seconds,
+        run_start_s=run_start_s,
+        run_end_s=run_end_s,
     )
 
 
@@ -568,6 +738,8 @@ def parse_warp_csv_samples(
     object_size: str,
     concurrency: int = 64,
     duration_seconds: float | None = None,
+    run_start_s: float | None = None,
+    run_end_s: float | None = None,
 ) -> dict[str, Any]:
     """Parse raw warp CSV or tab-delimited benchdata sample records into exact P50/P90/P95/P99/P99.9 metrics."""
 
@@ -587,6 +759,8 @@ def parse_warp_csv_samples(
         object_size=object_size,
         concurrency=concurrency,
         duration_seconds=duration_seconds,
+        run_start_s=run_start_s,
+        run_end_s=run_end_s,
     )
 
 
@@ -599,7 +773,14 @@ def parse_warp_text_report(
 ) -> dict[str, Any]:
     """Parse warp text summary report when raw sample exports are unavailable."""
 
-    target_section = "Total" if method == "mixed" else method.upper()
+    method_norm = method.strip().lower()
+    if method_norm == "mixed":
+        target_sections = {"TOTAL"}
+    elif method_norm in {"head", "stat"}:
+        target_sections = {"STAT", "HEAD"}
+    else:
+        target_sections = {method_norm.upper()}
+    target_label = "Total" if method_norm == "mixed" else ("STAT" if method_norm == "head" else method.upper())
     current = None
     avg_line = None
     reqs_line = None
@@ -615,7 +796,7 @@ def parse_warp_text_report(
         if line.startswith("Report: "):
             current = line.split()[1].rstrip(".")
             continue
-        if current == target_section:
+        if current is not None and current.upper() in target_sections:
             if "* Average:" in line:
                 avg_line = line
             elif "* Reqs:" in line:
@@ -624,7 +805,7 @@ def parse_warp_text_report(
                 ttfb_line = line
 
     if not avg_line or not reqs_line:
-        raise ValueError(f"missing warp text summary metrics for section {target_section!r}")
+        raise ValueError(f"missing warp text summary metrics for section {target_label!r}")
 
     tp_match = re.search(r"Average:\s*([0-9.]+)\s*([A-Za-z]+)/s,\s*([0-9.]+)\s*obj/s", avg_line)
     if not tp_match:
@@ -658,6 +839,20 @@ def parse_warp_text_report(
     if None in (avg_ms, p50_ms, p90_ms, p99_ms):
         raise ValueError(f"incomplete warp Reqs line: {reqs_line!r}")
 
+    measured_percentiles = [
+        name
+        for name, val in (
+            ("p50", p50_ms),
+            ("p90", p90_ms),
+            ("p95", p95_ms),
+            ("p99", p99_ms),
+            ("p999", p999_ms),
+        )
+        if val is not None
+    ]
+    synthesized_percentiles = [
+        name for name, val in (("p95", p95_ms), ("p999", p999_ms)) if val is None
+    ]
     latency = {
         "avg": avg_ms,
         "min": fastest_ms if fastest_ms is not None else p50_ms,
@@ -686,7 +881,10 @@ def parse_warp_text_report(
         "error_rate": 1.0 if error_lines > 0 else 0.0,
         "ops_per_sec": ops_per_sec,
         "throughput_mib_s": throughput_mib_s,
+        "byte_throughput_measured": True,
         "latency_ms": latency,
+        "measured_percentiles": measured_percentiles,
+        "synthesized_percentiles": synthesized_percentiles,
         "ttfb_ms": ttfb,
         "source_format": "text-summary",
     }
@@ -720,6 +918,33 @@ def _summary_latency_value_ms(
             if not math.isfinite(val) or val < 0:
                 raise ValueError(f"invalid latency metric {key!r}={raw!r} in warp summary JSON")
             return val * scale
+    return None
+
+
+def _parse_optional_epoch_seconds(raw: Any) -> float | None:
+    if raw is None or raw == "" or isinstance(raw, bool):
+        return None
+    if isinstance(raw, (int, float)):
+        val = float(raw)
+        return val if math.isfinite(val) and val >= 0.0 else None
+    if isinstance(raw, str):
+        text = raw.strip()
+        if not text:
+            return None
+        try:
+            val = float(text)
+            return val if math.isfinite(val) and val >= 0.0 else None
+        except ValueError:
+            pass
+        iso = text[:-1] + "+00:00" if text.endswith(("Z", "z")) else text
+        try:
+            dt = datetime.fromisoformat(iso)
+        except ValueError:
+            return None
+        if dt.tzinfo is None:
+            return None
+        ts = dt.timestamp()
+        return ts if math.isfinite(ts) and ts >= 0.0 else None
     return None
 
 
@@ -764,9 +989,11 @@ def parse_warp_summary_json(
 
     section: Mapping[str, Any] = summary_obj
     by_op = summary_obj.get("by_op_type")
-    if method.lower() != "mixed" and isinstance(by_op, Mapping):
+    method_norm = method.strip().lower()
+    lookup_ops = {"head", "stat"} if method_norm in {"head", "stat"} else {method_norm}
+    if method_norm != "mixed" and isinstance(by_op, Mapping):
         for k, v in by_op.items():
-            if str(k).lower() == method.lower() and isinstance(v, Mapping):
+            if str(k).lower() in lookup_ops and isinstance(v, Mapping):
                 section = v
                 break
         else:
@@ -781,7 +1008,7 @@ def parse_warp_summary_json(
             section = summary_obj["total_Gate"]
         elif isinstance(by_op, Mapping):
             for k, v in by_op.items():
-                if str(k).lower() in {"total", method.lower()} and isinstance(v, Mapping):
+                if str(k).lower() in ({"total"} | lookup_ops) and isinstance(v, Mapping):
                     section = v
                     break
 
@@ -880,10 +1107,39 @@ def parse_warp_summary_json(
         raise ValueError("incomplete warp summary JSON metrics (missing ops_per_sec or p50/p90/p99)")
     assert p50_ms is not None and p90_ms is not None and p99_ms is not None
 
+    benchmark_start_s: float | None = None
+    benchmark_end_s: float | None = None
+    for s_key in ("benchmark_start_s", "measure_start_time", "start_time"):
+        for src in (tp_block, section, summary_obj):
+            if isinstance(src, Mapping) and s_key in src:
+                benchmark_start_s = _parse_optional_epoch_seconds(src[s_key])
+                if benchmark_start_s is not None:
+                    break
+        if benchmark_start_s is not None:
+            break
+    for e_key in ("benchmark_end_s", "measure_end_time", "end_time"):
+        for src in (tp_block, section, summary_obj):
+            if isinstance(src, Mapping) and e_key in src:
+                benchmark_end_s = _parse_optional_epoch_seconds(src[e_key])
+                if benchmark_end_s is not None:
+                    break
+        if benchmark_end_s is not None:
+            break
+    if (
+        benchmark_start_s is not None
+        and benchmark_end_s is not None
+        and benchmark_end_s <= benchmark_start_s
+    ):
+        benchmark_start_s = None
+        benchmark_end_s = None
+    if duration_seconds is None and benchmark_start_s is not None and benchmark_end_s is not None:
+        duration_seconds = benchmark_end_s - benchmark_start_s
+
+    byte_throughput_measured = throughput_mib_s is not None
     if throughput_mib_s is None:
         throughput_mib_s = (
             0.0
-            if method.lower() == "list"
+            if method_norm in {"list", "head", "stat"}
             else (ops_per_sec * parse_size_bytes(object_size)) / (1024.0 * 1024.0)
         )
 
@@ -931,8 +1187,22 @@ def parse_warp_summary_json(
         if t_avg is not None:
             ttfb_ms = {"avg": t_avg, "p99": t_p99 if t_p99 is not None else t_avg, "max": t_max if t_max is not None else (t_p99 or t_avg)}
 
+    measured_percentiles = [
+        name
+        for name, val in (
+            ("p50", p50_ms),
+            ("p90", p90_ms),
+            ("p95", p95_ms),
+            ("p99", p99_ms),
+            ("p999", p999_ms),
+        )
+        if val is not None
+    ]
+    synthesized_percentiles = [
+        name for name, val in (("p95", p95_ms), ("p999", p999_ms)) if val is None
+    ]
     denom = max(1, total_reqs) if total_reqs > 0 else (errors if errors > 0 else 1)
-    return {
+    result_summary: dict[str, Any] = {
         "method": method,
         "object_size": object_size,
         "concurrency": concurrency,
@@ -943,6 +1213,7 @@ def parse_warp_summary_json(
         "error_rate": (errors / denom) if errors > 0 else 0.0,
         "ops_per_sec": ops_per_sec,
         "throughput_mib_s": throughput_mib_s,
+        "byte_throughput_measured": byte_throughput_measured,
         "latency_ms": {
             "avg": avg_ms if avg_ms is not None else p50_ms,
             "min": min_ms if min_ms is not None else p50_ms,
@@ -953,9 +1224,15 @@ def parse_warp_summary_json(
             "p999": p999_ms if p999_ms is not None else (max_ms if max_ms is not None else p99_ms),
             "max": max_ms if max_ms is not None else (p999_ms if p999_ms is not None else p99_ms),
         },
+        "measured_percentiles": measured_percentiles,
+        "synthesized_percentiles": synthesized_percentiles,
         "ttfb_ms": ttfb_ms,
         "source_format": "warp-summary-json",
     }
+    if benchmark_start_s is not None and benchmark_end_s is not None:
+        result_summary["benchmark_start_s"] = benchmark_start_s
+        result_summary["benchmark_end_s"] = benchmark_end_s
+    return result_summary
 
 
 def load_warp_samples_file(
@@ -965,6 +1242,8 @@ def load_warp_samples_file(
     object_size: str,
     concurrency: int = 64,
     duration_seconds: float | None = None,
+    run_start_s: float | None = None,
+    run_end_s: float | None = None,
 ) -> dict[str, Any]:
     """Load and parse a warp output file (.json, .jsonl, .csv, .csv.zst, or .txt)."""
 
@@ -984,6 +1263,8 @@ def load_warp_samples_file(
             object_size=object_size,
             concurrency=concurrency,
             duration_seconds=duration_seconds,
+            run_start_s=run_start_s,
+            run_end_s=run_end_s,
         )
     text = path.read_text(encoding="utf-8")
     if name.endswith((".json", ".jsonl")):
@@ -994,6 +1275,8 @@ def load_warp_samples_file(
                 object_size=object_size,
                 concurrency=concurrency,
                 duration_seconds=duration_seconds,
+                run_start_s=run_start_s,
+                run_end_s=run_end_s,
             )
         except ValueError:
             return parse_warp_summary_json(
@@ -1009,6 +1292,8 @@ def load_warp_samples_file(
             object_size=object_size,
             concurrency=concurrency,
             duration_seconds=duration_seconds,
+            run_start_s=run_start_s,
+            run_end_s=run_end_s,
         )
     return parse_warp_text_report(
         text,
@@ -1052,6 +1337,8 @@ def run_warp_workload(
         warp_bin=warp_bin,
     )
     run_env = dict(os.environ if env is None else env)
+    proc_mono_start_s = time.monotonic()
+    proc_wall_start_s = time.time()
     completed = subprocess.run(
         cmd,
         capture_output=True,
@@ -1059,12 +1346,53 @@ def run_warp_workload(
         env=run_env,
         timeout=timeout_seconds,
     )
+    proc_wall_end_s = time.time()
+    proc_mono_end_s = time.monotonic()
     stdout_path.write_text(completed.stdout, encoding="utf-8")
     if completed.returncode != 0:
         raise RuntimeError(
             f"warp {method} ({object_size}) exited with code {completed.returncode}: "
             f"{completed.stderr.strip()[:400]}"
         )
+
+    summary_metrics: dict[str, Any] | None = None
+    if completed.stdout.strip():
+        try:
+            summary_metrics = parse_warp_summary_json(
+                completed.stdout,
+                method=method,
+                object_size=object_size,
+                concurrency=concurrency,
+            )
+        except (ValueError, json.JSONDecodeError):
+            summary_metrics = None
+
+    # Use only Warp's authoritative measured benchmark duration and benchmark-window
+    # boundaries (never subprocess wall time, which includes fixture preparation and
+    # report/zstd teardown). When unavailable, leave unset so raw-sample parsers use
+    # actual operation timestamps.
+    authoritative_dur_s: float | None = None
+    bench_start_s: float | None = None
+    bench_end_s: float | None = None
+    if summary_metrics:
+        raw_sum_dur = summary_metrics.get("duration_seconds")
+        if isinstance(raw_sum_dur, (int, float)) and not isinstance(raw_sum_dur, bool):
+            if math.isfinite(float(raw_sum_dur)) and float(raw_sum_dur) > 0:
+                authoritative_dur_s = float(raw_sum_dur)
+        raw_bs = summary_metrics.get("benchmark_start_s")
+        raw_be = summary_metrics.get("benchmark_end_s")
+        if (
+            isinstance(raw_bs, (int, float))
+            and isinstance(raw_be, (int, float))
+            and not isinstance(raw_bs, bool)
+            and not isinstance(raw_be, bool)
+            and math.isfinite(float(raw_bs))
+            and math.isfinite(float(raw_be))
+            and float(raw_be) > float(raw_bs)
+        ):
+            bench_start_s = float(raw_bs)
+            bench_end_s = float(raw_be)
+            authoritative_dur_s = bench_end_s - bench_start_s
 
     bench_candidates = (
         Path(f"{benchdata}.csv.zst"),
@@ -1082,30 +1410,40 @@ def run_warp_workload(
                 method=method,
                 object_size=object_size,
                 concurrency=concurrency,
+                duration_seconds=authoritative_dur_s,
+                run_start_s=bench_start_s,
+                run_end_s=bench_end_s,
             )
             bench_file_used = candidate
             break
 
-    summary_metrics: dict[str, Any] | None = None
-    if completed.stdout.strip():
-        try:
-            summary_metrics = parse_warp_summary_json(
-                completed.stdout,
-                method=method,
-                object_size=object_size,
-                concurrency=concurrency,
-            )
-        except (ValueError, json.JSONDecodeError):
-            summary_metrics = None
-
+    has_independent_bounds = bool(
+        authoritative_dur_s is not None or (bench_start_s is not None and bench_end_s is not None)
+    )
     if bench_metrics is not None and summary_metrics is not None:
         merged = dict(bench_metrics)
-        if summary_metrics.get("ops_per_sec", 0.0) > 0:
-            merged["ops_per_sec"] = summary_metrics["ops_per_sec"]
-        if summary_metrics.get("throughput_mib_s", 0.0) > 0:
-            merged["throughput_mib_s"] = summary_metrics["throughput_mib_s"]
-        if summary_metrics.get("duration_seconds"):
-            merged["duration_seconds"] = summary_metrics["duration_seconds"]
+        # Preserve scoped raw rates and explicit zero-byte measurements.
+        if bench_start_s is None:
+            if summary_metrics.get("ops_per_sec", 0.0) > 0:
+                merged["ops_per_sec"] = summary_metrics["ops_per_sec"]
+            if summary_metrics.get("byte_throughput_measured") and (
+                not bench_metrics["byte_throughput_measured"] or method == "mixed"
+            ):
+                merged["throughput_mib_s"] = summary_metrics["throughput_mib_s"]
+                merged["byte_throughput_measured"] = True
+        if authoritative_dur_s is not None:
+            merged["duration_seconds"] = authoritative_dur_s
+        else:
+            merged["duration_seconds"] = None
+            merged["benchmark_bounds_independent"] = False
+            merged.pop("observed_span_secs", None)
+            merged.pop("observed_window_start_secs", None)
+            merged.pop("observed_window_end_secs", None)
+            merged.pop("window_start_secs", None)
+            merged.pop("window_end_secs", None)
+        if bench_start_s is not None and bench_end_s is not None:
+            merged["benchmark_start_s"] = bench_start_s
+            merged["benchmark_end_s"] = bench_end_s
         err_cnt = max(int(bench_metrics.get("error_count", 0)), int(summary_metrics.get("error_count", 0)))
         http_503 = max(int(bench_metrics.get("http_503_count", 0)), int(summary_metrics.get("http_503_count", 0)))
         sample_cnt = max(1, int(bench_metrics.get("sample_count", 0)))
@@ -1115,9 +1453,10 @@ def run_warp_workload(
         merged["source_format"] = "benchdata+summary-json"
         metrics = merged
     elif bench_metrics is not None:
-        metrics = bench_metrics
+        metrics = dict(bench_metrics)
     elif summary_metrics is not None:
-        metrics = summary_metrics
+        metrics = dict(summary_metrics)
+        metrics["benchmark_bounds_independent"] = has_independent_bounds
     else:
         try:
             metrics = parse_warp_json_samples(
@@ -1125,6 +1464,9 @@ def run_warp_workload(
                 method=method,
                 object_size=object_size,
                 concurrency=concurrency,
+                duration_seconds=authoritative_dur_s,
+                run_start_s=bench_start_s,
+                run_end_s=bench_end_s,
             )
         except (ValueError, json.JSONDecodeError):
             metrics = parse_warp_text_report(
@@ -1133,7 +1475,15 @@ def run_warp_workload(
                 object_size=object_size,
                 concurrency=concurrency,
             )
+            metrics["benchmark_bounds_independent"] = False
 
+    # Record subprocess wall-clock and monotonic anchors solely for translating Warp's
+    # own epoch benchmark_start_s/benchmark_end_s into the caller's phase clock.
+    if bench_start_s is not None and bench_end_s is not None:
+        metrics["process_wall_start_s"] = proc_wall_start_s
+        metrics["process_wall_end_s"] = proc_wall_end_s
+        metrics["process_mono_start_s"] = proc_mono_start_s
+        metrics["process_mono_end_s"] = proc_mono_end_s
     metrics["command"] = cmd
     metrics["stdout_file"] = str(stdout_path)
     if bench_file_used is not None:

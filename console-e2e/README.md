@@ -9,6 +9,8 @@ Black-box browser tests against a live RustFS Console. The default management po
 | `CONSOLE-BKT-001` | Create a bucket and upload an object |
 | `CONSOLE-BKT-002` | Reject a bucket name shorter than three characters |
 | `CONSOLE-BKT-003` | Create a bucket with versioning enabled and verify the setting |
+| `CONSOLE-BKT-004` | Sign in through the management listener and surface a failed V5 bucket listing without falling back to S3 |
+| `CONSOLE-KV-001` | Create, list and remove an empty KV cache bucket using the management listener |
 | `CONSOLE-BKT-10810` | Keep a completed estimate across progress resets and exclude it from measured totals |
 | `CONSOLE-BKT-10810-V5` | Exclude unknown usage from measured totals and mark carried measurements as stale |
 | `P0-BKT-001` | Preserve bucket policy input after a failed save |
@@ -78,22 +80,19 @@ RUSTFS_KMS_KEY_DIR=/data/.kms \
 
 ## Console E2E in CI
 
-The [workflow](../.github/workflows/console-e2e.yml) runs on Console and scanner usage changes and on manual dispatch. It starts two isolated servers with [the CI Compose override](compose.ci.yml).
+The [workflow](../.github/workflows/console-e2e.yml) runs on Console and scanner usage changes and on manual dispatch. It starts three isolated servers with [the CI Compose override](compose.ci.yml).
 
 - The compatibility suite uses RustFS 1.1.0 and its bundled Console on port 9001.
-- The bucket suite uses the SHA-256 verified [RustFS build](https://github.com/rustfs/rustfs/actions/runs/52561222186) on port 19001. RustFS 1.1.0 returns 501 during Admin V5 discovery. The current Console export uses the same S3 and STS endpoint as the server's embedded UI. Login and permission checks stay live.
+- The historical AccountInfo test uses the bundled Console in the [earlier V5 build](https://github.com/rustfs/rustfs/actions/runs/52561222186) on port 19001.
+- The current bucket and KV tests serve the Console export on the management origin of a [matching validation build](https://github.com/rustfs/rustfs/actions/runs/53292033751) on port 29001. The data port stays inside the container. The validation binary requires glibc 2.43, so this fixture uses Ubuntu 26.04. The historical AccountInfo fixture stays on Ubuntu 24.04. The workflow verifies both packages by SHA-256 before extraction.
 
-For [#10810](https://github.com/rustfs/rustfs/issues/10810), the bundled Console on the bucket server renders four AccountInfo snapshots covering partial progress, a completed estimate, a scan reset and carried usage. The current Console uses V5 bucket summaries, which expose measurements only. Its separate test checks unknown and stale measurements. Node also compares the current display helper to the pre-fix revision and checks that a reset-only regression is detected.
+For [#10810](https://github.com/rustfs/rustfs/issues/10810), the historical Console renders four AccountInfo snapshots covering partial progress, a completed estimate, a scan reset and carried usage. The current Console uses V5 bucket summaries, which expose measurements only. Its separate test checks unknown and stale measurements. Node also compares the current display helper to the pre-fix revision and checks that a reset-only regression is detected.
 
-To run the bucket tests locally, use a V5 server with the matching bundled Console. Set `CONSOLE_SOURCE` to a checkout of `rustfs/console`. With the CI ports and the credentials above, run these commands from `console-e2e` with Node 22 and the Console's pnpm version.
+Run the current tests against a disposable server that supports Console sessions. Use its bundled Console or set `BUCKET_CONSOLE_DIST` to the matching static export. To include both #10810 tests, point `ACCOUNT_INFO_CONSOLE_URL` at the historical server and set `RUSTFS_CONSOLE_10810=1`.
 
 ```bash
-(cd "$CONSOLE_SOURCE" && pnpm ci && \
-  NEXT_PUBLIC_S3_ENDPOINT=http://127.0.0.1:19000 \
-  NEXT_PUBLIC_STS_ENDPOINT=http://127.0.0.1:19000 pnpm build)
-BUCKET_CONSOLE_URL=http://127.0.0.1:19001 \
-BUCKET_CONSOLE_DIST="$CONSOLE_SOURCE/out/rustfs/console" \
-RUSTFS_CONSOLE_10810=1 npm test -- tests/specs/bucket
+BUCKET_CONSOLE_URL=http://127.0.0.1:29001 \
+RUSTFS_CONSOLE_3633=1 npm test -- tests/specs/buckets.spec.ts tests/specs/management-port-3633.spec.ts
 ```
 
-`BUCKET_CONSOLE_URL` defaults to `CONSOLE_URL`. Without `BUCKET_CONSOLE_DIST`, all bucket tests use the bundled UI. Set `RUSTFS_CONSOLE_10810=1` to include both usage tests.
+`BUCKET_CONSOLE_URL` defaults to `CONSOLE_URL`. The management-only cases allow same-origin Console assets and management calls. They block and report attempts to contact the data listener, even if the page recovers.
