@@ -213,12 +213,65 @@ def _heal_window_point(
     return point
 
 
+def _fetch_live_v5_admin_json(
+    client: Client,
+    path: str,
+    opener: Any,
+    *,
+    endpoint_idx: int = 0,
+) -> dict[str, Any]:
+    """Execute a live V5 management-listener GET without writing per-request evidence files."""
+
+    ep_idx = endpoint_idx % len(client.admin_endpoints)
+    if not path.startswith("/rustfs/admin/v5/") or client.admin_endpoints[ep_idx] in client.endpoints:
+        raise ProbeError("Expected V5 on a distinct management listener", "BLOCKED")
+    url = client.admin_endpoints[ep_idx] + path
+    now = datetime.now(timezone.utc)
+    stamp, day = now.strftime("%Y%m%dT%H%M%SZ"), now.strftime("%Y%m%d")
+    host = parse.urlsplit(url).netloc
+    payload = hashlib.sha256(b"").hexdigest()
+    headers = {"host": host, "x-amz-content-sha256": payload, "x-amz-date": stamp}
+    if client.session:
+        headers["x-amz-security-token"] = client.session
+    signed = ";".join(sorted(headers))
+    canonical_uri, canonical_query = canonical_sigv4_target(path)
+    canonical = "GET\n" + canonical_uri + "\n" + canonical_query + "\n"
+    canonical += "".join(f"{k}:{headers[k]}\n" for k in sorted(headers))
+    canonical += "\n" + signed + "\n" + payload
+    scope = f"{day}/{client.region}/s3/aws4_request"
+    msg = "AWS4-HMAC-SHA256\n" + stamp + "\n" + scope + "\n" + hashlib.sha256(canonical.encode()).hexdigest()
+    signing_key = ("AWS4" + client.secret).encode()
+    for part in (day, client.region, "s3", "aws4_request"):
+        signing_key = hmac.new(signing_key, part.encode(), hashlib.sha256).digest()
+    sig = hmac.new(signing_key, msg.encode(), hashlib.sha256).hexdigest()
+    headers["Authorization"] = (
+        f"AWS4-HMAC-SHA256 Credential={client.access}/{scope}, SignedHeaders={signed}, Signature={sig}"
+    )
+    try:
+        response = opener.open(request.Request(url, headers=headers, method="GET"), timeout=client.timeout)
+    except error.HTTPError as exc:
+        response = exc
+    with response:
+        status = response.code
+        raw = response.read(8 * 1024 * 1024 + 1)
+    if len(raw) > 8 * 1024 * 1024:
+        raise ProbeError("Admin poll response exceeded 8 MiB limit", "FAIL")
+    if status != 200:
+        raise ProbeError(f"Admin poll returned HTTP {status}", "FAIL")
+    parsed = json.loads(raw)
+    if not isinstance(parsed, dict):
+        raise ProbeError("Admin poll returned non-object JSON", "FAIL")
+    return parsed
+
+
 class _ChaosActivitySampler:
     """Samples Scanner and EC Heal progress strictly while a foreground workload is active.
 
-    Records actual observation start/end timestamps from ``clock_fn`` and discards any
-    observation that completes after the active workload exits so neither post-workload
-    progress nor inter-workload gap activity can be backdated into a workload window.
+    Uses an evidence-free V5 management read path when backed by a live ``Client`` (avoiding
+    one ``Evidence.save`` file write per 5 ms request), coalesces consecutive unchanged
+    steady-state polls in ``O(1)`` memory while preserving exact transition boundaries,
+    bounds retained samples per workload, and discards any observation completing after
+    workload exit.
     """
 
     def __init__(
@@ -231,6 +284,7 @@ class _ChaosActivitySampler:
         clock_fn: Callable[[], float],
         interval_seconds: float = 0.005,
         join_timeout_seconds: float = 5.0,
+        max_samples_per_workload: int = 256,
     ) -> None:
         self._admin = admin
         self._fault_controller = fault_controller
@@ -239,6 +293,7 @@ class _ChaosActivitySampler:
         self._clock_fn = clock_fn
         self._interval_seconds = max(0.001, float(interval_seconds))
         self._join_timeout_seconds = max(0.05, float(join_timeout_seconds))
+        self._max_samples_per_workload = max(8, int(max_samples_per_workload))
         self._lock = threading.Lock()
         self._wake = threading.Event()
         self._stop = threading.Event()
@@ -246,9 +301,75 @@ class _ChaosActivitySampler:
         self._active_workload: tuple[str, float] | None = None
         self._first_scanner_raw: dict[str, Any] | None = None
         self._last_scanner_raw: dict[str, Any] | None = None
-        self._scanner_samples: list[dict[str, Any]] = []
-        self._heal_samples: list[dict[str, Any]] = []
+        self._samples_by_workload: dict[str, list[tuple[dict[str, Any], dict[str, Any]]]] = {}
+        self._workload_order: list[str] = []
+        self._last_committed_sig: dict[str, tuple[int, int, int, int, int, int]] = {}
+        self._pending_steady: dict[str, tuple[dict[str, Any], dict[str, Any]]] = {}
+        self._total_polls_completed = 0
         self._fatal_error: BaseException | None = None
+
+    @staticmethod
+    def _sample_signature(scan_pt: Mapping[str, Any], heal_pt: Mapping[str, Any]) -> tuple[int, int, int, int, int, int]:
+        return (
+            int(scan_pt["objects_scanned"]),
+            int(scan_pt["active_ops"]),
+            int(heal_pt["healed_items"]),
+            int(heal_pt["heal_errors"]),
+            int(heal_pt["degraded_pools"]),
+            int(heal_pt["degraded_drives"]),
+        )
+
+    @staticmethod
+    def _is_anomalous_pair(pair: tuple[dict[str, Any], dict[str, Any]]) -> bool:
+        _s, h = pair
+        return int(h.get("heal_errors", 0)) > 0 or (
+            int(h.get("degraded_pools", 0)) <= 0 and int(h.get("degraded_drives", 0)) <= 0
+        )
+
+    def _append_bounded_pair_locked(
+        self,
+        wid: str,
+        pair: tuple[dict[str, Any], dict[str, Any]],
+    ) -> None:
+        if wid not in self._samples_by_workload:
+            self._samples_by_workload[wid] = []
+            self._workload_order.append(wid)
+        buf = self._samples_by_workload[wid]
+        buf.append(pair)
+        if len(buf) > self._max_samples_per_workload:
+            # Preserve index 0..3 (initial baseline + first advancing transition),
+            # any error/non-degraded observation, and the sliding latest tail.
+            evict_idx: int | None = None
+            for cand in range(4, len(buf) - 2):
+                if not self._is_anomalous_pair(buf[cand]):
+                    evict_idx = cand
+                    break
+            if evict_idx is None and len(buf) > 4:
+                evict_idx = 4
+            if evict_idx is not None:
+                buf.pop(evict_idx)
+
+    def _flush_pending_steady_locked(self, wid: str) -> None:
+        pending = self._pending_steady.pop(wid, None)
+        if pending is not None:
+            self._append_bounded_pair_locked(wid, pending)
+
+    def _commit_pair_locked(
+        self,
+        wid: str,
+        scan_pt: dict[str, Any],
+        heal_pt: dict[str, Any],
+    ) -> None:
+        sig = self._sample_signature(scan_pt, heal_pt)
+        prev_sig = self._last_committed_sig.get(wid)
+        if prev_sig is not None and sig == prev_sig:
+            # Coalesce consecutive unchanged polls in place without growing memory;
+            # flushed on counter/state transition, workload exit, or sampler stop.
+            self._pending_steady[wid] = (scan_pt, heal_pt)
+            return
+        self._flush_pending_steady_locked(wid)
+        self._append_bounded_pair_locked(wid, (scan_pt, heal_pt))
+        self._last_committed_sig[wid] = sig
 
     def start(self) -> None:
         self._stop.clear()
@@ -267,6 +388,7 @@ class _ChaosActivitySampler:
 
     def exit_workload(self, workload_id: str) -> None:
         with self._lock:
+            self._flush_pending_steady_locked(workload_id)
             if self._active_workload is not None and self._active_workload[0] == workload_id:
                 self._active_workload = None
             err = self._fatal_error
@@ -274,6 +396,13 @@ class _ChaosActivitySampler:
             raise err
 
     def _loop(self) -> None:
+        is_live_client = isinstance(self._admin, Client)
+        opener = (
+            request.build_opener(request.ProxyHandler({}), NoSignedRedirects())
+            if is_live_client
+            else None
+        )
+        step = 0
         while not self._stop.is_set():
             self._wake.wait(timeout=0.01)
             if self._stop.is_set():
@@ -286,7 +415,16 @@ class _ChaosActivitySampler:
             wid, wl_start = active
             s_start = max(0.0, self._clock_fn() - self._phase_start)
             try:
-                st_raw = self._admin.admin("/rustfs/admin/v5/scanner?view=DETAIL")
+                if is_live_client:
+                    st_raw = _fetch_live_v5_admin_json(
+                        self._admin,
+                        "/rustfs/admin/v5/scanner?view=DETAIL",
+                        opener,
+                        endpoint_idx=step,
+                    )
+                else:
+                    st_raw = self._admin.admin("/rustfs/admin/v5/scanner?view=DETAIL")
+                step += 1
                 parsed_st = parse_scanner_status(st_raw)
                 obs_raw = dict(
                     self._fault_controller(
@@ -329,11 +467,11 @@ class _ChaosActivitySampler:
                     and self._active_workload[0] == wid
                     and s_start >= wl_start - 1e-9
                 ):
+                    self._total_polls_completed += 1
                     if self._first_scanner_raw is None:
                         self._first_scanner_raw = dict(st_raw)
                     self._last_scanner_raw = dict(st_raw)
-                    self._scanner_samples.append(scan_pt)
-                    self._heal_samples.append(heal_pt)
+                    self._commit_pair_locked(wid, scan_pt, heal_pt)
             self._stop.wait(self._interval_seconds)
 
     def stop(self) -> dict[str, Any]:
@@ -346,6 +484,14 @@ class _ChaosActivitySampler:
         dangling = self._thread is not None and self._thread.is_alive()
         tname = self._thread.name if self._thread is not None else "chaos-activity-sampler"
         with self._lock:
+            for wid in list(self._pending_steady):
+                self._flush_pending_steady_locked(wid)
+            scanner_samples: list[dict[str, Any]] = []
+            heal_samples: list[dict[str, Any]] = []
+            for wid in self._workload_order:
+                for s_pt, h_pt in self._samples_by_workload.get(wid, ()):
+                    scanner_samples.append(s_pt)
+                    heal_samples.append(h_pt)
             err = self._fatal_error
             if dangling and err is None:
                 err = ProbeError(
@@ -359,10 +505,11 @@ class _ChaosActivitySampler:
                 "dangling_thread": dangling,
                 "dangling_thread_name": tname if dangling else None,
                 "stopped_cleanly": not dangling,
+                "polls_completed": self._total_polls_completed,
                 "status_before": dict(self._first_scanner_raw or {}),
                 "status_after": dict(self._last_scanner_raw or {}),
-                "scanner_window_samples": list(self._scanner_samples),
-                "heal_window_samples": list(self._heal_samples),
+                "scanner_window_samples": scanner_samples,
+                "heal_window_samples": heal_samples,
             }
 
 
@@ -405,6 +552,7 @@ class AdminSnapshotPoller:
         self._lock = threading.Lock()
         self._threads: list[threading.Thread] = []
         self._started_workers = 0
+        self._event_seq = 0
         self._in_flight = 0
         self._peak_in_flight = 0
         self._requests_completed = 0
@@ -414,8 +562,12 @@ class AdminSnapshotPoller:
         self._current_workload_id: str | None = None
         self._worker_stats: list[dict[str, Any]] = []
         self._workload_stats: dict[str, dict[str, Any]] = {}
-        self._poll_events: list[tuple[int, float, float, bool, int]] = []
+        self._poll_events: list[tuple[int, float, int, float, int, bool]] = []
         self._sampled_polls: list[dict[str, Any]] = []
+
+    def _next_seq_locked(self) -> int:
+        self._event_seq += 1
+        return self._event_seq
 
     @property
     def alive_threads(self) -> tuple[threading.Thread, ...]:
@@ -423,26 +575,159 @@ class AdminSnapshotPoller:
 
     def enter_foreground_window(self, workload_id: str, start_secs: float) -> None:
         with self._lock:
+            seq = self._next_seq_locked()
             self._current_workload_id = workload_id
             self._workload_stats.setdefault(
                 workload_id,
                 {
                     "window_start_secs": float(start_secs),
                     "window_end_secs": None,
+                    "orig_enter_secs": float(start_secs),
+                    "orig_exit_secs": None,
+                    "enter_seq": seq,
+                    "exit_seq": None,
                     "requests_completed": 0,
                     "error_count": 0,
                     "active_worker_ids": set(),
-                    "peak_in_flight": self._in_flight,
+                    "peak_in_flight": 0,
                 },
             )
 
     def exit_foreground_window(self, workload_id: str, end_secs: float) -> None:
         with self._lock:
+            seq = self._next_seq_locked()
             entry = self._workload_stats.get(workload_id)
             if entry is not None:
                 entry["window_end_secs"] = float(end_secs)
+                entry["orig_exit_secs"] = float(end_secs)
+                entry["exit_seq"] = seq
             if self._current_workload_id == workload_id:
                 self._current_workload_id = None
+
+    def _compute_window_overlap_locked(
+        self,
+        *,
+        ws: float,
+        we: float | None,
+        orig_enter_secs: float | None = None,
+        orig_exit_secs: float | None = None,
+        enter_seq: int | None = None,
+        exit_seq: int | None = None,
+    ) -> tuple[int, int, set[int], int]:
+        """Compute (requests, errors, active_worker_ids, peak_in_flight) from clipped post-drain intervals."""
+
+        if we is not None and we <= ws:
+            return 0, 0, set(), 0
+        eff_we = (
+            float(we)
+            if we is not None
+            else max([re_s for _, _, _, re_s, _, _ in self._poll_events], default=ws + 1e-6)
+        )
+        if enter_seq is not None and orig_enter_secs is not None and abs(ws - orig_enter_secs) <= 1e-9:
+            start_bound = (ws, enter_seq)
+        else:
+            start_bound = (ws - 1e-9, -1)
+        if (
+            exit_seq is not None
+            and we is not None
+            and orig_exit_secs is not None
+            and abs(eff_we - orig_exit_secs) <= 1e-9
+        ):
+            end_bound = (eff_we, exit_seq)
+        else:
+            end_bound = (eff_we + 1e-9, self._event_seq + 1)
+
+        # Wait until all pre-window (setup) polls already in flight at start_bound have drained
+        # so overlapping setup polls cannot inflate active_workers or peak_in_flight.
+        drain_bound = start_bound
+        for _wid_w, rs, s_seq, re_s, e_seq, _ok in self._poll_events:
+            s_pt = (rs, s_seq)
+            e_pt = (re_s, e_seq)
+            if s_pt < start_bound and e_pt > start_bound:
+                cand_drain = min(e_pt, end_bound)
+                if cand_drain > drain_bound:
+                    drain_bound = cand_drain
+
+        reqs = 0
+        errs = 0
+        active_ids: set[int] = set()
+        sweep_events: list[tuple[float, int, int]] = []
+        for wid_worker, rs, s_seq, re_s, e_seq, ok in self._poll_events:
+            s_pt = (rs, s_seq)
+            e_pt = (re_s, e_seq)
+            if s_pt < start_bound or s_pt > end_bound:
+                continue
+            c_start = max(s_pt, drain_bound)
+            c_end = min(e_pt, end_bound)
+            if c_end <= c_start:
+                continue
+            if ok:
+                reqs += 1
+                active_ids.add(wid_worker)
+                sweep_events.append((c_start[0], c_start[1], 1))
+                sweep_events.append((c_end[0], c_end[1], -1))
+            else:
+                errs += 1
+
+        # Sort by (timestamp, sequence, delta) with -1 before +1 on exact boundary ties.
+        sweep_events.sort(key=lambda item: (item[0], item[1], item[2]))
+        cur_in_flight = 0
+        peak = 0
+        for _ts, _sq, delta in sweep_events:
+            cur_in_flight += delta
+            if cur_in_flight > peak:
+                peak = cur_in_flight
+        return reqs, errs, active_ids, peak
+
+    def _recompute_foreground_worker_totals_locked(self) -> None:
+        for row in self._worker_stats:
+            row["foreground_requests_completed"] = 0
+        window_bounds: list[tuple[tuple[float, int], tuple[float, int], tuple[float, int]]] = []
+        for w in self._workload_stats.values():
+            ws = w["window_start_secs"]
+            we = w["window_end_secs"]
+            if we is not None and we <= ws:
+                continue
+            eff_we = (
+                float(we)
+                if we is not None
+                else max([re_s for _, _, _, re_s, _, _ in self._poll_events], default=ws + 1e-6)
+            )
+            if w.get("enter_seq") is not None and w.get("orig_enter_secs") is not None and abs(ws - w["orig_enter_secs"]) <= 1e-9:
+                sb = (ws, int(w["enter_seq"]))
+            else:
+                sb = (ws - 1e-9, -1)
+            if (
+                w.get("exit_seq") is not None
+                and we is not None
+                and w.get("orig_exit_secs") is not None
+                and abs(eff_we - w["orig_exit_secs"]) <= 1e-9
+            ):
+                eb = (eff_we, int(w["exit_seq"]))
+            else:
+                eb = (eff_we + 1e-9, self._event_seq + 1)
+            db = sb
+            for _ww, rs, s_seq, re_s, e_seq, _ok in self._poll_events:
+                s_pt = (rs, s_seq)
+                e_pt = (re_s, e_seq)
+                if s_pt < sb and e_pt > sb:
+                    cand = min(e_pt, eb)
+                    if cand > db:
+                        db = cand
+            window_bounds.append((sb, db, eb))
+
+        if not window_bounds:
+            return
+        for wid_worker, rs, s_seq, re_s, e_seq, ok in self._poll_events:
+            if not ok:
+                continue
+            s_pt = (rs, s_seq)
+            e_pt = (re_s, e_seq)
+            if any(
+                s_pt >= sb and s_pt <= eb and min(e_pt, eb) > max(s_pt, db)
+                for sb, db, eb in window_bounds
+            ):
+                self._worker_stats[wid_worker]["foreground_requests_completed"] += 1
 
     def refine_foreground_window(
         self,
@@ -453,85 +738,40 @@ class AdminSnapshotPoller:
         """Re-scope workload polling overlap strictly to translated measured benchmark bounds."""
 
         with self._lock:
+            existing = self._workload_stats.get(workload_id)
             if bench_start_secs is None or bench_end_secs is None or bench_end_secs <= bench_start_secs:
                 self._workload_stats.pop(workload_id, None)
             else:
                 bs = float(bench_start_secs)
                 be = float(bench_end_secs)
-                reqs = 0
-                errs = 0
-                active_ids: set[int] = set()
-                peak = 0
-                for wid_worker, rs, re_s, ok, obs_inf in self._poll_events:
-                    if rs <= be + 1e-6 and re_s >= bs - 1e-6:
-                        if ok:
-                            reqs += 1
-                            active_ids.add(wid_worker)
-                            peak = max(peak, obs_inf)
-                        else:
-                            errs += 1
+                orig_en = existing.get("orig_enter_secs") if existing else None
+                orig_ex = existing.get("orig_exit_secs") if existing else None
+                en_seq = existing.get("enter_seq") if existing else None
+                ex_seq = existing.get("exit_seq") if existing else None
+                reqs, errs, active_ids, peak = self._compute_window_overlap_locked(
+                    ws=bs,
+                    we=be,
+                    orig_enter_secs=orig_en,
+                    orig_exit_secs=orig_ex,
+                    enter_seq=en_seq,
+                    exit_seq=ex_seq,
+                )
                 self._workload_stats[workload_id] = {
                     "window_start_secs": bs,
                     "window_end_secs": be,
+                    "orig_enter_secs": orig_en,
+                    "orig_exit_secs": orig_ex,
+                    "enter_seq": en_seq,
+                    "exit_seq": ex_seq,
                     "requests_completed": reqs,
                     "error_count": errs,
                     "active_worker_ids": active_ids,
                     "peak_in_flight": peak,
                 }
-            # Recompute per-worker foreground_requests_completed across refined benchmark windows.
-            valid_windows = [
-                (w["window_start_secs"], w["window_end_secs"])
-                for w in self._workload_stats.values()
-                if w["window_end_secs"] is not None and w["window_end_secs"] > w["window_start_secs"]
-            ]
-            for row in self._worker_stats:
-                row["foreground_requests_completed"] = 0
-            if valid_windows:
-                for wid_worker, rs, re_s, ok, _inf in self._poll_events:
-                    if ok and any(rs <= we + 1e-6 and re_s >= ws - 1e-6 for ws, we in valid_windows):
-                        self._worker_stats[wid_worker]["foreground_requests_completed"] += 1
+            self._recompute_foreground_worker_totals_locked()
 
     def _poll_live_client(self, worker_idx: int, step: int, path: str, opener: Any) -> None:
-        client: Client = self._admin
-        ep_idx = (worker_idx + step) % len(client.admin_endpoints)
-        if not path.startswith("/rustfs/admin/v5/") or client.admin_endpoints[ep_idx] in client.endpoints:
-            raise ProbeError("Expected V5 on a distinct management listener", "BLOCKED")
-        url = client.admin_endpoints[ep_idx] + path
-        now = datetime.now(timezone.utc)
-        stamp, day = now.strftime("%Y%m%dT%H%M%SZ"), now.strftime("%Y%m%d")
-        host = parse.urlsplit(url).netloc
-        payload = hashlib.sha256(b"").hexdigest()
-        headers = {"host": host, "x-amz-content-sha256": payload, "x-amz-date": stamp}
-        if client.session:
-            headers["x-amz-security-token"] = client.session
-        signed = ";".join(sorted(headers))
-        canonical_uri, canonical_query = canonical_sigv4_target(path)
-        canonical = "GET\n" + canonical_uri + "\n" + canonical_query + "\n"
-        canonical += "".join(f"{k}:{headers[k]}\n" for k in sorted(headers))
-        canonical += "\n" + signed + "\n" + payload
-        scope = f"{day}/{client.region}/s3/aws4_request"
-        msg = "AWS4-HMAC-SHA256\n" + stamp + "\n" + scope + "\n" + hashlib.sha256(canonical.encode()).hexdigest()
-        signing_key = ("AWS4" + client.secret).encode()
-        for part in (day, client.region, "s3", "aws4_request"):
-            signing_key = hmac.new(signing_key, part.encode(), hashlib.sha256).digest()
-        sig = hmac.new(signing_key, msg.encode(), hashlib.sha256).hexdigest()
-        headers["Authorization"] = (
-            f"AWS4-HMAC-SHA256 Credential={client.access}/{scope}, SignedHeaders={signed}, Signature={sig}"
-        )
-        try:
-            response = opener.open(request.Request(url, headers=headers, method="GET"), timeout=client.timeout)
-        except error.HTTPError as exc:
-            response = exc
-        with response:
-            status = response.code
-            raw = response.read(8 * 1024 * 1024 + 1)
-        if len(raw) > 8 * 1024 * 1024:
-            raise ProbeError("Admin poll response exceeded 8 MiB limit", "FAIL")
-        if status != 200:
-            raise ProbeError(f"Admin poll returned HTTP {status}", "FAIL")
-        parsed = json.loads(raw)
-        if not isinstance(parsed, dict):
-            raise ProbeError("Admin poll returned non-object JSON", "FAIL")
+        _fetch_live_v5_admin_json(self._admin, path, opener, endpoint_idx=worker_idx + step)
 
     def _redact_error(self, text: str) -> str:
         out = text
@@ -547,14 +787,14 @@ class AdminSnapshotPoller:
         worker_idx: int,
         path: str,
         req_start_secs: float,
+        start_seq: int,
         req_end_secs: float,
+        end_seq: int,
         elapsed_s: float,
-        active_wl_at_start: str | None,
-        observed_in_flight: int,
         err_msg: str | None,
     ) -> None:
         self._poll_events.append(
-            (worker_idx, req_start_secs, req_end_secs, err_msg is None, int(observed_in_flight))
+            (worker_idx, req_start_secs, start_seq, req_end_secs, end_seq, err_msg is None)
         )
         wrec = self._worker_stats[worker_idx]
         if wrec["first_start_secs"] is None or req_start_secs < wrec["first_start_secs"]:
@@ -562,40 +802,15 @@ class AdminSnapshotPoller:
         if wrec["last_end_secs"] is None or req_end_secs > wrec["last_end_secs"]:
             wrec["last_end_secs"] = req_end_secs
 
-        overlapped_any_fg = False
-        matched_wls: set[str] = set()
-        if active_wl_at_start and active_wl_at_start in self._workload_stats:
-            matched_wls.add(active_wl_at_start)
-        if self._current_workload_id and self._current_workload_id in self._workload_stats:
-            matched_wls.add(self._current_workload_id)
-        for wid, wstat in self._workload_stats.items():
-            ws = wstat["window_start_secs"]
-            we = wstat["window_end_secs"]
-            if we is None:
-                if req_end_secs >= ws - 1e-6:
-                    matched_wls.add(wid)
-            elif req_start_secs <= we + 1e-6 and req_end_secs >= ws - 1e-6:
-                matched_wls.add(wid)
-
         if err_msg is None:
             self._requests_completed += 1
             wrec["requests_completed"] += 1
             self._max_poll_latency_ms = max(self._max_poll_latency_ms, elapsed_s * 1000.0)
             self._max_stall_secs = max(self._max_stall_secs, elapsed_s)
-            for wid in matched_wls:
-                overlapped_any_fg = True
-                wstat = self._workload_stats[wid]
-                wstat["requests_completed"] += 1
-                wstat["active_worker_ids"].add(worker_idx)
-                wstat["peak_in_flight"] = max(wstat["peak_in_flight"], 1)
-            if overlapped_any_fg:
-                wrec["foreground_requests_completed"] += 1
         else:
             self._error_count += 1
             wrec["error_count"] += 1
             self._max_stall_secs = max(self._max_stall_secs, elapsed_s)
-            for wid in matched_wls:
-                self._workload_stats[wid]["error_count"] += 1
 
         if len(self._sampled_polls) < self._max_evidence_samples or (
             err_msg is not None and sum(1 for s in self._sampled_polls if not s["ok"]) < 4
@@ -647,13 +862,9 @@ class AdminSnapshotPoller:
             with self._lock:
                 origin = self._time_origin if self._time_origin is not None else t0
                 req_start_secs = max(0.0, t0 - origin)
+                start_seq = self._next_seq_locked()
                 self._in_flight += 1
-                obs_in_flight = self._in_flight
-                self._peak_in_flight = max(self._peak_in_flight, obs_in_flight)
-                active_wl_at_start = self._current_workload_id
-                if active_wl_at_start and active_wl_at_start in self._workload_stats:
-                    wstat = self._workload_stats[active_wl_at_start]
-                    wstat["peak_in_flight"] = max(wstat["peak_in_flight"], obs_in_flight)
+                self._peak_in_flight = max(self._peak_in_flight, self._in_flight)
             err_msg: str | None = None
             try:
                 if is_live_client:
@@ -668,16 +879,16 @@ class AdminSnapshotPoller:
                 with self._lock:
                     origin = self._time_origin if self._time_origin is not None else t0
                     req_end_secs = max(req_start_secs, t1 - origin)
-                    obs_end_in_flight = max(obs_in_flight, self._in_flight)
+                    end_seq = self._next_seq_locked()
                     self._in_flight = max(0, self._in_flight - 1)
                     self._record_poll_outcome(
                         worker_idx=worker_idx,
                         path=path,
                         req_start_secs=req_start_secs,
+                        start_seq=start_seq,
                         req_end_secs=req_end_secs,
+                        end_seq=end_seq,
                         elapsed_s=elapsed_s,
-                        active_wl_at_start=active_wl_at_start,
-                        observed_in_flight=obs_end_in_flight,
                         err_msg=err_msg,
                     )
             step += 1
@@ -697,6 +908,7 @@ class AdminSnapshotPoller:
             self._time_origin = self._clock_fn()
         with self._lock:
             self._started_workers = 0
+            self._event_seq = 0
             self._in_flight = 0
             self._peak_in_flight = 0
             self._requests_completed = 0
@@ -740,6 +952,20 @@ class AdminSnapshotPoller:
         alive = [thread for thread in self._threads if thread.is_alive()]
         self._threads = alive
         with self._lock:
+            for wid, wstat in self._workload_stats.items():
+                reqs, errs, active_ids, peak = self._compute_window_overlap_locked(
+                    ws=wstat["window_start_secs"],
+                    we=wstat["window_end_secs"],
+                    orig_enter_secs=wstat.get("orig_enter_secs"),
+                    orig_exit_secs=wstat.get("orig_exit_secs"),
+                    enter_seq=wstat.get("enter_seq"),
+                    exit_seq=wstat.get("exit_seq"),
+                )
+                wstat["requests_completed"] = reqs
+                wstat["error_count"] = errs
+                wstat["active_worker_ids"] = active_ids
+                wstat["peak_in_flight"] = peak
+            self._recompute_foreground_worker_totals_locked()
             worker_activity = [dict(row) for row in self._worker_stats]
             active_workers = sum(1 for row in worker_activity if row["requests_completed"] > 0)
             fg_active_workers = sum(1 for row in worker_activity if row["foreground_requests_completed"] > 0)

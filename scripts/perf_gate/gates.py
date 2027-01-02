@@ -1781,10 +1781,24 @@ def evaluate_chaos_degraded_foreground_abba(
         consumed_method_sizes: set[tuple[str, str]] = set()
         consumed_methods: set[str] = set()
 
+        phase_ident_counts: Counter[str] = Counter(
+            str(wl.get("workload_id") or "").strip()
+            or f"{_canonical_foreground_method(wl.get('method'))}:{str(wl.get('object_size', 'default')).strip()}"
+            for wl in phase_workloads
+            if isinstance(wl, Mapping)
+        )
+        if mode == "B":
+            for dup_ident, cnt in sorted(phase_ident_counts.items()):
+                if cnt > 1:
+                    chaos_failures.append(
+                        f"{phase_ctx}: duplicate workload identity {dup_ident!r} ({cnt} workloads); "
+                        "each Mode B workload requires a unique identity for chaos overlap verification"
+                    )
+
         phase_valid_methods: set[str] = set()
-        phase_fg_windows: list[tuple[str, float, float]] = []
+        phase_fg_windows: list[tuple[int, str, str, float, float]] = []
         phase_mode_b_stall_by_method: dict[str, list[bool]] = {}
-        for wl in phase_workloads:
+        for wl_slot_idx, wl in enumerate(phase_workloads):
             canon_method = _canonical_foreground_method(wl.get("method"))
             wl_size = str(wl.get("object_size", "default")).strip()
             key = f"{canon_method}:{wl_size}"
@@ -1831,7 +1845,8 @@ def evaluate_chaos_degraded_foreground_abba(
                     ph_ws = _finite_float(raw_ph_ws, f"{ctx} benchmark_phase_start_secs", chaos_failures)
                     ph_we = _finite_float(raw_ph_we, f"{ctx} benchmark_phase_end_secs", chaos_failures)
                     if ph_ws is not None and ph_we is not None and ph_we > ph_ws:
-                        phase_fg_windows.append((wl_ident, ph_ws, ph_we))
+                        if phase_ident_counts[wl_ident] == 1:
+                            phase_fg_windows.append((wl_slot_idx, wl_ident, canon_method, ph_ws, ph_we))
                     elif mode == "B":
                         chaos_failures.append(
                             f"{ctx}: invalid benchmark_phase window bounds ({raw_ph_ws!r}..{raw_ph_we!r}) for chaos overlap proof"
@@ -2029,8 +2044,8 @@ def evaluate_chaos_degraded_foreground_abba(
                     f"required) for workload(s): {', '.join(missing_stall_methods)}"
                 )
 
-            fg_min_start = min((ws for _, ws, _ in phase_fg_windows), default=None)
-            fg_max_end = max((we for _, _, we in phase_fg_windows), default=None)
+            fg_min_start = min((ws for _, _, _, ws, _ in phase_fg_windows), default=None)
+            fg_max_end = max((we for _, _, _, _, we in phase_fg_windows), default=None)
             heal_fault_map = phase.get("ec_heal_fault") or phase.get("degraded_pool_fault")
             recovery_started_secs: float | None = None
             fault_injected_at_secs: float | None = None
@@ -2100,10 +2115,12 @@ def evaluate_chaos_degraded_foreground_abba(
                         chaos_failures.extend(b_fails)
                         scanner_disk_checks.extend(b_rows)
 
-            scan_adv_intervals_by_wl: dict[str, list[tuple[float, float]]] = {
-                wid: [] for wid, _, _ in phase_fg_windows
+            scan_adv_intervals_by_slot: dict[int, list[tuple[float, float]]] = {
+                slot_idx: [] for slot_idx, _, _, _, _ in phase_fg_windows
             }
-            known_wids = {wid for wid, _, _ in phase_fg_windows}
+            slot_by_wid: dict[str, tuple[int, str, str, float, float]] = {
+                wid: (slot_idx, wid, slot_m, ws, we) for slot_idx, wid, slot_m, ws, we in phase_fg_windows
+            }
             raw_scan_win = phase.get("scanner_window_samples")
             if not isinstance(raw_scan_win, list) or len(raw_scan_win) < 2:
                 chaos_failures.append(
@@ -2111,8 +2128,12 @@ def evaluate_chaos_degraded_foreground_abba(
                     "proving Scanner activity during foreground I/O"
                 )
             elif phase_fg_windows:
-                scan_by_wl: dict[str, list[tuple[float, float, int, int]]] = {wid: [] for wid, _, _ in phase_fg_windows}
+                scan_by_slot: dict[int, list[tuple[float, float, int, int]]] = {
+                    slot_idx: [] for slot_idx, _, _, _, _ in phase_fg_windows
+                }
                 prev_scan_ts: float | None = None
+                prev_scan_objs: int | None = None
+                prev_scan_ops: int | None = None
                 for s_idx, s_pt in enumerate(raw_scan_win):
                     if not isinstance(s_pt, Mapping):
                         chaos_failures.append(f"{phase_ctx} scanner_window_samples[{s_idx}]: expected mapping")
@@ -2154,27 +2175,67 @@ def evaluate_chaos_degraded_foreground_abba(
                             f"{phase_ctx} scanner_window_samples[{s_idx}]: non-monotonic sampled_at_secs"
                         )
                     prev_scan_ts = s_end
+                    cur_scan_objs = int(s_objs)
+                    cur_scan_ops = int(s_ops)
+                    if prev_scan_objs is not None and cur_scan_objs < prev_scan_objs:
+                        chaos_failures.append(
+                            f"{phase_ctx}: Scanner objects_scanned regressed ({prev_scan_objs} -> {cur_scan_objs})"
+                        )
+                    if prev_scan_ops is not None and cur_scan_ops < prev_scan_ops:
+                        chaos_failures.append(
+                            f"{phase_ctx}: Scanner active_ops regressed ({prev_scan_ops} -> {cur_scan_ops})"
+                        )
+                    prev_scan_objs = cur_scan_objs
+                    prev_scan_ops = cur_scan_ops
                     if fault_injected_at_secs is not None and s_start + 1e-6 < fault_injected_at_secs:
                         continue
                     if recovery_started_secs is not None and s_end - 1e-6 > recovery_started_secs:
                         continue
                     # Preserve workload identity binding and match strictly within measured benchmark windows.
                     tagged_wid = str(s_pt.get("workload_id") or "").strip()
-                    if tagged_wid and tagged_wid not in known_wids:
-                        chaos_failures.append(
-                            f"{phase_ctx} scanner_window_samples[{s_idx}]: unknown workload_id {tagged_wid!r}"
-                        )
-                        continue
-                    for wid, ws, we in phase_fg_windows:
-                        if tagged_wid and tagged_wid != wid:
+                    tagged_method = (
+                        _canonical_foreground_method(s_pt.get("method")) if s_pt.get("method") is not None else ""
+                    )
+                    if tagged_wid:
+                        if phase_ident_counts.get(tagged_wid, 0) > 1:
+                            chaos_failures.append(
+                                f"{phase_ctx} scanner_window_samples[{s_idx}]: ambiguous duplicate workload_id {tagged_wid!r}"
+                            )
+                            continue
+                        target_slot = slot_by_wid.get(tagged_wid)
+                        if target_slot is None:
+                            chaos_failures.append(
+                                f"{phase_ctx} scanner_window_samples[{s_idx}]: unknown workload_id {tagged_wid!r}"
+                            )
+                            continue
+                        slot_idx, _wid, slot_m, ws, we = target_slot
+                        if tagged_method and tagged_method != slot_m:
+                            chaos_failures.append(
+                                f"{phase_ctx} scanner_window_samples[{s_idx}]: method {tagged_method!r} does not "
+                                f"match workload {tagged_wid!r} ({slot_m!r})"
+                            )
                             continue
                         if ws - 1e-6 <= s_start and s_end <= we + 1e-6:
-                            scan_by_wl[wid].append((s_start, s_end, int(s_objs), int(s_ops)))
-                            break
+                            scan_by_slot[slot_idx].append((s_start, s_end, cur_scan_objs, cur_scan_ops))
+                    else:
+                        candidates = [
+                            (slot_idx, wid, slot_m, ws, we)
+                            for slot_idx, wid, slot_m, ws, we in phase_fg_windows
+                            if (not tagged_method or tagged_method == slot_m)
+                            and ws - 1e-6 <= s_start
+                            and s_end <= we + 1e-6
+                        ]
+                        if len(candidates) > 1:
+                            chaos_failures.append(
+                                f"{phase_ctx} scanner_window_samples[{s_idx}]: untagged sample [{s_start:.3f}s, "
+                                f"{s_end:.3f}s] overlaps multiple workload windows; bind via explicit workload_id"
+                            )
+                        elif len(candidates) == 1:
+                            scan_by_slot[candidates[0][0]].append((s_start, s_end, cur_scan_objs, cur_scan_ops))
                 phase_scan_obj_delta = 0
                 phase_scan_ops_delta = 0
-                for wid, _ws, _we in phase_fg_windows:
-                    pts = scan_by_wl[wid]
+                for slot_idx, wid, _slot_m, _ws, _we in phase_fg_windows:
+                    pts = scan_by_slot[slot_idx]
                     if len(pts) < 2:
                         chaos_failures.append(
                             f"{phase_ctx}: vacuous-chaos: foreground workload {wid!r} lacked >= 2 in-benchmark "
@@ -2189,11 +2250,20 @@ def evaluate_chaos_degraded_foreground_abba(
                             f"within foreground workload {wid!r} (objects_delta={wl_obj_d}, active_ops_delta={wl_ops_d})"
                         )
                         continue
+                    adv_intervals = [
+                        (p_a[0], p_b[1])
+                        for p_a, p_b in zip(pts, pts[1:])
+                        if p_b[2] > p_a[2] and p_b[3] > p_a[3] and p_b[1] > p_a[0]
+                    ]
+                    if not adv_intervals:
+                        chaos_failures.append(
+                            f"{phase_ctx}: vacuous-chaos: foreground workload {wid!r} lacked a positive-duration "
+                            "Scanner interval advancing both objects_scanned and active_ops"
+                        )
+                        continue
                     phase_scan_obj_delta += wl_obj_d
                     phase_scan_ops_delta += wl_ops_d
-                    for p_a, p_b in zip(pts, pts[1:]):
-                        if p_b[2] > p_a[2] and p_b[3] > p_a[3]:
-                            scan_adv_intervals_by_wl[wid].append((p_a[0], p_b[1]))
+                    scan_adv_intervals_by_slot[slot_idx] = adv_intervals
                 scanner_objects_delta_total += phase_scan_obj_delta
                 scanner_active_ops_total += phase_scan_ops_delta
 
@@ -2306,13 +2376,47 @@ def evaluate_chaos_degraded_foreground_abba(
                         "proving concurrent polling within each foreground workload window"
                     )
                 else:
-                    for wl_ident, _ps, _pe in phase_fg_windows:
+                    for _slot_idx, wl_ident, _slot_m, _ps, _pe in phase_fg_windows:
                         ov = wl_overlap.get(wl_ident)
                         if not isinstance(ov, Mapping):
                             chaos_failures.append(
                                 f"{phase_ctx}: vacuous-chaos: admin_polling.workload_overlap missing {wl_ident!r}"
                             )
                             continue
+                        ov_ws = _finite_float(
+                            ov.get("window_start_secs"),
+                            f"{phase_ctx} admin_polling.workload_overlap[{wl_ident}].window_start_secs",
+                            chaos_failures,
+                        )
+                        ov_we = _finite_float(
+                            ov.get("window_end_secs"),
+                            f"{phase_ctx} admin_polling.workload_overlap[{wl_ident}].window_end_secs",
+                            chaos_failures,
+                        )
+                        if (
+                            ov_ws is None
+                            or ov_we is None
+                            or ov_we <= ov_ws
+                            or abs(ov_ws - _ps) > 1e-3
+                            or abs(ov_we - _pe) > 1e-3
+                        ):
+                            chaos_failures.append(
+                                f"{phase_ctx}: vacuous-chaos: admin_polling.workload_overlap[{wl_ident}] "
+                                f"window [{ov_ws!r}, {ov_we!r}] does not match workload benchmark phase bounds "
+                                f"[{_ps:.3f}s, {_pe:.3f}s]"
+                            )
+                            continue
+                        if ov.get("error_count") is not None:
+                            ov_errs = _finite_float(
+                                ov.get("error_count"),
+                                f"{phase_ctx} admin_polling.workload_overlap[{wl_ident}].error_count",
+                                chaos_failures,
+                            )
+                            if ov_errs is not None and int(ov_errs) > 0:
+                                chaos_failures.append(
+                                    f"{phase_ctx}: Admin snapshot polling recorded {int(ov_errs)} error(s) "
+                                    f"during foreground workload {wl_ident!r}"
+                                )
                         ov_reqs = _finite_float(
                             ov.get("requests_completed"),
                             f"{phase_ctx} admin_polling.workload_overlap[{wl_ident}].requests_completed",
@@ -2420,13 +2524,17 @@ def evaluate_chaos_degraded_foreground_abba(
                     )
 
                 raw_heal_win = heal_fault.get("heal_window_samples")
+                qualified_overlap_slots: set[int] = set()
+                qualified_overlap_methods: set[str] = set()
                 if not isinstance(raw_heal_win, list) or len(raw_heal_win) < 2:
                     chaos_failures.append(
                         f"{phase_ctx}: vacuous-chaos: missing timestamped ec_heal_fault.heal_window_samples "
                         "proving active EC Heal during foreground I/O (pre-recovery)"
                     )
                 elif phase_fg_windows:
-                    heal_by_wl: dict[str, list[tuple[float, float, int]]] = {wid: [] for wid, _, _ in phase_fg_windows}
+                    heal_by_slot: dict[int, list[tuple[float, float, int]]] = {
+                        slot_idx: [] for slot_idx, _, _, _, _ in phase_fg_windows
+                    }
                     prev_heal_ts: float | None = None
                     prev_healed_items: int | None = None
                     for h_idx, h_pt in enumerate(raw_heal_win):
@@ -2506,26 +2614,60 @@ def evaluate_chaos_degraded_foreground_abba(
                         # Preserve workload identity binding, match strictly within measured benchmark windows,
                         # and require current pool/drive degradation on every foreground heal sample.
                         tagged_wid = str(h_pt.get("workload_id") or "").strip()
-                        if tagged_wid and tagged_wid not in known_wids:
-                            chaos_failures.append(
-                                f"{phase_ctx} ec_heal_fault.heal_window_samples[{h_idx}]: unknown workload_id {tagged_wid!r}"
-                            )
-                            continue
-                        for wid, ws, we in phase_fg_windows:
-                            if tagged_wid and tagged_wid != wid:
+                        tagged_method = (
+                            _canonical_foreground_method(h_pt.get("method")) if h_pt.get("method") is not None else ""
+                        )
+                        target_slot: tuple[int, str, str, float, float] | None = None
+                        if tagged_wid:
+                            if phase_ident_counts.get(tagged_wid, 0) > 1:
+                                chaos_failures.append(
+                                    f"{phase_ctx} ec_heal_fault.heal_window_samples[{h_idx}]: "
+                                    f"ambiguous duplicate workload_id {tagged_wid!r}"
+                                )
                                 continue
-                            if ws - 1e-6 <= h_start and h_end <= we + 1e-6:
-                                if int(h_deg_pools) <= 0 and int(h_deg_drives) <= 0:
-                                    chaos_failures.append(
-                                        f"{phase_ctx} ec_heal_fault.heal_window_samples[{h_idx}]: "
-                                        "foreground heal sample reported neither degraded_pools nor degraded_drives > 0"
-                                    )
-                                else:
-                                    heal_by_wl[wid].append((h_start, h_end, int(h_items)))
-                                break
+                            cand_slot = slot_by_wid.get(tagged_wid)
+                            if cand_slot is None:
+                                chaos_failures.append(
+                                    f"{phase_ctx} ec_heal_fault.heal_window_samples[{h_idx}]: "
+                                    f"unknown workload_id {tagged_wid!r}"
+                                )
+                                continue
+                            if tagged_method and tagged_method != cand_slot[2]:
+                                chaos_failures.append(
+                                    f"{phase_ctx} ec_heal_fault.heal_window_samples[{h_idx}]: "
+                                    f"method {tagged_method!r} does not match workload {tagged_wid!r} ({cand_slot[2]!r})"
+                                )
+                                continue
+                            if cand_slot[3] - 1e-6 <= h_start and h_end <= cand_slot[4] + 1e-6:
+                                target_slot = cand_slot
+                        else:
+                            candidates = [
+                                (slot_idx, wid, slot_m, ws, we)
+                                for slot_idx, wid, slot_m, ws, we in phase_fg_windows
+                                if (not tagged_method or tagged_method == slot_m)
+                                and ws - 1e-6 <= h_start
+                                and h_end <= we + 1e-6
+                            ]
+                            if len(candidates) > 1:
+                                chaos_failures.append(
+                                    f"{phase_ctx} ec_heal_fault.heal_window_samples[{h_idx}]: untagged sample "
+                                    f"[{h_start:.3f}s, {h_end:.3f}s] overlaps multiple workload windows; "
+                                    "bind via explicit workload_id"
+                                )
+                                continue
+                            if len(candidates) == 1:
+                                target_slot = candidates[0]
+                        if target_slot is not None:
+                            if int(h_deg_pools) <= 0 and int(h_deg_drives) <= 0:
+                                chaos_failures.append(
+                                    f"{phase_ctx} ec_heal_fault.heal_window_samples[{h_idx}]: "
+                                    "foreground heal sample reported neither degraded_pools nor degraded_drives > 0"
+                                )
+                            else:
+                                heal_by_slot[target_slot[0]].append((h_start, h_end, int(h_items)))
                     phase_heal_delta = 0
-                    for wid, _ws, _we in phase_fg_windows:
-                        h_pts = heal_by_wl[wid]
+                    for slot_idx, wid, slot_m, _ws, _we in phase_fg_windows:
+                        h_pts = heal_by_slot[slot_idx]
                         if len(h_pts) < 2:
                             chaos_failures.append(
                                 f"{phase_ctx}: vacuous-chaos: foreground workload {wid!r} lacked >= 2 degraded "
@@ -2539,25 +2681,43 @@ def evaluate_chaos_degraded_foreground_abba(
                                 f"within foreground workload {wid!r}"
                             )
                             continue
-                        phase_heal_delta += wl_heal_d
                         heal_adv_intervals = [
                             (p_a[0], p_b[1])
                             for p_a, p_b in zip(h_pts, h_pts[1:])
-                            if p_b[2] > p_a[2]
+                            if p_b[2] > p_a[2] and p_b[1] > p_a[0]
                         ]
-                        scan_adv_intervals = scan_adv_intervals_by_wl.get(wid) or []
-                        if scan_adv_intervals:
-                            has_concurrent_overlap = any(
-                                min(s1, h1) > max(s0, h0)
-                                for s0, s1 in scan_adv_intervals
-                                for h0, h1 in heal_adv_intervals
+                        if not heal_adv_intervals:
+                            chaos_failures.append(
+                                f"{phase_ctx}: vacuous-chaos: foreground workload {wid!r} lacked a positive-duration "
+                                "degraded EC Heal advancing interval"
                             )
-                            if not has_concurrent_overlap:
-                                chaos_failures.append(
-                                    f"{phase_ctx}: vacuous-chaos: advancing Scanner and degraded EC Heal intervals "
-                                    f"did not overlap within foreground workload {wid!r}"
-                                )
+                            continue
+                        phase_heal_delta += wl_heal_d
+                        scan_adv_intervals = scan_adv_intervals_by_slot.get(slot_idx) or []
+                        has_concurrent_overlap = bool(scan_adv_intervals) and any(
+                            min(s1, h1) > max(s0, h0)
+                            for s0, s1 in scan_adv_intervals
+                            for h0, h1 in heal_adv_intervals
+                        )
+                        if not has_concurrent_overlap:
+                            chaos_failures.append(
+                                f"{phase_ctx}: vacuous-chaos: advancing Scanner and degraded EC Heal intervals "
+                                f"did not overlap within foreground workload {wid!r}"
+                            )
+                        else:
+                            qualified_overlap_slots.add(slot_idx)
+                            qualified_overlap_methods.add(slot_m)
                     ec_heal_total_healed_delta += phase_heal_delta
+
+                missing_overlap_methods = [
+                    m for m in CHAOS_REQUIRED_FOREGROUND_METHODS if m not in qualified_overlap_methods
+                ]
+                if missing_overlap_methods or len(qualified_overlap_slots) < len(phase_workloads):
+                    if missing_overlap_methods:
+                        chaos_failures.append(
+                            f"{phase_ctx}: vacuous-chaos: missing overlapping advancing Scanner and degraded EC Heal "
+                            f"evidence for required Mode B workload(s): {', '.join(missing_overlap_methods)}"
+                        )
 
                 if heal_fault.get("fault_recovered") is not True:
                     chaos_failures.append(

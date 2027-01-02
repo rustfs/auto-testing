@@ -3305,6 +3305,227 @@ class ChaosDegradedForegroundPerfGateTests(unittest.TestCase):
         self.assertAlmostEqual(two_ops_in_60s["ops_per_sec"], 2.0 / 60.0, places=6)
         self.assertAlmostEqual(two_ops_in_60s["throughput_mib_s"], 2.0 / 60.0, places=6)
 
+    def test_chaos_overlap_window_bounds_evidence_free_sampler_and_post_drain_concurrency(self) -> None:
+        import http.server
+        import socketserver
+        import threading
+        import time as _t
+        from scripts.perf_gate.runner import _ChaosActivitySampler
+        from scripts.validation_scanner_usage.client import Client, Evidence
+
+        # 1. [5120986065] Offline evaluator rejects admin_polling.workload_overlap counters whose
+        # window_start_secs/window_end_secs are missing or belong to an unrelated period.
+        shifted_ov = _healthy_chaos_degraded_phases()
+        put_wid = shifted_ov[1]["workloads"][0]["workload_id"]
+        shifted_ov[1]["admin_polling"]["workload_overlap"][put_wid]["window_start_secs"] = 50.0
+        shifted_ov[1]["admin_polling"]["workload_overlap"][put_wid]["window_end_secs"] = 56.0
+        res_shifted_ov = evaluate_chaos_degraded_foreground_abba(shifted_ov)
+        self.assertFalse(res_shifted_ov["passed"])
+        self.assertTrue(
+            any("does not match workload benchmark phase bounds" in f for f in res_shifted_ov["failures"]),
+            res_shifted_ov["failures"],
+        )
+
+        missing_ov_bounds = _healthy_chaos_degraded_phases()
+        del missing_ov_bounds[1]["admin_polling"]["workload_overlap"][put_wid]["window_start_secs"]
+        res_missing_ov = evaluate_chaos_degraded_foreground_abba(missing_ov_bounds)
+        self.assertFalse(res_missing_ov["passed"])
+        self.assertTrue(
+            any("window_start_secs" in f for f in res_missing_ov["failures"]),
+            res_missing_ov["failures"],
+        )
+
+        # 2. [5120986116] 20 overlapping setup polls draining across benchmark start followed by
+        # serial benchmark polls (even across all 20 workers taking turns one at a time) report
+        # post-drain clipped peak_in_flight == 1 (< 20) instead of inheriting setup concurrency 20!
+        manual_clock = {"now": 0.0}
+        poller = AdminSnapshotPoller(
+            object(),
+            concurrency=20,
+            interval_seconds=0.01,
+            clock_fn=lambda: manual_clock["now"],
+            time_origin=0.0,
+        )
+        poller._worker_stats = [
+            {
+                "worker_id": idx,
+                "requests_completed": 2,
+                "foreground_requests_completed": 0,
+                "error_count": 0,
+                "first_start_secs": 1.0,
+                "last_end_secs": 9.9,
+            }
+            for idx in range(20)
+        ]
+        poller.enter_foreground_window("wl-bench", 0.0)
+        # Setup [0..5.0s]: all 20 workers start overlapping setup polls at t=1.0s and drain at t=5.2s
+        # (200ms after benchmark window [5.0s..10.0s] begins).
+        start_seqs: list[int] = []
+        for idx in range(20):
+            start_seqs.append(poller._next_seq_locked())
+        for idx in range(20):
+            end_seq = poller._next_seq_locked()
+            poller._poll_events.append((idx, 1.0, start_seqs[idx], 5.2, end_seq, True))
+        # Benchmark post-drain [5.3s..9.9s]: all 20 workers execute strictly SERIALLY (concurrency == 1).
+        for idx in range(20):
+            rs = 5.3 + idx * 0.2
+            re_s = rs + 0.1
+            s_sq = poller._next_seq_locked()
+            e_sq = poller._next_seq_locked()
+            poller._poll_events.append((idx, rs, s_sq, re_s, e_sq, True))
+        poller.exit_foreground_window("wl-bench", 10.0)
+        poller.refine_foreground_window("wl-bench", 5.0, 10.0)
+        p_stats = poller.stop()
+        ov_bench = p_stats["workload_overlap"]["wl-bench"]
+        self.assertEqual(ov_bench["window_start_secs"], 5.0)
+        self.assertEqual(ov_bench["window_end_secs"], 10.0)
+        self.assertEqual(ov_bench["requests_completed"], 20)
+        self.assertEqual(ov_bench["active_workers"], 20)
+        self.assertEqual(
+            ov_bench["peak_in_flight"],
+            1,
+            "Setup polls draining into benchmark start must not inflate benchmark peak_in_flight",
+        )
+
+        # 3. [5120986100] Live Client _ChaosActivitySampler uses evidence-free V5 read path
+        # (0 Evidence.save files written) and bounds retained samples per workload.
+        scan_counter = {"n": 0}
+        counter_lock = threading.Lock()
+
+        class _V5SamplerHandler(http.server.BaseHTTPRequestHandler):
+            def do_GET(self) -> None:  # noqa: N802
+                with counter_lock:
+                    # First 10 polls flat (tests steady-state O(1) coalescing), then 30 advancing steps.
+                    scan_counter["n"] += 1
+                    mult = 1 if scan_counter["n"] <= 10 else (scan_counter["n"] - 9)
+                body = json.dumps(_scanner_status_fixture(multiplier=mult)).encode()
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
+            def log_message(self, *_args: object) -> None:
+                return
+
+        class _FastQueueServer(socketserver.ThreadingMixIn, http.server.HTTPServer):
+            daemon_threads = True
+            request_queue_size = 64
+
+        srv = _FastQueueServer(("127.0.0.1", 0), _V5SamplerHandler)
+        srv_port = srv.server_address[1]
+        srv_thread = threading.Thread(target=srv.serve_forever, daemon=True)
+        srv_thread.start()
+        try:
+            with tempfile.TemporaryDirectory() as tmp:
+                ev_dir = Path(tmp) / "sampler-ev"
+                sampler_ev = Evidence(ev_dir)
+                live_client = Client(
+                    [f"http://127.0.0.1:{srv_port + 1}"],
+                    [f"http://127.0.0.1:{srv_port}"],
+                    sampler_ev,
+                    environment={
+                        "RUSTFS_ACCESS_KEY": "ak",
+                        "RUSTFS_SECRET_KEY": "sk",
+                    },
+                )
+                heal_step = {"n": 0}
+
+                def _fast_obs(_act: str, _sp: dict) -> dict:
+                    heal_step["n"] += 1
+                    h_val = 10 if heal_step["n"] <= 10 else (10 + heal_step["n"] - 10)
+                    return {
+                        "healed_items": h_val,
+                        "heal_errors": 0,
+                        "degraded_pools": 1,
+                        "degraded_drives": 1,
+                    }
+
+                t_origin = _t.monotonic()
+                sampler = _ChaosActivitySampler(
+                    admin=live_client,
+                    fault_controller=_fast_obs,
+                    spec={"group": 1, "phase": 2},
+                    phase_start=t_origin,
+                    clock_fn=_t.monotonic,
+                    interval_seconds=0.001,
+                    max_samples_per_workload=12,
+                )
+                sampler.start()
+                sampler.enter_workload("wl-live", 0.0)
+                deadline = _t.monotonic() + 2.0
+                while heal_step["n"] < 35 and _t.monotonic() < deadline:
+                    _t.sleep(0.002)
+                sampler.exit_workload("wl-live")
+                s_res = sampler.stop()
+                self.assertIsNone(s_res["fatal_error"])
+                self.assertTrue(s_res["stopped_cleanly"])
+                self.assertEqual(
+                    sampler_ev.sequence,
+                    0,
+                    "Live _ChaosActivitySampler must not write one Evidence.save JSON file per request",
+                )
+                self.assertGreaterEqual(s_res["polls_completed"], 30)
+                self.assertLessEqual(len(s_res["scanner_window_samples"]), 12)
+                self.assertLessEqual(len(s_res["heal_window_samples"]), 12)
+                self.assertGreater(
+                    s_res["scanner_window_samples"][-1]["objects_scanned"],
+                    s_res["scanner_window_samples"][0]["objects_scanned"],
+                )
+        finally:
+            srv.shutdown()
+            srv.server_close()
+
+        # 4. [5120080457] Alternating objects_scanned / active_ops steps without a joint advancing
+        # Scanner interval cannot bypass per-workload Scanner-Heal overlap verification, and
+        # untagged samples across overlapping workload windows fail closed.
+        alt_steps = _healthy_chaos_degraded_phases()
+        b_alt = alt_steps[1]
+        b_alt["scanner_window_samples"] = [
+            pt for pt in b_alt["scanner_window_samples"] if pt.get("workload_id") != put_wid
+        ] + [
+            {"workload_id": put_wid, "sampled_start_secs": 0.1, "sampled_at_secs": 0.2, "objects_scanned": 600, "active_ops": 300},
+            {"workload_id": put_wid, "sampled_start_secs": 1.0, "sampled_at_secs": 1.1, "objects_scanned": 700, "active_ops": 300},
+            {"workload_id": put_wid, "sampled_start_secs": 2.0, "sampled_at_secs": 2.1, "objects_scanned": 700, "active_ops": 350},
+        ]
+        b_alt["scanner_window_samples"].sort(key=lambda r: r["sampled_at_secs"])
+        res_alt = evaluate_chaos_degraded_foreground_abba(alt_steps)
+        self.assertFalse(res_alt["passed"])
+        self.assertTrue(
+            any("lacked a positive-duration Scanner interval" in f for f in res_alt["failures"]),
+            res_alt["failures"],
+        )
+
+        # Duplicate workload_id across two Mode B workloads fails closed in chaos_failures
+        # without collapsing both workloads into a single dict slot.
+        dup_id_phases = _healthy_chaos_degraded_phases()
+        dup_id_phases[1]["workloads"][1]["workload_id"] = put_wid
+        res_dup_id = evaluate_chaos_degraded_foreground_abba(dup_id_phases)
+        self.assertFalse(res_dup_id["passed"])
+        self.assertTrue(
+            any("duplicate workload identity" in f for f in res_dup_id["failures"]),
+            res_dup_id["failures"],
+        )
+
+        # Untagged samples overlapping multiple workload windows fail closed instead of guessing.
+        ov_untagged = _healthy_chaos_degraded_phases()
+        ov_untagged[1]["workloads"][1]["window_start_secs"] = 0.0
+        ov_untagged[1]["workloads"][1]["window_end_secs"] = 6.0
+        ov_untagged[1]["admin_polling"]["workload_overlap"][ov_untagged[1]["workloads"][1]["workload_id"]][
+            "window_start_secs"
+        ] = 0.0
+        ov_untagged[1]["admin_polling"]["workload_overlap"][ov_untagged[1]["workloads"][1]["workload_id"]][
+            "window_end_secs"
+        ] = 6.0
+        for pt in ov_untagged[1]["scanner_window_samples"]:
+            pt.pop("workload_id", None)
+        res_ov_untagged = evaluate_chaos_degraded_foreground_abba(ov_untagged)
+        self.assertFalse(res_ov_untagged["passed"])
+        self.assertTrue(
+            any("overlaps multiple workload windows" in f for f in res_ov_untagged["failures"]),
+            res_ov_untagged["failures"],
+        )
+
 
 if __name__ == "__main__":
     unittest.main()
