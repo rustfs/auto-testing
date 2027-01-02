@@ -74,7 +74,12 @@ KMS_DEFAULT_KEY_ID=default
 admin_api() {
   if [[ "$*" == *Bogus* ]]; then
     printf 400 > "$TEST_TMP/code"; printf 'invalid backend'
-  elif [ "$2" = /rustfs/admin/v3/kms/configure ]; then
+  elif [ "$2" = kms ]; then
+    printf 200 > "$TEST_TMP/code"; printf '{"etag":"current"}'
+  elif [ "$2" = kms:stop ]; then
+    jq -e '.etag == "current" and (.requestId | length == 36)' <<< "$4" >/dev/null || return 1
+    printf 200 > "$TEST_TMP/code"; printf '{"state":"CONFIGURED"}'
+  elif [ "$2" = kms:configure ]; then
     printf 200 > "$TEST_TMP/code"
     printf '{"success":false,"message":"Cannot configure KMS while it is running"}'
   else

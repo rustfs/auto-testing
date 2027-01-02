@@ -69,7 +69,7 @@ class NetworkAdapterTests(unittest.TestCase):
                         'properties': {'Metadata': {'heal-fixture': 'I03', 'nonce': row['key']}},
                         'tags': [{'Key': 'fixture', 'Value': 'I03'}, {'Key': 'suite', 'Value': 'heal'}]})
                 return {'bucket': bucket, 'entries': rows}
-            def admin(self, *args): return {'httpStatus': 200, 'response': {}}
+            def admin(self, *args, method): return {'httpStatus': 200, 'response': {}}
         test = self
         class Session:
             def __init__(self, binding, bucket, endpoints, directory):

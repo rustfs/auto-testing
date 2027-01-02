@@ -115,11 +115,27 @@ uninterrupted availability between samples and rollback need dedicated runs.
 
 Use the [upgrade and expansion matrix](docs/upgrade-expansion-validation.md) to run a version pair through hot and cold pool expansion, with and without Rebalance, on auto-testing and a separate Aliyun ECS host.
 
+## Codec streaming GET integrity and padding
+
+Run `scripts/codec_streaming_integrity.sh /path/to/rustfs` on a disposable local host. The EC 2+2 test checks a healthy 64 MiB GET, replays a checksum-valid data frame and damages both parity checks at the same stripe. Each run must return the correct first 32 MiB and fail before reaching Content-Length. The local GET stage summary must show codec streaming for `auto` and legacy duplex for `off`. The server must still answer a signed request. Covers [rustfs/rustfs#11037](https://github.com/rustfs/rustfs/pull/11037).
+
+Run `scripts/codec_streaming_padding.sh /path/to/rustfs` with Bash, OpenSSL and curl 7.75+ on a disposable local test host. The script creates 16 temporary drive directories (EC 12+4), writes a 4 MiB + 127 byte object, then compares full GET bodies before and after enabling codec streaming on restart. It checks the legacy duplex debug marker to catch fallback and removes its temporary data on exit. Covers rustfs/rustfs#10777.
+
+## Admin V5 distributed IAM and pool decommissioning
+
+Run `python3 scripts/admin_v5_distributed.py --rustfs-bin /absolute/path/to/rustfs` with Python 3.10+ and botocore. The `admin.v5-distributed-iam` case starts two loopback-only nodes with separate management and S3 listeners. It races policy and user access updates, checks login discovery and session identity on both nodes, compares permission decisions with actual S3 access for the owner and an unprivileged user, discards a reset response after observing the commit, then verifies replay and identity replacement across a full restart. It uses temporary directories on the same device and disables physical drive independence checks only for these child processes.
+
+Add `--case pools` to run `admin.v5-distributed-pools`. The case checks the deployment and pool leader, starts simultaneous decommissions from both pool leaders, and requires one successful admission and one conflict. It replays the receipt from the other node and compares all 192 objects byte for byte after completion.
+
 ## UploadPart client-read timeout
 
 Run the `upload-part-client-read-timeout` case with `python3 scripts/s3_upload_part_timeout.py --rustfs-bin /absolute/path/to/rustfs` with Python 3 and `boto3>=1.36,<2`. The runner starts one RustFS process on loopback with a temporary volume and a two-second request-body idle timeout. A signed UploadPart sends a prefix and keeps the connection open until the server answers HTTP 400 with S3 code `RequestTimeout`. A complete HTTP request carrying fewer S3 bytes than declared must return HTTP 400 with `IncompleteBody`. ListParts checks that the timeout left the slot empty and the short overwrite preserved the retry's ETag and size. Completing the upload and reading the object verifies the retry bytes.
 
 Run `python3 -m unittest test_s3_upload_part_timeout.py` to check the client's wire framing and response assertions.
+
+## Same-set MRF recovery under scanner pressure
+
+Run `scripts/run-heal-pressure-regressions.sh RUSTFS_CHECKOUT CANDIDATE_SHA mrf-same-set` against a clean RustFS checkout at the full candidate SHA for [rustfs/rustfs#11068](https://github.com/rustfs/rustfs/issues/11068). The gate requires all eleven named tests including ECStore classification and admin wire locality to execute. On a local EC 12+4 set, two keys with only four surviving shards must remain untouched while a third key recovers from 12 to 16 copies. Separate tests cover cooldown expiry, a single remaining queue slot, retry ownership, degraded PUT and version recovery after rejoin, and durable replay after process termination. The fixtures use local drives and controlled clocks. They do not measure four-host throughput.
 
 ## Delete recovery discovery of non-bucket directories
 
@@ -128,6 +144,10 @@ Run `python3 scripts/s3_delete_recovery_discovery.py --rustfs-bin /absolute/path
 For the scoped heal path in [rustfs/rustfs#9853](https://github.com/rustfs/rustfs/issues/9853), run `scripts/run-heal-pressure-regressions.sh RUSTFS_CHECKOUT CANDIDATE_SHA raw-discovery-admission`. This native case occupies the disk's background slot, asserts raw discovery waits, cancels that blocked request, and checks a fresh page can proceed after the slot is released. It records native disk admission evidence. A fleet run is needed to measure the effect of a cancelled bucket heal on active peer RPCs and foreground latency.
 
 Run `python3 -B -m unittest test_s3_delete_recovery_discovery.py` to check the log oracle without a RustFS process.
+
+## Versioned PUT recovery
+
+Run `scripts/s3_versioned_put_recovery.sh <local-linux-rustfs-candidate-image>` with Docker, OpenSSL and SigV4-capable curl for [rustfs/rustfs#10820](https://github.com/rustfs/rustfs/issues/10820). The probe truncates a single-drive object’s `xl.meta` in a disposable bind mount, checks that GET fails, then requires PUT to return a fresh version ID. Both latest and version-specific GET must return the replacement bytes. This checks recovery of the key and makes no claim about recovery of earlier versions.
 
 ## Delete-log restart durability
 
@@ -148,6 +168,16 @@ Run `python3 -B -m unittest test_s3_veeam_sosapi_capacity.py` to check the respo
 ## Capacity after peer inventory expires
 
 Run `scripts/validation_capacity/degraded_capacity.sh <locally available Linux RustFS candidate image>` with Docker Compose, Bash, curl with SigV4 support, OpenSSL, and jq. The `admin.degraded-capacity` case starts a disposable four-node EC 12+4 cluster, captures the healthy usable total, stops one peer, and waits for its four inventory records to report missing capacity. A degraded S3 PUT must still succeed and return the exact bytes on GET. The admin API must continue reporting the same usable total with cached provenance and mark used/free capacity partial. After the peer rejoins, both capacity values must report live provenance and the returning node must serve the acknowledged payload. The runner retains response evidence and removes its cluster. [Reported capacity drop](https://github.com/rustfs/rustfs/issues/10270).
+
+## S3 compatibility checks
+
+Leave `RUSTFS_S3_STRICT_CHECKS` unset for the standard compatibility run. Set a comma-separated subset of `region,payload-sha256,catalog-service,paths` for a strict run. The S3 and table launchers pass the selection to their test nodes. When targeting an existing endpoint, use the same selection as the server.
+
+S3C-1409 checks a custom region and empty regions in signed headers, presigned URLs and browser forms. S3C-1411 checks ambiguous keys, operation hints and multi-delete. Run it directly and through the client-facing proxy to catch proxies that normalize repeated slashes on reads or writes. S3C-1412 distinguishes payload digests from checksums. Rejected mutations must preserve the original bytes.
+
+TBL-103 submits an Iceberg namespace write with a Base64 payload digest on both catalog prefixes. It reads the namespace back with `catalog-service` alone and verifies that a rejected write leaves it absent with `payload-sha256` enabled. TBL-106 checks the signing service and temporary credentials separately.
+
+The RustFS launcher also checks that clients can still write and read back data with empty signing regions and Base64 payload declarations while the corresponding checks are off. To request these RustFS-specific assertions against a running server, use `python3 scripts/s3_compat_regressions.py --case S3C-1409,S3C-1411,S3C-1412 --verify-rustfs-defaults` with the endpoint and credentials configured. Omit the flag for other S3 implementations. Both RustFS modes verify that copying the literal key `a%2Fb` and rejecting a write to `a//b` leave `a/b` intact.
 
 ## S3 request ID parity
 
@@ -213,6 +243,22 @@ scripts/validation_transport/h2_peer_bootstrap.sh <locally available RustFS cand
 
 Run with Docker Compose and curl with AWS SigV4 support. The default workload lasts 60 seconds. Set `RUSTFS_H2_BOOTSTRAP_TEST_SECONDS=480` to cover the observation window reported in [#9811](https://github.com/rustfs/rustfs/issues/9811). The runner prints the evidence directory and removes the containers, network, and volumes it created. This case covers normal concurrent S3 traffic during a DNS-backed startup. Delayed DNS and per-connection profile selection are exercised by the transport tests.
 
+## Inter-node RPC recovery after clock correction
+
+Case `s3.rpc-clock-recovery` covers [#11014](https://github.com/rustfs/rustfs/issues/11014). Four disposable Docker nodes share a process-local wall-clock offset. The runner checks the clock in each container at zero offset and each server's HTTP Date at the peak, writes and reads an object at +240 seconds and again at +360 seconds, and corrects the clocks after each step. Within 30 seconds of each correction, a fresh PUT and cross-node GET must succeed with a current Last-Modified timestamp and the original and peak objects must still match byte for byte. A final sweep writes at 711 successive offsets within 300 seconds to exercise disjoint replay windows. The client and host clocks remain unchanged.
+
+Use Docker, OpenSSL and curl with AWS SigV4. Extend a local Ubuntu-based RustFS glibc candidate with [libfaketime](https://github.com/wolfcw/libfaketime) before running the case.
+
+```bash
+docker build -t rustfs-clock-test - <<'DOCKERFILE'
+FROM rustfs-glibc-candidate
+USER root
+RUN apt-get update && apt-get install -y --no-install-recommends ca-certificates libfaketime && ln -s /usr/lib/*/faketime/libfaketimeMT.so.1 /opt/libfaketime.so.1
+USER rustfs
+DOCKERFILE
+scripts/validation_transport/rpc_clock_recovery.sh rustfs-clock-test
+```
+
 ## Multipart UploadPart ETag spelling over HTTP/1
 
 Case `s3.multipart-upload-part-etag-case` starts a disposable single-drive candidate in Docker. It reads the original response headers from UploadPart over HTTP/1.0 and HTTP/1.1, requires one quoted `ETag` header per part, uses those values to complete each upload, and compares the downloaded bytes with the two parts. A mismatched part tag must return `400 InvalidPart` and leave the object absent.
@@ -220,6 +266,34 @@ Case `s3.multipart-upload-part-etag-case` starts a disposable single-drive candi
     scripts/validation_transport/upload_part_etag_case.sh <rustfs-candidate-image>
 
 Run it with Docker, jq, and curl with AWS SigV4 support, or dispatch the PR Smoke Gate with a candidate image and `http1_etag_case` enabled. Add `--expect-lowercase` for a historical baseline known to emit `etag`.
+
+## Linux page-cache pressure
+
+Case `storage.page-cache-target` covers RustFS #11039. It checks the residency of the actual inline metadata and external shard files after PUT, GET and repeated GET, and compares every response body with the original bytes. The deliberately low target forces sustained pressure. A separate control must retain the hot pages. Use a disposable single-drive container with cgroup v2 and a local filesystem that supports cache advice. The case does not require a writable cgroup mount.
+
+Build the probe on Linux and set `RUSTFS_BINARY` to an absolute path to a compatible Linux candidate. Run from the repository root.
+
+```bash
+set -eu
+cargo build --locked --manifest-path tools/rustfs-stress/Cargo.toml --example page_cache
+for mode in control bytes percent; do
+  docker run --rm --network none --cap-drop ALL --user 65534:65534 --memory 768m --memory-swap 768m --cgroupns private \
+    -v "$RUSTFS_BINARY:/tmp/rustfs:ro" -v "$PWD/tools/rustfs-stress/target/debug/examples/page_cache:/tmp/page_cache:ro" \
+    -w /tmp -e MODE="$mode" debian:bookworm-slim sh -eu -c '
+      export HOME=/tmp RUSTFS_ADDRESS=127.0.0.1:9000 RUSTFS_CONSOLE_ENABLE=false RUSTFS_CHECK_UPDATE=false
+      export RUSTFS_ACCESS_KEY=memoryprobe RUSTFS_SECRET_KEY="$(cat /proc/sys/kernel/random/uuid)"
+      export RUSTFS_OBJECT_DATA_CACHE_ENABLE=false RUSTFS_OBS_METRICS_EXPORT_ENABLED=false
+      case "$MODE" in
+        bytes) export RUSTFS_MEMORY_USAGE_LIMIT_BYTES=1048576 ;;
+        percent) export RUSTFS_MEMORY_USAGE_LIMIT_PERCENT=1 ;;
+      esac
+      mkdir /tmp/data
+      ./rustfs /tmp/data >server.log 2>&1 &
+      ./page_cache /tmp/data'
+done
+```
+
+The probe also checks OTLP gauges when metrics export is enabled on both processes. Use a container with trusted CA roots, set `RUSTFS_OBS_ENDPOINT=http://127.0.0.1:4318`, `RUSTFS_OBS_METER_INTERVAL=1`, and disable trace and log exports. Compare the target, current usage, and working set from the same sample. Container totals include the test client. This case does not certify Kubernetes working-set alerts or distributed throughput.
 
 ## Multipart cancellation after a member rejoins
 
@@ -268,7 +342,7 @@ For native fixtures, build the library test executable in the candidate RustFS c
 
 ## Scanner prefix usage cache invalidation
 
-Run `python3 scripts/scanner_prefix_usage_invalidation.py --rustfs-bin /absolute/path/to/rustfs` with Python 3.10+ (stdlib only). The `scanner.prefix-usage-invalidation` case starts a four-disk scanner-enabled instance, warms the 30-second prefix usage cache on `GET /rustfs/admin/v3/usage/{bucket}?prefix=alpha/`, mutates `alpha/` with PUT and DELETE, waits on `/rustfs/admin/v3/datausageinfo` for each certified scanner cycle without touching the prefix cache, checks that concurrent readers converge well within the 30-second cache TTL without regressing to stale cached values, and verifies unrelated sibling prefixes stay exact. Run `python3 -B -m unittest test_scanner_prefix_usage_invalidation.py` to check the response and monotonicity verifiers without a RustFS binary.
+Run `python3 scripts/scanner_prefix_usage_invalidation.py --rustfs-bin /absolute/path/to/rustfs` with Python 3.10+ (stdlib only). The `scanner.prefix-usage-invalidation` case starts a four-disk scanner-enabled instance, warms the 30-second prefix usage cache on the V5 bucket usage view for the `alpha/` prefix, mutates `alpha/` with PUT and DELETE, waits on the V5 data usage snapshot for each certified scanner cycle without touching the prefix cache, checks that concurrent readers converge well within the 30-second cache TTL without regressing to stale cached values, and verifies unrelated sibling prefixes stay exact. Run `python3 -B -m unittest test_scanner_prefix_usage_invalidation.py` to check the response and monotonicity verifiers without a RustFS binary.
 
 ## Strict SSE contract cases
 

@@ -11,7 +11,7 @@ import time
 import uuid
 
 try:
-    from .heal_probe import Probe, canonical, require
+    from .heal_probe import admitted_journal_task, journal_status, Probe, canonical, require
     from .healthy import BASE_OPTIONS, physical_content
     from .cursor import OBJECTS, TASK_SECONDS, complete_outcome, wanted_pairs, run_topology as dx_topology, main as dx_main
     from .shards import files, validate_repaired_physical
@@ -20,7 +20,7 @@ try:
     from .fleet_node import PROCESS_FIELDS
     from .versions import public_version_id
 except ImportError:
-    from heal_probe import Probe, canonical, require
+    from heal_probe import admitted_journal_task, journal_status, Probe, canonical, require
     from healthy import BASE_OPTIONS, physical_content
     from cursor import OBJECTS, TASK_SECONDS, complete_outcome, wanted_pairs, run_topology as dx_topology, main as dx_main
     from shards import files, validate_repaired_physical
@@ -32,7 +32,7 @@ except ImportError:
 
 CASE_ID = "heal.root-graceful-coordinator-restart"
 BRANCHES = ("root-partial-graceful", "same-record-disk-resume")
-PATH = "/rustfs/admin/v3/heal/"
+PATH = "heal/"
 TIMEOUT_SECONDS = 300
 OPTIONS = {**BASE_OPTIONS, "recursive": True, "pool": None, "set": None}
 REFERENCE = {**JOURNAL_REFERENCE, "intentSchema": 3, "rootHealType": {"type": "cluster"},
@@ -138,12 +138,18 @@ def restart_identity(before, after, coordinator):
 def recovery_status(probe, fleet, token):
     deadline = time.monotonic() + 15
     while True:
-        observed = fleet.record("original-token-recovery-query", probe.admin(PATH, [("clientToken", token)], b""))
+        query = [("jobId", token.job)] if hasattr(token, "job") else [("clientToken", token)]
+        observed = fleet.record("original-token-recovery-query", probe.admin(PATH, query, b""))
         if observed.get("httpStatus") == 200 and isinstance(observed.get("response"), dict):
-            return observed["response"]
+            return journal_status(fleet, token, observed["response"])
         # The exact absent-token error is an observation during admission
         # replay, never completion evidence. All other failures remain errors.
-        validate_unknown_token(observed, token)
+        if hasattr(token, "job"):
+            require(observed.get("httpStatus") == 404 and observed["response"]["error"]["status"] == "NOT_FOUND"
+                    and observed["response"]["error"]["details"][0]["reason"] == "NOT_FOUND",
+                    "unexpected V5 replay status")
+        else:
+            validate_unknown_token(observed, token)
         require(time.monotonic() < deadline, "original root token stayed unavailable beyond the 15-second recovery budget")
         time.sleep(0.1)
 
@@ -191,7 +197,7 @@ def observe_task(probe, fleet, binding, bucket, expected, targets, active, *, or
             "coordinator-only pidfd SIGKILL; persisted admission replay, without shutdown checkpoint"})
     started = fleet.record("root-admission", probe.admin(PATH, [], json.dumps(OPTIONS).encode()))
     require(started.get("httpStatus") == 200 and isinstance(started.get("response"), dict), "root admission failed")
-    token = started["response"].get("clientToken")
+    token = admitted_journal_task(fleet, started)
     require(isinstance(token, str) and str(uuid.UUID(token)) == token, "root admission omitted canonical task ID")
     active.append((PATH, token))
     first = wait_partial(probe, fleet, PATH, token, targets, repair_required=True)

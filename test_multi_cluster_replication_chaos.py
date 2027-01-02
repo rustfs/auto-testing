@@ -26,6 +26,7 @@ import time
 from typing import Any
 import unittest
 import urllib.parse
+import uuid
 
 SCRIPT_DIR = Path(__file__).resolve().parent / "scripts"
 if str(SCRIPT_DIR) not in sys.path:
@@ -34,6 +35,17 @@ if str(SCRIPT_DIR) not in sys.path:
 import multi_cluster_replication_chaos as mcrc  # noqa: E402
 
 UTC = timezone.utc
+ADMIN_PREFIX = "/rustfs/admin/v5"
+
+
+def replicate(client, method, subpath, *, payload):
+    return client.request(method, f"{ADMIN_PREFIX}/{subpath}", body=json.dumps(payload),
+                          headers={"content-type": "application/json"})
+
+
+def deployment(site):
+    return str(uuid.uuid5(uuid.NAMESPACE_URL, site))
+
 
 
 @dataclass(frozen=True)
@@ -118,6 +130,7 @@ class SimulatedMultiNodeSite:
         bugs: BugInjectionConfig,
     ) -> None:
         self.site_id = site_id
+        self.registrations = {}
         self.node_count = node_count
         self.quorum = (node_count // 2) + 1
         self.root_access_key = access_key
@@ -248,10 +261,9 @@ class SimulatedMultiNodeSite:
     def _peer_target_for_bucket(self, bkt: SimBucket) -> tuple[str, str, str, str] | None:
         if bkt.replication_arn and bkt.replication_arn in bkt.remote_targets:
             tgt = bkt.remote_targets[bkt.replication_arn]
-            scheme = "https" if tgt.get("secure") else "http"
             return (
-                f"{scheme}://{tgt['endpoint']}",
-                tgt["targetbucket"],
+                tgt["source"]["endpoint"],
+                tgt["source"]["bucket"],
                 tgt["credentials"]["accessKey"],
                 tgt["credentials"]["secretKey"],
             )
@@ -318,7 +330,7 @@ class SimulatedMultiNodeSite:
                 )
                 resp = client.request(
                     "PUT",
-                    f"{mcrc.ADMIN_PREFIX}/__sim_replicate_entry",
+                    f"{ADMIN_PREFIX}/__sim_replicate_entry",
                     query=f"bucket={urllib.parse.quote(target_bucket, safe='')}&key={urllib.parse.quote(entry.key, safe='')}",
                     body=entry.data,
                     headers={
@@ -346,7 +358,7 @@ class SimulatedMultiNodeSite:
                     return False
                 peer_ep, target_bucket, ak, sk = peer_info
                 client = mcrc.SigV4Client(peer_ep, ak, sk, timeout_sec=2.0)
-                resp = client.admin_json(
+                resp = replicate(client,
                     "POST",
                     "__sim_replicate_perm_delete",
                     payload={
@@ -367,7 +379,7 @@ class SimulatedMultiNodeSite:
                     return False
                 peer_ep, target_bucket, ak, sk = peer_info
                 client = mcrc.SigV4Client(peer_ep, ak, sk, timeout_sec=2.0)
-                resp = client.admin_json(
+                resp = replicate(client,
                     "POST",
                     "__sim_replicate_tags",
                     payload={
@@ -386,7 +398,7 @@ class SimulatedMultiNodeSite:
                     return True
                 for peer in peers:
                     client = mcrc.SigV4Client(peer["endpoints"], peer["accessKey"], peer["secretKey"], timeout_sec=2.0)
-                    resp = client.admin_json("POST", "__sim_replicate_cp", payload=task["payload"])
+                    resp = replicate(client, "POST", "__sim_replicate_cp", payload=task["payload"])
                     if resp.status != 200:
                         return False
                 return True
@@ -449,8 +461,8 @@ class SimulatedMultiNodeSite:
                     self._send(403, "<Error><Code>AccessDenied</Code><Message>Invalid or revoked credentials</Message></Error>")
                     return
 
-                if path.startswith(mcrc.ADMIN_PREFIX + "/"):
-                    self._handle_admin(path[len(mcrc.ADMIN_PREFIX) + 1 :], qmap, req_headers, body)
+                if path.startswith(ADMIN_PREFIX + "/"):
+                    self._handle_admin(path[len(ADMIN_PREFIX) + 1 :], qmap, req_headers, body)
                     return
 
                 parts = [p for p in path.split("/") if p]
@@ -466,27 +478,53 @@ class SimulatedMultiNodeSite:
 
             def _handle_admin(self, subpath: str, qmap: dict[str, str], hdrs: dict[str, str], body: bytes) -> None:
                 with cluster.lock:
-                    if subpath == "set-remote-target" and self.command == "PUT":
-                        bname = qmap.get("bucket", "")
+                    if subpath.startswith("buckets/") and subpath.endswith("/replicationTargets") and self.command == "POST":
+                        bname = subpath.split("/")[1]
                         bkt = cluster.buckets.get(bname)
                         if not bkt:
                             self._send(404, "NoSuchBucket")
                             return
                         arn = f"arn:rustfs:replication::{cluster.site_id}:{bname}"
                         bkt.remote_targets[arn] = json.loads(body.decode("utf-8"))
-                        self._send(200, json.dumps(arn), {"Content-Type": "application/json"})
+                        self._send(200, json.dumps({"name": f"{subpath}/{arn}", "arn": arn}), {"Content-Type": "application/json"})
                         return
 
-                    if subpath == "site-replication/info" and self.command == "GET":
-                        self._send(
-                            200,
-                            json.dumps({"enabled": cluster.site_repl_enabled, "sites": cluster.site_repl_peers}),
-                            {"Content-Type": "application/json"},
-                        )
+                    if subpath == "cluster":
+                        self._send(200, json.dumps({"deploymentId": deployment(cluster.site_id)}))
                         return
 
-                    if subpath == "site-replication/add" and self.command == "PUT":
-                        sites = json.loads(body.decode("utf-8"))
+                    if subpath == "siteReplication/adminEndpoint":
+                        if self.command == "GET":
+                            entry = cluster.registrations.get(qmap["deploymentId"])
+                            error = {"error": {"details": [{"reason": "SITE_ADMIN_ENDPOINT_NOT_FOUND"}]}}
+                            self._send(200 if entry else 404, json.dumps(entry or error))
+                        else:
+                            data = json.loads(body)
+                            site_id = data["expectedDeploymentId"]
+                            receipt = {"deploymentId": site_id, "revision": 1}
+                            cluster.registrations[site_id] = dict(receipt, dataEndpoint=data["dataEndpoint"],
+                                                                  adminEndpoint=data["adminEndpoint"])
+                            self._send(200, json.dumps(receipt))
+                        return
+
+                    if subpath == "siteReplication" and self.command == "GET":
+                        peers = [{
+                            "name": "replicationSites/" + deployment(peer["name"]), "etag": "site-rev",
+                            "displayName": peer["name"], "s3Endpoint": peer["endpoints"],
+                            "adminEndpoint": peer["adminEndpoint"], "state": "ENABLED",
+                            "options": {"replicateIlmExpiry": False},
+                        } for peer in cluster.site_repl_peers]
+                        self._send(200, json.dumps({
+                            "name": "siteReplication", "etag": "topology", "enabled": cluster.site_repl_enabled,
+                            "sites": peers, "operationSummary": {"pendingRetries": "0", "failedRetries": "0"},
+                            "healthStatus": {"state": "HEALTHY" if peers else "NOT_CONFIGURED"},
+                        }))
+                        return
+
+                    if subpath == "siteReplication:addSites" and self.command == "POST":
+                        data = json.loads(body)
+                        sites = [dict(row["credentials"], name=row["displayName"], endpoints=row["s3Endpoint"],
+                                      adminEndpoint=row["adminEndpoint"]) for row in data["sites"]]
                         cluster.site_repl_enabled = True
                         cluster.site_repl_peers = sites
                         for peer in sites:
@@ -497,11 +535,14 @@ class SimulatedMultiNodeSite:
                                         "payload": {"op": "enable_sr", "sites": sites},
                                     }
                                 )
-                        self._send(200, json.dumps({"success": True}), {"Content-Type": "application/json"})
+                        self._send(200, json.dumps({
+                            "name": "operations/add-replication-sites-" + data["requestId"],
+                            "metadata": {"state": "SUCCEEDED"}, "done": True, "response": {},
+                        }))
                         return
 
-                    if subpath == "add-user" and self.command == "PUT":
-                        ak = qmap["accessKey"]
+                    if subpath == "users" and self.command == "POST":
+                        ak = qmap["userId"]
                         info = json.loads(body.decode("utf-8"))
                         hlc = cluster.next_hlc_ns()
                         entry = {
@@ -519,9 +560,20 @@ class SimulatedMultiNodeSite:
                         self._send(200, "{}")
                         return
 
-                    if subpath == "set-user-status" and self.command == "PUT":
-                        ak = qmap["accessKey"]
-                        st = qmap["status"]
+                    if subpath.startswith("users/") and self.command == "GET":
+                        ak = subpath.split("/")[1]
+                        entry = cluster.iam_users[ak]
+                        self._send(200, json.dumps({
+                            "name": subpath, "accessKey": ak, "status": entry["status"].upper(),
+                            "accessEtag": str(entry["hlc"]), "etag": str(entry["hlc"]),
+                            "policyStatus": {"state": "AVAILABLE"},
+                            "policies": ["policies/" + name for name in entry["policies"]],
+                        }))
+                        return
+
+                    if subpath.startswith("users/") and subpath.endswith(":disable") and self.command == "POST":
+                        ak = subpath.split("/")[1].split(":")[0]
+                        st = "disabled"
                         if ak in cluster.iam_users:
                             hlc = cluster.next_hlc_ns()
                             cluster.iam_users[ak]["status"] = st
@@ -536,8 +588,8 @@ class SimulatedMultiNodeSite:
                         self._send(200, "{}")
                         return
 
-                    if subpath == "remove-user" and self.command == "DELETE":
-                        ak = qmap["accessKey"]
+                    if subpath.startswith("users/") and self.command == "DELETE":
+                        ak = subpath.split("/")[1]
                         hlc = cluster.next_hlc_ns()
                         tomb = {"secretKey": "", "status": "disabled", "policies": [], "deleted": True, "hlc": hlc}
                         cluster.iam_users[ak] = tomb
@@ -548,18 +600,15 @@ class SimulatedMultiNodeSite:
                         self._send(200, "{}")
                         return
 
-                    if subpath == "list-users" and self.command == "GET":
-                        visible = {
-                            k: {"status": v["status"], "policyName": ",".join(v.get("policies", []))}
-                            for k, v in cluster.iam_users.items()
-                            if not v.get("deleted")
-                        }
-                        self._send(200, json.dumps(visible), {"Content-Type": "application/json"})
+                    if subpath == "users" and self.command == "GET":
+                        visible = [{"accessKey": k, "name": "users/" + k, "status": v["status"].upper()}
+                                   for k, v in cluster.iam_users.items() if not v.get("deleted")]
+                        self._send(200, json.dumps({"users": visible}), {"Content-Type": "application/json"})
                         return
 
-                    if subpath == "add-canned-policy" and self.command == "PUT":
-                        name = qmap["name"]
-                        doc = json.loads(body.decode("utf-8"))
+                    if subpath == "policies" and self.command == "POST":
+                        name = qmap["policyId"]
+                        doc = json.loads(body)["document"]
                         hlc = cluster.next_hlc_ns()
                         cluster.canned_policies[name] = {"doc": doc, "hlc": hlc}
                         if cluster.site_repl_enabled:
@@ -569,15 +618,18 @@ class SimulatedMultiNodeSite:
                         self._send(200, "{}")
                         return
 
-                    if subpath == "list-canned-policies" and self.command == "GET":
-                        out = {k: v["doc"] for k, v in cluster.canned_policies.items()}
+                    if subpath == "policies" and self.command == "GET":
+                        out = {"policies": [{"name": "policies/" + k} for k in cluster.canned_policies]}
                         self._send(200, json.dumps(out), {"Content-Type": "application/json"})
                         return
 
-                    if subpath == "idp/builtin/policy/attach" and self.command == "POST":
-                        data = json.loads(body.decode("utf-8"))
-                        ak = data["user"]
-                        pols = data.get("policies", [])
+                    if subpath.startswith("users/") and subpath.endswith(":setAccess") and self.command == "POST":
+                        data = json.loads(body)
+                        ak = subpath.split("/")[1].split(":")[0]
+                        pols = [ref.removeprefix("policies/") for ref in data["policies"]]
+                        if data["etag"] != str(cluster.iam_users[ak]["hlc"]):
+                            self._send(412, "{}")
+                            return
                         if ak in cluster.iam_users:
                             hlc = cluster.next_hlc_ns()
                             cluster.iam_users[ak]["policies"] = list(pols)
@@ -586,7 +638,7 @@ class SimulatedMultiNodeSite:
                                 cluster._enqueue_repl(
                                     {"task_kind": "control_plane", "payload": {"op": "user", "ak": ak, "entry": dict(cluster.iam_users[ak])}}
                                 )
-                        self._send(200, "{}")
+                        self._send(200, json.dumps({"name": "users/" + ak, "accessEtag": str(hlc)}))
                         return
 
                     # Internal simulator replication endpoints
@@ -1080,7 +1132,9 @@ class SimulatedDualClusterHarness(mcrc.ChaosController):
         self.sim_a = SimulatedMultiNodeSite("site-a", site_a_nodes, self.access_key, self.secret_key, self.bugs)
         self.sim_b = SimulatedMultiNodeSite("site-b", site_b_nodes, self.access_key, self.secret_key, self.bugs)
         self.gate_a_to_b = mcrc.WanTcpRelayGate("127.0.0.1", self.sim_b.ports[0])
+        self.mgmt_b = mcrc.WanTcpRelayGate("127.0.0.1", self.sim_b.ports[0])
         self.gate_b_to_a = mcrc.WanTcpRelayGate("127.0.0.1", self.sim_a.ports[0])
+        self.mgmt_a = mcrc.WanTcpRelayGate("127.0.0.1", self.sim_a.ports[0])
         self.sim_a.start_all()
         self.sim_b.start_all()
 
@@ -1090,6 +1144,7 @@ class SimulatedDualClusterHarness(mcrc.ChaosController):
             access_key=self.access_key,
             secret_key=self.secret_key,
             peer_dial_endpoint=self.gate_b_to_a.endpoint,
+            admin_endpoint=self.mgmt_a.endpoint,
         )
         self.site_b = mcrc.SiteCluster(
             site_id="site-b",
@@ -1097,11 +1152,14 @@ class SimulatedDualClusterHarness(mcrc.ChaosController):
             access_key=self.access_key,
             secret_key=self.secret_key,
             peer_dial_endpoint=self.gate_a_to_b.endpoint,
+            admin_endpoint=self.mgmt_b.endpoint,
         )
 
     def close(self) -> None:
         self.gate_a_to_b.close()
         self.gate_b_to_a.close()
+        self.mgmt_a.close()
+        self.mgmt_b.close()
         self.sim_a.close()
         self.sim_b.close()
 
@@ -1345,6 +1403,8 @@ class MultiClusterReplicationChaosTests(unittest.TestCase):
             try:
                 rc = mcrc.main(
                     [
+                        "--site-a-admin-endpoint", harness.site_a.admin_endpoint,
+                        "--site-b-admin-endpoint", harness.site_b.admin_endpoint,
                         "--site-a-endpoints",
                         ",".join(harness.site_a.endpoints),
                         "--site-b-endpoints",

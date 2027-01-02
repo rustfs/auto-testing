@@ -18,6 +18,7 @@ import subprocess
 import tempfile
 import time
 from urllib.parse import quote
+from uuid import UUID, uuid4
 
 if __package__:
     from .sts_root_regression import stop_process
@@ -31,8 +32,8 @@ REGION = "us-east-1"
 BUCKET = "heal-timeout-followup"
 OBJECT_KEY = "probe.bin"
 OBJECT_PAYLOAD = b"heal-timeout-followup-payload-v1"
-HEAL_ROOT_PATH = "/rustfs/admin/v3/heal/"
-HEAL_BACKGROUND_STATUS_PATH = "/rustfs/admin/v3/background-heal/status"
+HEAL_ROOT_PATH = "/rustfs/admin/v5/healJobs"
+HEAL_BACKGROUND_STATUS_PATH = "/rustfs/admin/v5/healSummary"
 ROOT_INTENT_PREFIX = "root-heal-"
 ROOT_TERMINAL_PREFIX = "terminal-root-heal-"
 ROOT_REPORT_PREFIX = "heal-terminal-report-"
@@ -142,13 +143,16 @@ def verify_timeout_status_response(status: int, body: bytes) -> dict:
         raise ValueError(f"admin heal status poll returned HTTP {status}: {text}")
     parsed = json.loads(text)
     summary = parsed.get("summary")
-    if summary != "stopped":
+    if "progress" in parsed:
+        if parsed["progress"]["state"] != "FAILED":
+            raise ValueError(f"expected failed Heal job: {parsed['progress']}")
+    elif summary != "stopped":
         raise ValueError(f"expected timed-out heal summary 'stopped', got {summary!r}: {parsed}")
     outcome = parsed.get("outcome")
     if not isinstance(outcome, dict) or outcome.get("execution") != {"state": "aborted", "reason": "deadline"}:
         raise ValueError(f"expected aborted/deadline execution outcome, got: {parsed}")
     detail = parsed.get("detail")
-    if detail != "heal task timed out":
+    if "progress" not in parsed and detail != "heal task timed out":
         raise ValueError(f"expected detail 'heal task timed out', got {detail!r}: {parsed}")
     return parsed
 
@@ -159,7 +163,12 @@ def verify_finished_status_response(status: int, body: bytes) -> dict:
         raise ValueError(f"admin heal status poll returned HTTP {status}: {text}")
     parsed = json.loads(text)
     summary = parsed.get("summary")
-    if summary != "finished":
+    if "progress" in parsed:
+        progress = parsed["progress"]
+        if (progress["state"] != "SUCCEEDED" or progress.get("executionComplete") is not True
+                or progress.get("coverageComplete") is not True):
+            raise ValueError("incomplete follow-up job")
+    elif summary != "finished":
         raise ValueError(f"expected completed heal summary 'finished', got {summary!r}: {parsed}")
     outcome = parsed.get("outcome")
     if not isinstance(outcome, dict) or outcome.get("execution") != {"state": "completed"}:
@@ -214,6 +223,9 @@ def four_disk_rustfs(binary: Path, access_key: str, secret_key: str, root: Path,
     with socket.socket() as listener:
         listener.bind((HOST, 0))
         port = listener.getsockname()[1]
+        with socket.socket() as management:
+            management.bind((HOST, 0))
+            admin_port = management.getsockname()[1]
     volumes = []
     for idx in range(4):
         disk = root / f"disk-{idx}"
@@ -226,7 +238,8 @@ def four_disk_rustfs(binary: Path, access_key: str, secret_key: str, root: Path,
         "no_proxy": "*",
         "RUSTFS_UNSAFE_BYPASS_DISK_CHECK": "true",
         "RUSTFS_CONSOLE_ENABLE": "false",
-        "RUSTFS_CONSOLE_ADDRESS": f"{HOST}:0",
+        "RUSTFS_CONSOLE_ADDRESS": f"{HOST}:{admin_port}",
+        "RUSTFS_ADMIN_LEGACY_ON_S3": "false",
         "RUSTFS_OBS_LOG_DIRECTORY": str(root / "logs"),
         "RUSTFS_OBS_LOGGER_LEVEL": "warn",
         "RUSTFS_SCANNER_ENABLED": "false",
@@ -266,21 +279,58 @@ def four_disk_rustfs(binary: Path, access_key: str, secret_key: str, root: Path,
             time.sleep(0.2)
         else:
             raise RuntimeError("RustFS readiness deadline expired")
-        yield port, [Path(v) for v in volumes]
+        yield port, admin_port, [Path(v) for v in volumes]
     finally:
         stop_process(process)
 
 
-def poll_until_terminal(port: int, access_key: str, secret_key: str, token: str, *, timeout_secs: float = 30.0) -> tuple[int, bytes]:
+def start_job(port, access_key, secret_key, options, *previous):
+    payload = json.dumps({"requireNew": True, "options": json.loads(options)}).encode()
+    status, body = signed_request(port, access_key, secret_key, "POST", HEAL_ROOT_PATH,
+                                  [("requestId", str(uuid4()))], payload, "application/json")
+    if status != 200:
+        raise ValueError(f"root Heal admission failed: HTTP {status}")
+    job = json.loads(body)
+    identifier = UUID(job["name"].removeprefix("healJobs/"))
+    if (not identifier.int or job["name"] != f"healJobs/{identifier}" or not job.get("etag")
+            or job.get("bucket") or job.get("prefix") or len(job.get("taskIdDigest", "")) != 64
+            or any(job["name"] == old["name"] or job["taskIdDigest"] == old["taskIdDigest"] for old in previous)):
+        raise ValueError("missing or reused root Heal identity")
+    return job
+
+
+def read_job(port, access_key, secret_key, job):
+    status, body = signed_request(port, access_key, secret_key, "GET", "/rustfs/admin/v5/" + job["name"],
+                                  [("view", "EXECUTION")])
+    if status != 200:
+        raise ValueError(f"root job status failed: HTTP {status}")
+    value = json.loads(body)
+    if any(job[field] != value.get(field) for field in ("name", "etag", "taskIdDigest")):
+        raise ValueError("root job changed after admission")
+    return status, body
+
+
+def retired_job(disks, job):
+    # Only inspect this temporary cluster's terminal names. Bind the disk
+    # witness to the admission without exposing a journal token on the wire.
+    ids = {path.name[len(ROOT_TERMINAL_PREFIX):-5] for disk in disks
+           for path in (disk / ".rustfs.sys").glob(ROOT_TERMINAL_PREFIX + "*.json")}
+    matches = [value for value in ids if hashlib.sha256(value.encode()).hexdigest() == job["taskIdDigest"]]
+    if len(matches) != 1 or str(UUID(matches[0])) != matches[0]:
+        raise ValueError("no unique physical journal for the admitted Heal job")
+    return verify_retired_timeout_journal(disks, matches[0])
+
+
+def poll_until_terminal(port: int, access_key: str, secret_key: str, token: dict, *, timeout_secs: float = 30.0) -> tuple[int, bytes]:
     deadline = time.monotonic() + timeout_secs
     last: tuple[int, bytes] = (0, b"")
     while time.monotonic() < deadline:
-        status, body = signed_request(port, access_key, secret_key, "POST", HEAL_ROOT_PATH, [("clientToken", token)])
+        status, body = read_job(port, access_key, secret_key, token)
         last = (status, body)
         if status != 200:
             return status, body
         parsed = json.loads(body.decode("utf-8"))
-        if parsed.get("summary") != "running":
+        if parsed["progress"]["state"] != "RUNNING":
             return status, body
         time.sleep(0.1)
     raise TimeoutError(f"heal task {token} remained running after {timeout_secs}s: {last}")
@@ -291,7 +341,7 @@ def wait_until_heal_idle(port: int, access_key: str, secret_key: str, *, timeout
     deadline = time.monotonic() + timeout_secs
     last: tuple[int, bytes] = (0, b"")
     while time.monotonic() < deadline:
-        status, body = signed_request(port, access_key, secret_key, "POST", HEAL_BACKGROUND_STATUS_PATH)
+        status, body = signed_request(port, access_key, secret_key, "GET", HEAL_BACKGROUND_STATUS_PATH, [("view", "DETAIL")])
         last = (status, body)
         if status == 200:
             parsed = json.loads(body.decode("utf-8"))
@@ -323,7 +373,7 @@ def exercise(binary: Path) -> dict:
         root = Path(directory)
 
         # Phase 1: zero-second task timeout forces deterministic Timeout completion.
-        with four_disk_rustfs(binary, access_key, secret_key, root, task_timeout_secs=0) as (port, disks):
+        with four_disk_rustfs(binary, access_key, secret_key, root, task_timeout_secs=0) as (port, admin_port, disks):
             status, body = signed_request(port, access_key, secret_key, "PUT", f"/{BUCKET}")
             if status != 200:
                 raise ValueError(f"CreateBucket failed with HTTP {status}: {body.decode('utf-8', 'replace')}")
@@ -339,31 +389,22 @@ def exercise(binary: Path) -> dict:
             if status != 200:
                 raise ValueError(f"PutObject failed with HTTP {status}: {body.decode('utf-8', 'replace')}")
 
-            status, body = signed_request(port, access_key, secret_key, "POST", HEAL_ROOT_PATH, body=start_body)
-            token1 = verify_heal_start_response(status, body)
-            poll_status, poll_body = poll_until_terminal(port, access_key, secret_key, token1)
-            verify_timeout_status_response(poll_status, poll_body)
-            wait_until_heal_idle(port, access_key, secret_key)
+            token1 = start_job(admin_port, access_key, secret_key, start_body)
+            verify_timeout_status_response(*poll_until_terminal(admin_port, access_key, secret_key, token1))
+            wait_until_heal_idle(admin_port, access_key, secret_key)
+            journal1 = retired_job(disks, token1)
 
-            journal1 = verify_retired_timeout_journal(disks, token1)
+            token2 = start_job(admin_port, access_key, secret_key, start_body, token1)
+            verify_timeout_status_response(*poll_until_terminal(admin_port, access_key, secret_key, token2))
+            wait_until_heal_idle(admin_port, access_key, secret_key)
+            retired_job(disks, token2)
 
-            # Follow-up non-forceStart admin heal must be admitted (HTTP 200, not HTTP 409 already_running).
-            status, body = signed_request(port, access_key, secret_key, "POST", HEAL_ROOT_PATH, body=start_body)
-            token2 = verify_heal_start_response(status, body, forbidden_tokens={token1})
-            poll_status, poll_body = poll_until_terminal(port, access_key, secret_key, token2)
-            verify_timeout_status_response(poll_status, poll_body)
-            wait_until_heal_idle(port, access_key, secret_key)
-            verify_retired_timeout_journal(disks, token2)
-
-        # Phase 2: restart the same volume with normal timeout; old receipt stays stopped/deadline and new heal completes.
-        with four_disk_rustfs(binary, access_key, secret_key, root, task_timeout_secs=60) as (port, _):
-            status, body = signed_request(port, access_key, secret_key, "POST", HEAL_ROOT_PATH, [("clientToken", token1)])
-            verify_timeout_status_response(status, body)
-
-            status, body = signed_request(port, access_key, secret_key, "POST", HEAL_ROOT_PATH, body=start_body)
-            token3 = verify_heal_start_response(status, body, forbidden_tokens={token1, token2})
-            poll_status, poll_body = poll_until_terminal(port, access_key, secret_key, token3)
-            verify_finished_status_response(poll_status, poll_body)
+        # Restart on the same volume. The original timeout remains observable
+        # and a separate, non-forced admission must complete.
+        with four_disk_rustfs(binary, access_key, secret_key, root, task_timeout_secs=60) as (port, admin_port, _):
+            verify_timeout_status_response(*read_job(admin_port, access_key, secret_key, token1))
+            token3 = start_job(admin_port, access_key, secret_key, start_body, token1, token2)
+            verify_finished_status_response(*poll_until_terminal(admin_port, access_key, secret_key, token3))
 
             status, body = signed_request(port, access_key, secret_key, "GET", f"/{BUCKET}/{OBJECT_KEY}")
             if status != 200 or body != OBJECT_PAYLOAD:
@@ -371,7 +412,7 @@ def exercise(binary: Path) -> dict:
 
     return {
         "case_id": CASE_ID,
-        "tokens": [token1, token2, token3],
+        "tokens": [job["name"] for job in (token1, token2, token3)],
         "retired_journal": journal1,
         "restart_timeout_retained": True,
         "followup_completed": True,

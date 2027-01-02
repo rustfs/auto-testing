@@ -752,6 +752,7 @@ RUSTFS_KMS_LOCAL_MASTER_KEY=MTIzNDU2Nzg5MDEyMzQ1Njc4OTAxMjM0NTY3ODkwMTI=
 RUSTFS_ADDRESS="${RUSTFS_ADDRESS}"
 RUSTFS_CONSOLE_ADDRESS="${RUSTFS_CONSOLE_ADDRESS}"
 RUSTFS_CONSOLE_ENABLE=${RUSTFS_CONSOLE_ENABLE}
+RUSTFS_ADMIN_LEGACY_ON_S3=false
 RUSTFS_OBS_LOGGER_LEVEL=${RUSTFS_OBS_LOGGER_LEVEL}
 RUSTFS_OBS_LOG_DIRECTORY="${RUSTFS_OBS_LOG_DIRECTORY}"
 EOF
@@ -837,114 +838,30 @@ volume_dirs() {
 
 # ==================== Admin API (SigV4, optional JSON body) ====================
 
-sha256_hex() { printf '%s' "$1" | openssl dgst -sha256 -hex 2>/dev/null | awk '{print $NF}'; }
-hmac_sha256_hex() { printf '%s' "$2" | openssl dgst -sha256 -mac HMAC -macopt "hexkey:$1" -hex 2>/dev/null | awk '{print $NF}'; }
-hex_of_ascii() { printf '%s' "$1" | od -An -vtx1 | tr -d ' \n'; }
-
-# SigV4 URI-encode one query name or value: keep RFC 3986 unreserved
-# characters, percent-encode every other byte as uppercase %XX.
-sigv4_uri_encode() {
-  local LC_ALL=C
-  local s="$1" out="" i c
-  for (( i = 0; i < ${#s}; i++ )); do
-    c="${s:i:1}"
-    case "${c}" in
-      [A-Za-z0-9_.~-]) out+="${c}" ;;
-      *) out+="$(printf '%%%02X' "$(( $(printf '%d' "'${c}") & 255 ))")" ;;
-    esac
-  done
-  printf '%s' "${out}"
-}
-
-canonical_query() {
-  local q="$1"
-  [ -z "${q}" ] && return 0
-  # The server percent-decodes the raw query and re-encodes every pair for
-  # the canonical request (name and value, RFC 3986 unreserved only), and a
-  # valueless param (?flag) comes back as "flag=". Callers pass raw values,
-  # so encode here and send the same encoded string on the wire; anything
-  # signed verbatim (e.g. "@" in an access key, ":" in an ARN) fails with
-  # SignatureDoesNotMatch.
-  local pairs=() pair name value
-  IFS='&' read -r -a pairs <<< "${q}"
-  for pair in "${pairs[@]}"; do
-    [ -n "${pair}" ] || continue
-    name="${pair%%=*}"
-    if [ "${name}" = "${pair}" ]; then value=""; else value="${pair#*=}"; fi
-    printf '%s=%s\n' "$(sigv4_uri_encode "${name}")" "$(sigv4_uri_encode "${value}")"
-  done | LC_ALL=C sort | paste -sd '&' -
+tier_management_origin() {
+  printf '%s:%s' "${1%:*}" "${RUSTFS_CONSOLE_ADDRESS##*:}"
 }
 
 admin_api() {
-  local method="$1" path="$2" query="${3:-}" body="${4:-}"
-  local amz_date date_stamp host_port
-  local canonical_headers signed_headers canonical_request string_to_sign
-  local scope k_date k_region k_service k_signing signature auth
-  local url tmp code
-
+  local method="$1" resource="$2" query="${3:-}" body="${4:-}"
+  printf '000' > "${ADMIN_API_CODE_FILE}"
   if [ "${DRY_RUN}" -eq 1 ]; then
-    log "DRY-RUN: admin API ${method} ${API_ENDPOINT}${path}${query:+?${query}}${body:+ body=${body}}"
+    log "DRY-RUN: V5 ${method} ${resource}"
     printf '200' > "${ADMIN_API_CODE_FILE}"
+    printf '{}'
     return 0
   fi
-
-  local payload_hash="UNSIGNED-PAYLOAD"
-  if [ -n "${body}" ]; then
-    payload_hash="$(sha256_hex "${body}")"
-  fi
-
-  host_port="${API_ENDPOINT#*://}"
-  host_port="${host_port%%/*}"
-  amz_date="$(date -u +%Y%m%dT%H%M%SZ)"
-  date_stamp="${amz_date:0:8}"
-  query="$(canonical_query "${query}")"
-
-  canonical_headers="host:${host_port}
-x-amz-content-sha256:${payload_hash}
-x-amz-date:${amz_date}
-"
-  signed_headers="host;x-amz-content-sha256;x-amz-date"
-  canonical_request="${method}
-${path}
-${query}
-${canonical_headers}
-${signed_headers}
-${payload_hash}"
-
-  scope="${date_stamp}/${SIGV4_REGION}/${SIGV4_SERVICE}/aws4_request"
-  string_to_sign="AWS4-HMAC-SHA256
-${amz_date}
-${scope}
-$(sha256_hex "${canonical_request}")"
-
-  k_date="$(hmac_sha256_hex "$(hex_of_ascii "AWS4${SECRET_KEY}")" "${date_stamp}")"
-  k_region="$(hmac_sha256_hex "${k_date}" "${SIGV4_REGION}")"
-  k_service="$(hmac_sha256_hex "${k_region}" "${SIGV4_SERVICE}")"
-  k_signing="$(hmac_sha256_hex "${k_service}" "aws4_request")"
-  signature="$(hmac_sha256_hex "${k_signing}" "${string_to_sign}")"
-  auth="AWS4-HMAC-SHA256 Credential=${ACCESS_KEY}/${scope}, SignedHeaders=${signed_headers}, Signature=${signature}"
-
-  url="http://${host_port}${path}${query:+?${query}}"
-  tmp="$(mktemp)"
-  local curl_args=()
-  [ -n "${body}" ] && curl_args+=(--data-binary "${body}")
-  code="$(curl -sS --max-time "${API_REQUEST_TIMEOUT}" -o "${tmp}" -w '%{http_code}' \
-    -H "Host: ${host_port}" \
-    -H "x-amz-content-sha256: ${payload_hash}" \
-    -H "x-amz-date: ${amz_date}" \
-    -H "Authorization: ${auth}" \
-    ${curl_args[@]+"${curl_args[@]}"} \
-    -X "${method}" "${url}")" || code="000"
-  printf '%s' "${code}" > "${ADMIN_API_CODE_FILE}"
-  cat "${tmp}"
-  rm -f "${tmp}"
+  printf '%s' "${body}" | RUSTFS_V5_ENDPOINT="$(tier_management_origin "${API_ENDPOINT}")" \
+    RUSTFS_ACCESS_KEY="${ACCESS_KEY}" RUSTFS_SECRET_KEY="${SECRET_KEY}" RUSTFS_REGION="${REGION}" \
+    RUSTFS_V5_TIMEOUT="${API_REQUEST_TIMEOUT}" python3 "${SCRIPT_DIR}/scripts/validation_tier_driver.py" \
+      "${method}" "${resource}" "${query}" "${ADMIN_API_CODE_FILE}"
 }
 
 admin_api_code() { cat "${ADMIN_API_CODE_FILE}"; }
 
 get_first_arn() {
   local raw arn
-  raw="$(admin_api GET /rustfs/admin/v3/target/arns "")"
+  raw="$(admin_api GET notificationTargets "view=ONLINE")"
   # Prefer the webhook target so assertions run against the webhook receiver.
   arn="$(printf '%s' "${raw}" | jq -r '.[] | select(test("webhook"; "i")) | .' 2>/dev/null | head -1)"
   if [ -z "${arn}" ]; then
@@ -958,7 +875,7 @@ get_first_arn() {
 
 get_mqtt_arn() {
   local raw arn
-  raw="$(admin_api GET /rustfs/admin/v3/target/arns "")"
+  raw="$(admin_api GET notificationTargets "view=ONLINE")"
   arn="$(printf '%s' "${raw}" | jq -r '.[] | select(test("mqtt"; "i")) | .' 2>/dev/null | head -1)"
   printf '%s' "${arn}"
 }
@@ -1259,9 +1176,9 @@ wait_audit() {
 wait_targets_ready() {
   local body code waited=0
   while [ "${waited}" -lt 120 ]; do
-    body="$(admin_api GET /rustfs/admin/v3/target/list "")"; code="$(admin_api_code)"
+    body="$(admin_api GET notificationTargets "view=ONLINE")"; code="$(admin_api_code)"
     if [ "${code}" = "200" ]; then
-      if printf '%s' "${body}" | grep -q '"status":"online"'; then
+      if jq -e 'type == "array" and length > 0 and all(.[]; startswith("arn:"))' <<<"${body}" >/dev/null; then
         log "notification targets online"
         return 0
       fi
@@ -1337,9 +1254,9 @@ EOF
     done
     [ "${waited}" -lt "${SERVICE_TIMEOUT}" ] || die "target endpoint ${TARGET_ENDPOINT} not ready"
 
-    run_bounded "${COMMAND_TIMEOUT}" "${RC_BIN}" alias set local "${ENDPOINT}" "${ACCESS_KEY}" "${SECRET_KEY}" >/dev/null 2>&1 \
+    run_bounded "${COMMAND_TIMEOUT}" "${RC_BIN}" alias set local "${ENDPOINT}" "${ACCESS_KEY}" "${SECRET_KEY}" --admin-endpoint "$(tier_management_origin "${ENDPOINT}")" >/dev/null 2>&1 \
       || die "rc alias set failed for ${ENDPOINT}"
-    run_bounded "${COMMAND_TIMEOUT}" "${RC_BIN}" alias set target "${TARGET_ENDPOINT}" "${ACCESS_KEY}" "${SECRET_KEY}" >/dev/null 2>&1 \
+    run_bounded "${COMMAND_TIMEOUT}" "${RC_BIN}" alias set target "${TARGET_ENDPOINT}" "${ACCESS_KEY}" "${SECRET_KEY}" --admin-endpoint "$(tier_management_origin "${TARGET_ENDPOINT}")" >/dev/null 2>&1 \
       || die "rc alias set failed for ${TARGET_ENDPOINT}"
     export AWS_ACCESS_KEY_ID="${ACCESS_KEY}"
     export AWS_SECRET_ACCESS_KEY="${SECRET_KEY}"
@@ -1359,7 +1276,7 @@ EOF
       local switches='{"notify_enabled":true,"audit_enabled":true}'
       [ "${VALIDATION_CASE}" = events.delivery ] && switches='{"notify_enabled":true,"audit_enabled":false}'
       [ "${VALIDATION_CASE}" = audit.request-correlation ] && switches='{"notify_enabled":false,"audit_enabled":true}'
-      mbody="$(admin_api PUT /rustfs/admin/v3/module-switches "" "${switches}")"; mcode="$(admin_api_code)"
+      mbody="$(admin_api PATCH moduleSwitches "" "${switches}")"; mcode="$(admin_api_code)"
       if [ "${mcode}" != "200" ]; then
         capture_module_startup_diagnostics
         echo "enable modules -> HTTP ${mcode}: ${mbody}"
@@ -1890,36 +1807,21 @@ remove_tier() {
 }
 
 tier_config_json() {
-  local name="$1" bucket="$2" prefix="${3:-}"
-  jq -nc \
-    --arg name "${name}" \
-    --arg endpoint "${TARGET_ENDPOINT}" \
-    --arg access_key "${ACCESS_KEY}" \
-    --arg secret_key "${SECRET_KEY}" \
-    --arg bucket "${bucket}" \
-    --arg prefix "${prefix}" \
-    '{type:"rustfs",rustfs:{name:$name,endpoint:$endpoint,accessKey:$access_key,secretKey:$secret_key,bucket:$bucket,prefix:$prefix,region:"",storageClass:""}}'
+  local bucket="$1" prefix="${2:-}"
+  jq -nc --arg endpoint "${TARGET_ENDPOINT}" --arg id "${ACCESS_KEY}" --arg secret "${SECRET_KEY}" \
+    --arg bucket "${bucket}" --arg prefix "${prefix}" \
+    '{source:{provider:"rustfs",endpoint:$endpoint,bucket:$bucket,prefix:$prefix},credentials:{accessKey:$id,secretKey:$secret}}'
 }
 
-xml_error_code() {
-  printf '%s' "$1" | tr -d '\r\n' | sed -n 's:.*<Code>\([^<]*\)</Code>.*:\1:p'
-}
-
-xml_error_message() {
-  printf '%s' "$1" | tr -d '\r\n' | sed -n 's:.*<Message>\([^<]*\)</Message>.*:\1:p'
-}
-
-expected_admin_error_message() {
-  case "$1" in
-    XMinioAdminTierBackendInUse) printf 'Specified remote tier is already in use' ;;
-    XMinioAdminTierBackendNotEmpty) printf 'Specified remote backend is not empty' ;;
-    *) return 1 ;;
-  esac
+tier_error_reason() {
+  jq -er '.error | select(.code == 409 and .status == "FAILED_PRECONDITION" and
+    .message == "The tier is still in use.") | .details[] |
+    select(.domain == "admin.rustfs.com") | .reason' <<<"$1"
 }
 
 tier_is_configured() {
   local name="$1" body code membership parse_error response_excerpt
-  body="$(admin_api GET /rustfs/admin/v3/tier "")"; code="$(admin_api_code)"
+  body="$(admin_api GET tiers "")"; code="$(admin_api_code)"
   if [ "${code}" != "200" ]; then
     response_excerpt="$(bounded_safe_excerpt "${body}" 512)"
     record_case_failure tier_list_http \
@@ -1927,47 +1829,14 @@ tier_is_configured() {
     return 2
   fi
 
-  if membership="$(printf '%s' "${body}" | jq -r --arg name "${name}" '
-      def nonempty_string: type == "string" and length > 0;
-      if type != "array" then
-        error("tier list is not an array")
-      else
-        map(
-          . as $entry
-          | if ($entry | type) != "object" then
-              error("tier entry is not an object")
-            elif (($entry.type | type) != "string") or (($entry.type | length) == 0) then
-              error("tier type is not a non-empty string")
-            else
-              $entry.type as $provider_type
-              | if (($entry[$provider_type] | type) != "object") then
-                  error("tier provider does not match type")
-                else
-                  ($entry | has("name")) as $has_top_name
-                  | ($entry[$provider_type] | has("name")) as $has_provider_name
-                  | if $has_top_name and (($entry.name | nonempty_string) | not) then
-                      error("top-level tier name is not a non-empty string")
-                    elif $has_provider_name and (($entry[$provider_type].name | nonempty_string) | not) then
-                      error("provider tier name is not a non-empty string")
-                    elif (($has_top_name or $has_provider_name) | not) then
-                      error("tier name is missing")
-                    elif $has_top_name and $has_provider_name and ($entry.name != $entry[$provider_type].name) then
-                      error("top-level and provider tier names conflict")
-                    elif $has_top_name then
-                      $entry.name
-                    else
-                      $entry[$provider_type].name
-                    end
-                end
-            end
-        ) as $names
-        | if ($names | length) != ($names | unique | length) then
-            error("duplicate tier name")
-          else
-            (($names | index($name)) != null)
-          end
-      end
-    ' 2>&1)"; then
+  if membership="$(jq -r --arg name "${name}" '
+    def nonempty: type == "string" and length > 0;
+    if type != "array" then error("tier list is not an array")
+    elif any(.[]; type != "object" or (.provider | nonempty | not) or (.name | nonempty | not) or
+             (.etag | nonempty | not) or has("credentials") or has("secretKey") or has("accessKey"))
+      then error("invalid tier entry")
+    elif (map(.name) | unique | length) != length then error("duplicate tier name")
+    else any(.[]; .name == $name) end' <<<"${body}" 2>&1)"; then
     case "${membership}" in
       true) return 0 ;;
       false) return 1 ;;
@@ -2031,59 +1900,27 @@ assert_tier_present() {
 }
 
 expect_add_tier_error() {
-  local name="$1" bucket="$2" prefix="$3" expected_status="$4" expected_code="$5"
-  local body status actual_code actual_message expected_message
-  expected_message="$(expected_admin_error_message "${expected_code}")" || return 1
+  local name="$1" bucket="$2" prefix="$3" body
   register_case_tier "${name}" || return 1
-  body="$(admin_api PUT /rustfs/admin/v3/tier "" "$(tier_config_json "${name}" "${bucket}" "${prefix}")")"
-  status="$(admin_api_code)"
-  actual_code="$(xml_error_code "${body}")"
-  [ "${status}" = "${expected_status}" ] || {
-    echo "tier add ${name}: expected HTTP ${expected_status}, got ${status}: ${body}"
-    return 1
-  }
-  [ "${actual_code}" = "${expected_code}" ] || {
-    echo "tier add ${name}: expected XML code ${expected_code}, got ${actual_code:-<missing>}: ${body}"
-    return 1
-  }
-  actual_message="$(xml_error_message "${body}")"
-  [ "${actual_message}" = "${expected_message}" ] || {
-    echo "tier add ${name}: expected XML message '${expected_message}', got '${actual_message:-<missing>}': ${body}"
-    return 1
-  }
-
+  body="$(admin_api POST tiers "tierId=${name}" "$(tier_config_json "${bucket}" "${prefix}")")" || return 1
+  [ "$(admin_api_code)" = 409 ] && [ "$(tier_error_reason "${body}")" = TIER_IN_USE ] \
+    || { echo "occupied backend accepted or misclassified for ${name}: ${body}"; return 1; }
   add_tier rustfs "${name}" "${TARGET_ENDPOINT}" "${bucket}" "${ACCESS_KEY}" "${SECRET_KEY}" "${prefix}"
   [ "${RC_CODE}" -ne 0 ] || { echo "rc unexpectedly added occupied tier ${name}"; return 1; }
-  printf '%s' "${RC_OUT}" | grep -Fq "${expected_code}" \
-    || { echo "rc did not surface ${expected_code}: ${RC_OUT}"; return 1; }
+  printf '%s' "${RC_OUT}" | grep -qiE 'tier is still in use|TIER_IN_USE' \
+    || { echo "rc did not report the occupied backend: ${RC_OUT}"; return 1; }
   assert_tier_absent "${name}"
 }
 
 expect_remove_tier_error() {
-  local name="$1" expected_status="$2" expected_code="$3"
-  local body status actual_code actual_message expected_message
-  expected_message="$(expected_admin_error_message "${expected_code}")" || return 1
-  body="$(admin_api DELETE "/rustfs/admin/v3/tier/${name}" "")"
-  status="$(admin_api_code)"
-  actual_code="$(xml_error_code "${body}")"
-  [ "${status}" = "${expected_status}" ] || {
-    echo "tier remove ${name}: expected HTTP ${expected_status}, got ${status}: ${body}"
-    return 1
-  }
-  [ "${actual_code}" = "${expected_code}" ] || {
-    echo "tier remove ${name}: expected XML code ${expected_code}, got ${actual_code:-<missing>}: ${body}"
-    return 1
-  }
-  actual_message="$(xml_error_message "${body}")"
-  [ "${actual_message}" = "${expected_message}" ] || {
-    echo "tier remove ${name}: expected XML message '${expected_message}', got '${actual_message:-<missing>}': ${body}"
-    return 1
-  }
-
+  local name="$1" body
+  body="$(admin_api DELETE "tiers/${name}")" || return 1
+  [ "$(admin_api_code)" = 409 ] && [ "$(tier_error_reason "${body}")" = TIER_IN_USE ] \
+    || { echo "protected tier removal misclassified for ${name}: ${body}"; return 1; }
   remove_tier "${name}" || true
   [ "${RC_CODE}" -ne 0 ] || { echo "rc unexpectedly removed protected tier ${name}"; return 1; }
-  printf '%s' "${RC_OUT}" | grep -Fq "${expected_code}" \
-    || { echo "rc did not surface ${expected_code}: ${RC_OUT}"; return 1; }
+  printf '%s' "${RC_OUT}" | grep -qiE 'tier is still in use|TIER_IN_USE' \
+    || { echo "rc did not report the protected tier: ${RC_OUT}"; return 1; }
   assert_tier_present "${name}"
 }
 
@@ -2212,7 +2049,7 @@ wait_tier_removed_after_cleanup() {
     remaining=$((deadline - SECONDS))
     API_REQUEST_TIMEOUT="${request_limit}"
     if [ "${API_REQUEST_TIMEOUT}" -gt "${remaining}" ]; then API_REQUEST_TIMEOUT="${remaining}"; fi
-    body="$(admin_api DELETE "/rustfs/admin/v3/tier/${tier}" "force=false")"
+    body="$(admin_api DELETE "tiers/${tier}" "force=false")"
     code="$(admin_api_code)"
     if [ "${code}" = "200" ]; then
       remaining=$((deadline - SECONDS))
@@ -2222,9 +2059,9 @@ wait_tier_removed_after_cleanup() {
       unregister_case_tier "${tier}"
       return 0
     fi
-    if [ "${code}" != "409" ] || [ "$(xml_error_code "${body}")" != "XMinioAdminTierBackendInUse" ]; then
+    if [ "${code}" != "409" ] || [ "$(tier_error_reason "${body}")" != "TIER_IN_USE" ]; then
       record_case_failure tier_remove_unexpected_response \
-        "operation=RemoveTier; tier=${tier}; status=${code}; error_code=$(bounded_safe_excerpt "$(xml_error_code "${body}")" 128)"
+        "operation=RemoveTier; tier=${tier}; status=${code}; error_code=$(bounded_safe_excerpt "$(tier_error_reason "${body}")" 128)"
       return 1
     fi
     remaining=$((deadline - SECONDS))
@@ -2261,21 +2098,22 @@ wait_object_transitioned() {
 }
 
 run_transition() {
-  # POST /v3/ilm/transition/run; prints the job id.
+  # Request a durable job and require its receipt even for an empty bucket.
   local body code query=""
   [ -n "${1:-}" ] && query="bucket=${1}"
-  body="$(admin_api POST /rustfs/admin/v3/ilm/transition/run "${query}")"; code="$(admin_api_code)"
+  body="$(admin_api POST transitionJobs "${query}")"; code="$(admin_api_code)"
   if [ "${code}" != "200" ] && [ "${code}" != "201" ] && [ "${code}" != "202" ]; then
     echo "transition run -> HTTP ${code}: ${body}" >&2
     return 1
   fi
+  jq -e '.name | startswith("transitionJobs/")' <<<"${body}" >/dev/null || return 1
   printf '%s' "${body}"
 }
 
 wait_transition_job() {
   local job_id="$1" body code waited=0 state
   while [ "${waited}" -lt 180 ]; do
-    body="$(admin_api GET "/rustfs/admin/v3/ilm/transition/jobs/${job_id}" "")"; code="$(admin_api_code)"
+    body="$(admin_api GET "transitionJobs/${job_id}" "")"; code="$(admin_api_code)"
     if [ "${code}" = "200" ]; then
       state="$(printf '%s' "${body}" | jq -r '.status // .state // empty' 2>/dev/null)"
       if [ "${state}" = "completed" ] || [ "${state}" = "done" ] || [ "${state}" = "succeeded" ]; then
@@ -2296,7 +2134,7 @@ wait_transition_job() {
 wait_transition_job_terminal() {
   local job_id="$1" body code waited=0 state
   while [ "${waited}" -lt 180 ]; do
-    body="$(admin_api GET "/rustfs/admin/v3/ilm/transition/jobs/${job_id}" "")"; code="$(admin_api_code)"
+    body="$(admin_api GET "transitionJobs/${job_id}" "")"; code="$(admin_api_code)"
     if [ "${code}" = "200" ]; then
       state="$(printf '%s' "${body}" | jq -r '.status // .state // empty' 2>/dev/null)"
       if [ "${state}" = "completed" ] || [ "${state}" = "partial" ] \
@@ -2357,7 +2195,7 @@ test_validation_tiering_transition_and_restore() {
   assert_aws_ok || return 1
   transition="$(run_transition "${bucket}")" || return 1
   printf '%s\n' "${transition}" > "${TEST_TMP}/validation-transition.json"
-  job="$(printf '%s' "${transition}" | jq -r '.job_id // empty')"
+  job="$(printf '%s' "${transition}" | jq -r '.name | ltrimstr("transitionJobs/")')"
   if [ -n "${job}" ]; then wait_transition_job "${job}" >/dev/null || return 1; fi
   while [ "${waited}" -lt 120 ]; do
     aws_run s3api head-object --bucket "${bucket}" --key "${key}"
@@ -2485,15 +2323,17 @@ test_tier102() {
   rc_run ilm tier list local --json
   assert_rc_ok || return 1
   printf '%s' "${RC_OUT}" | grep -q "${TIER_NAME}" || { echo "tier ${TIER_NAME} not in list: ${RC_OUT}"; return 1; }
-  printf '%s' "${RC_OUT}" | grep -q '"secretKey": "REDACTED"' || { echo "secretKey not redacted in tier list: ${RC_OUT}"; return 1; }
-  if printf '%s' "${RC_OUT}" | grep -q "\"secretKey\": \"${SECRET_KEY}\""; then echo "secret key leaked in tier list"; return 1; fi
-  local body code
-  body="$(admin_api GET "/rustfs/admin/v3/tier/${TIER_NAME}" "")"; code="$(admin_api_code)"
-  [ "${code}" = "200" ] || { echo "GET /v3/tier/${TIER_NAME} -> HTTP ${code}: ${body}"; return 1; }
-  if [ -n "${body}" ]; then
-    printf '%s' "${body}" | grep -q 'REDACTED' || { echo "secretKey not redacted in tier detail: ${body}"; return 1; }
-    if printf '%s' "${body}" | grep -q "\"secretKey\": \"${SECRET_KEY}\""; then echo "secret key leaked in tier detail"; return 1; fi
-  fi
+  jq -e --arg tier "${TIER_NAME}" '
+    [.tiers[] | select(.type == "rustfs" and .rustfs.name == $tier) | .rustfs] |
+    length == 1 and (.[0] | (.secretKey // "") == "" and (.accessKey // "") == "")' <<<"${RC_OUT}" >/dev/null \
+    || { echo "tier list missing or contains unredacted credentials"; return 1; }
+  body="$(admin_api POST "tiers/${TIER_NAME}:verify")"; code="$(admin_api_code)"
+  [ "${code}" = 200 ] && jq -e '.valid == true and (.issues | length == 0)' <<<"${body}" >/dev/null \
+    || { echo "tier verification failed (HTTP ${code})"; return 1; }
+  body="$(admin_api GET tiers "view=WITH_STATS")" || return 1
+  jq -e --arg name "${TIER_NAME}" 'map(select(.name == $name)) | length == 1 and
+    (.[0] | has("credentialEtag") and (has("credentials") or has("accessKey") or has("secretKey") | not))' \
+    <<<"${body}" >/dev/null || { echo "invalid or unredacted tier list"; return 1; }
   # invalid credentials must be rejected by the connectivity check
   add_tier rustfs BADTIER "${TARGET_ENDPOINT}" "${TIER_BUCKET}" "wrong-key" "wrong-secret"
   if [ "${RC_CODE}" -eq 0 ]; then
@@ -2501,7 +2341,11 @@ test_tier102() {
     echo "tier add with invalid credentials unexpectedly succeeded"
     return 1
   fi
-  printf '%s' "${RC_OUT}" | grep -qiE 'credential|verify|denied|invalid|401|403' || { remove_tier BADTIER || true; echo "unexpected error for bad creds: ${RC_OUT}"; return 1; }
+  printf '%s' "${RC_OUT}" | grep -qi 'tier credentials were rejected' || {
+    echo "unexpected error for bad creds: ${RC_OUT}"
+    remove_tier BADTIER || true
+    return 1
+  }
   # A failed tier add can leave a partial tier entry behind; clean it so later
   # tier mutations are not poisoned ("missing field prefix").
   remove_tier BADTIER || true
@@ -2511,31 +2355,35 @@ test_tier103() {
   # Rotate to a genuinely distinct service account on the target cluster, verify
   # the rotated credentials work for a real transition, then restore root creds.
   local sa_body sa_code sa_ak sa_sk tier_body tier_code health_code status=0
-  sa_body="$(API_ENDPOINT="${TARGET_ENDPOINT}" admin_api PUT /rustfs/admin/v3/add-service-accounts "" "{\"targetUser\":\"${ACCESS_KEY}\"}")"
+  local parent before
+  parent="$(jq -nc --arg id "${ACCESS_KEY}" '{parent:("users/" + $id)}')"
+  before="$(admin_api GET tiers "view=WITH_STATS" | jq -er --arg n "${TIER_NAME}" '.[] | select(.name == $n) | .credentialEtag | strings | select(length > 0)')" || return 1
+  sa_body="$(API_ENDPOINT="${TARGET_ENDPOINT}" admin_api POST serviceAccounts:issue "" "${parent}")"
   sa_code="$(admin_api_code)"
   [ "${sa_code}" = "200" ] || { echo "create rotated target service account failed (HTTP ${sa_code})"; return 1; }
-  sa_ak="$(printf '%s' "${sa_body}" | jq -r '.credentials.accessKey // empty')"
-  sa_sk="$(printf '%s' "${sa_body}" | jq -r '.credentials.secretKey // empty')"
+  sa_ak="$(printf '%s' "${sa_body}" | jq -r '.serviceAccount.accessKey // empty')"
+  sa_sk="$(printf '%s' "${sa_body}" | jq -r '.secretKey // empty')"
   if [ -z "${sa_ak}" ] || [ -z "${sa_sk}" ] || [ "${sa_ak}" = "${ACCESS_KEY}" ] || [ "${sa_sk}" = "${SECRET_KEY}" ]; then
     echo "target service account did not return distinct credentials"
     return 1
   fi
 
-  rc_run ilm tier edit "${TIER_NAME}" local --access-key "${sa_ak}" --secret-key "${sa_sk}"
+  rc_run ilm tier edit "${TIER_NAME}" local --access-key="${sa_ak}" --secret-key="${sa_sk}"
   if ! assert_rc_ok; then
-    API_ENDPOINT="${TARGET_ENDPOINT}" admin_api DELETE "/rustfs/admin/v3/delete-service-account" "accessKey=${sa_ak}" >/dev/null || true
+    API_ENDPOINT="${TARGET_ENDPOINT}" admin_api DELETE "serviceAccounts/${sa_ak}" "" "${parent}" >/dev/null || true
     return 1
   fi
-  admin_api GET "/rustfs/admin/v3/tier/${TIER_NAME}" "" >/dev/null; health_code="$(admin_api_code)"
-  tier_body="$(admin_api GET /rustfs/admin/v3/tier "")"; tier_code="$(admin_api_code)"
-  if [ "${health_code}" != "200" ] || [ "${tier_code}" != "200" ] || ! printf '%s' "${tier_body}" | jq -e \
-      --arg name "${TIER_NAME}" --arg key "${sa_ak}" '
-        map(select(.type == "rustfs" and .rustfs.name == $name))
-        | length == 1 and (.[0].rustfs | .accessKey == $key and .secretKey == "REDACTED")
-      ' >/dev/null 2>&1; then
+  local verification
+  verification="$(admin_api POST "tiers/${TIER_NAME}:verify")"; health_code="$(admin_api_code)"
+  tier_body="$(admin_api GET tiers "view=WITH_STATS")"; tier_code="$(admin_api_code)"
+  if [ "${health_code}" != 200 ] || [ "${tier_code}" != 200 ] || ! jq -e '.valid == true and (.issues | length == 0)' \
+      <<<"${verification}" >/dev/null || ! jq -e --arg name "${TIER_NAME}" --arg prior "${before}" '
+      map(select(.provider == "rustfs" and .name == $name)) | length == 1 and (.[0] |
+      (.credentialEtag | type == "string" and length > 0 and . != $prior) and
+      (has("credentials") or has("accessKey") or has("secretKey") | not))' <<<"${tier_body}" >/dev/null; then
     echo "rotated tier failed verification (health HTTP ${health_code}, configuration HTTP ${tier_code})"
     rc_run ilm tier edit "${TIER_NAME}" local --access-key "${ACCESS_KEY}" --secret-key "${SECRET_KEY}" || true
-    API_ENDPOINT="${TARGET_ENDPOINT}" admin_api DELETE "/rustfs/admin/v3/delete-service-account" "accessKey=${sa_ak}" >/dev/null || true
+    API_ENDPOINT="${TARGET_ENDPOINT}" admin_api DELETE "serviceAccounts/${sa_ak}" "" "${parent}" >/dev/null || true
     return 1
   fi
 
@@ -2554,7 +2402,7 @@ test_tier103() {
     local out job
     out="$(run_transition t103-b1)" || status=1
     if [ "${status}" -eq 0 ]; then
-      job="$(printf '%s' "${out}" | jq -r '.job_id // empty' 2>/dev/null)"
+      job="$(printf '%s' "${out}" | jq -r '.name | ltrimstr("transitionJobs/")' 2>/dev/null)"
       if [ -n "${job}" ]; then wait_transition_job "${job}" >/dev/null || status=1; fi
     fi
   fi
@@ -2574,7 +2422,7 @@ test_tier103() {
   # Restore root credentials on the shared tier and remove temporary target SA.
   rc_run ilm tier edit "${TIER_NAME}" local --access-key "${ACCESS_KEY}" --secret-key "${SECRET_KEY}"
   assert_rc_ok || status=1
-  API_ENDPOINT="${TARGET_ENDPOINT}" admin_api DELETE "/rustfs/admin/v3/delete-service-account" "accessKey=${sa_ak}" >/dev/null || true
+  API_ENDPOINT="${TARGET_ENDPOINT}" admin_api DELETE "serviceAccounts/${sa_ak}" "" "${parent}" >/dev/null || true
   return "${status}"
 }
 
@@ -2614,12 +2462,12 @@ test_tier104() {
   rc_run ilm rule add "local/${data_source}" --storage-class "${data_tier}" --transition-days 0
   assert_rc_ok || return 1
   out="$(run_transition "${data_source}")" || return 1
-  job="$(printf '%s' "${out}" | jq -r '.job_id // empty' 2>/dev/null)"
+  job="$(printf '%s' "${out}" | jq -r '.name | ltrimstr("transitionJobs/")' 2>/dev/null)"
   if [ -n "${job}" ]; then wait_transition_job "${job}" >/dev/null || return 1; fi
   wait_object_transitioned "${data_source}" f1 "${data_tier}" || return 1
   wait_remote_state "${data_remote}" "" nonempty || return 1
   delete_lifecycle_and_assert_absent "${data_source}" || return 1
-  expect_remove_tier_error "${data_tier}" 400 XMinioAdminTierBackendNotEmpty || return 1
+  expect_remove_tier_error "${data_tier}" || return 1
   wait_remote_state "${data_remote}" "" nonempty || { echo "rejected remove damaged remote data"; return 1; }
 
   # Lifecycle-only reference: the remote namespace is provably empty. This is
@@ -2632,7 +2480,7 @@ test_tier104() {
   rc_run ilm rule add "local/${ref_source}" --storage-class "${ref_tier}" --transition-days 0
   assert_rc_ok || return 1
   wait_remote_state "${ref_remote}" "" empty || return 1
-  expect_remove_tier_error "${ref_tier}" 409 XMinioAdminTierBackendInUse || return 1
+  expect_remove_tier_error "${ref_tier}" || return 1
   delete_lifecycle_and_assert_absent "${ref_source}" || return 1
   remove_tier "${ref_tier}"
   assert_rc_ok || return 1
@@ -2651,7 +2499,7 @@ test_tier105() {
   assert_aws_ok || return 1
   local out job
   out="$(run_transition t105-b1)" || return 1
-  job="$(printf '%s' "${out}" | jq -r '.job_id // empty' 2>/dev/null)"
+  job="$(printf '%s' "${out}" | jq -r '.name | ltrimstr("transitionJobs/")' 2>/dev/null)"
   if [ -n "${job}" ]; then wait_transition_job "${job}" >/dev/null || return 1; fi
   local waited=0
   while [ "${waited}" -lt 120 ]; do
@@ -2676,18 +2524,24 @@ test_tier106() {
   local out job body code state skipped_in_flight attempt=0
   while [ "${attempt}" -lt 5 ]; do
     out="$(run_transition t106-b1)" || return 1
-    job="$(printf '%s' "${out}" | jq -r '.job_id // empty' 2>/dev/null)"
+    job="$(printf '%s' "${out}" | jq -r '.name | ltrimstr("transitionJobs/")' 2>/dev/null)"
     if [ -n "${job}" ]; then
       body="$(wait_transition_job_terminal "${job}")" || return 1
       printf '%s' "${body}" | grep -q "${job}" || { echo "job status missing job id: ${body}"; return 1; }
       state="$(printf '%s' "${body}" | jq -r '.status // .state // empty')"
       out="${body}"
-      body="$(admin_api DELETE "/rustfs/admin/v3/ilm/transition/jobs/${job}" "")"; code="$(admin_api_code)"
-      [ "${code}" = "200" ] || [ "${code}" = "204" ] || { echo "job delete -> HTTP ${code}: ${body}"; return 1; }
+      # V5 rejects cancellation after completion. Confirm that the terminal
+      # report survives the rejected mutation, including its counters.
+      body="$(admin_api POST "transitionJobs/${job}:cancel")"; code="$(admin_api_code)"
+      [ "${code}" = 409 ] && jq -e '.error.status == "ABORTED" and
+         any(.error.details[]; .reason == "ETAG_MISMATCH")' <<<"${body}" >/dev/null \
+        || { echo "terminal job cancellation returned HTTP ${code}: ${body}"; return 1; }
+      body="$(admin_api GET "transitionJobs/${job}")" || return 1
+      [ "$(admin_api_code)" = 200 ] && jq -e --argjson prior "${out}" '
+        .job_id == $prior.job_id and .status == $prior.status and .report == $prior.report' <<<"${body}" >/dev/null \
+        || { echo "terminal job changed after cancellation"; return 1; }
     else
-      # Small synchronous runs complete inline and return a report without job_id.
-      state="$(printf '%s' "${out}" | jq -r '.state // empty')"
-      printf '%s' "${out}" | grep -q 'report' || { echo "transition run missing report: ${out}"; return 1; }
+      echo "missing transition job receipt"; return 1
     fi
 
     [ "${state}" = "completed" ] && break
@@ -2717,7 +2571,7 @@ test_tier107() {
   assert_rc_ok || return 1
   local out job
   out="$(run_transition t107-b1)" || return 1
-  job="$(printf '%s' "${out}" | jq -r '.job_id // empty' 2>/dev/null)"
+  job="$(printf '%s' "${out}" | jq -r '.name | ltrimstr("transitionJobs/")' 2>/dev/null)"
   if [ -n "${job}" ]; then wait_transition_job "${job}" >/dev/null || return 1; fi
   local waited=0
   while [ "${waited}" -lt 120 ]; do
@@ -2764,7 +2618,7 @@ test_tier108() {
 
   for pass in 1 2; do
     out="$(run_transition "${source}")" || return 1
-    job="$(jq -r '.job_id // empty' <<< "${out}")" || return 1
+    job="$(jq -r '.name | ltrimstr("transitionJobs/")' <<< "${out}")" || return 1
     if [ -n "${job}" ]; then out="$(wait_transition_job_terminal "${job}")" || return 1; fi
     jq -e '(.status // .state) as $state | (.report | type == "object") and
       (.report.transition_failed // 0) == 0 and (.report.tier_failure // 0) == 0 and
@@ -2812,7 +2666,7 @@ test_tier109() {
   assert_aws_ok || return 1
   local out job
   out="$(run_transition t109-b1)" || return 1
-  job="$(printf '%s' "${out}" | jq -r '.job_id // empty' 2>/dev/null)"
+  job="$(printf '%s' "${out}" | jq -r '.name | ltrimstr("transitionJobs/")' 2>/dev/null)"
   if [ -n "${job}" ]; then wait_transition_job "${job}" >/dev/null || return 1; fi
   local waited=0
   while [ "${waited}" -lt 180 ]; do
@@ -2836,7 +2690,7 @@ test_tier109() {
 
 test_tier110() {
   local body code
-  body="$(admin_api GET /rustfs/admin/v3/tier-stats "")"; code="$(admin_api_code)"
+  body="$(admin_api GET tierStats "")"; code="$(admin_api_code)"
   [ "${code}" = "200" ] || { echo "tier-stats -> HTTP ${code}: ${body}"; return 1; }
   printf '%s' "${body}" | grep -qiE 'DailyAllTierStats|tier|stats|WARM' || { echo "tier-stats unexpected: ${body}"; return 1; }
 }
@@ -2857,7 +2711,7 @@ test_tier111() {
   assert_rc_ok || return 1
   local out job
   out="$(run_transition t111-b1)" || return 1
-  job="$(printf '%s' "${out}" | jq -r '.job_id // empty' 2>/dev/null)"
+  job="$(printf '%s' "${out}" | jq -r '.name | ltrimstr("transitionJobs/")' 2>/dev/null)"
   if [ -n "${job}" ]; then wait_transition_job "${job}" >/dev/null || return 1; fi
   wait_notify 1 "ObjectTransition" || return 1
   aws_run s3api restore-object --bucket t111-b1 --key f1 --restore-request '{"Days":1}'
@@ -2885,7 +2739,7 @@ test_tier112() {
   assert_rc_ok || return 1
   local out job
   out="$(run_transition t112-b1)" || return 1
-  job="$(printf '%s' "${out}" | jq -r '.job_id // empty' 2>/dev/null)"
+  job="$(printf '%s' "${out}" | jq -r '.name | ltrimstr("transitionJobs/")' 2>/dev/null)"
   if [ -n "${job}" ]; then wait_transition_job "${job}" >/dev/null || return 1; fi
   local waited=0
   while [ "${waited}" -lt 120 ]; do
@@ -2947,14 +2801,14 @@ test_tier113() {
   rc_run ilm rule add "local/${source}" --storage-class "${used_tier}" --transition-days 0
   assert_rc_ok || return 1
   out="$(run_transition "${source}")" || return 1
-  job="$(printf '%s' "${out}" | jq -r '.job_id // empty' 2>/dev/null)"
+  job="$(printf '%s' "${out}" | jq -r '.name | ltrimstr("transitionJobs/")' 2>/dev/null)"
   if [ -n "${job}" ]; then wait_transition_job "${job}" >/dev/null || return 1; fi
   wait_object_transitioned "${source}" f1 "${used_tier}" || return 1
   wait_remote_state "${used_remote}" "" nonempty || return 1
 
   # An exact occupied namespace must report the compatibility error, not a
   # permission/decode error and never "missing field prefix".
-  expect_add_tier_error "${occupied_candidate}" "${used_remote}" "" 409 XMinioAdminTierBackendInUse || return 1
+  expect_add_tier_error "${occupied_candidate}" "${used_remote}" "" || return 1
 
   # A prior expected rejection must not poison a subsequent add to a fresh
   # backend.
@@ -2977,7 +2831,7 @@ test_tier113() {
   remove_tier "${prefix_ok}"
   assert_rc_ok || return 1
   assert_tier_absent "${prefix_ok}" || return 1
-  expect_add_tier_error "${prefix_bad}" "${prefix_remote}" occupied/ 409 XMinioAdminTierBackendInUse
+  expect_add_tier_error "${prefix_bad}" "${prefix_remote}" occupied/
 }
 
 test_tier114() { # force=true must override a lifecycle-only tier reference; non-force stays blocked (#6832)
@@ -2997,11 +2851,11 @@ test_tier114() { # force=true must override a lifecycle-only tier reference; non
   assert_rc_ok || return 1
 
   # The lifecycle-only reference blocks an ordinary remove (fail-closed).
-  expect_remove_tier_error "${ref_tier}" 409 XMinioAdminTierBackendInUse || return 1
+  expect_remove_tier_error "${ref_tier}" || return 1
 
   # force=true is the explicit decommission override and must succeed while
   # the lifecycle rule still references the tier (#6832).
-  admin_api DELETE "/rustfs/admin/v3/tier/${ref_tier}" "force=true" >/dev/null
+  admin_api DELETE "tiers/${ref_tier}" "force=true" >/dev/null
   status="$(admin_api_code)"
   [ "${status}" = "200" ] || { echo "force remove returned HTTP ${status}"; return 1; }
   assert_tier_absent "${ref_tier}" || return 1
@@ -3043,7 +2897,7 @@ test_tier115() {
     version="$(printf '%s' "${AWS_OUT}" | jq -er '.VersionId | select(type == "string" and length > 0 and . != "null")')" || return 1
     version_ids+=("${version}")
     out="$(run_transition "${source}")" || return 1
-    job="$(printf '%s' "${out}" | jq -r '.job_id // empty')" || return 1
+    job="$(printf '%s' "${out}" | jq -r '.name | ltrimstr("transitionJobs/")')" || return 1
     if [ -n "${job}" ]; then wait_transition_job "${job}" >/dev/null || return 1; fi
     wait_object_transitioned "${source}" "${key}" "${tier}" || return 1
     aws_run s3api head-object --bucket "${source}" --key "${key}" --version-id "${version}"
@@ -3073,8 +2927,8 @@ test_tier115() {
     "${version_ids[@]}")" || return 1
   markers="$(jq -nc --arg key "${key}" --arg marker "${marker}" '[{Key:$key,VersionId:$marker}]')"
   assert_versioned_bucket_state "${source}" "${versions}" "${markers}" || return 1
-  body="$(admin_api DELETE "/rustfs/admin/v3/tier/${tier}" "force=true")"; status="$(admin_api_code)"
-  [ "${status}" = "409" ] && [ "$(xml_error_code "${body}")" = "XMinioAdminTierBackendInUse" ] \
+  body="$(admin_api DELETE "tiers/${tier}" "force=true")"; status="$(admin_api_code)"
+  [ "${status}" = "409" ] && [ "$(tier_error_reason "${body}")" = "TIER_IN_USE" ] \
     || { echo "force remove did not protect historical versions: HTTP ${status}"; return 1; }
   assert_tier_present "${tier}" || return 1
   for i in 1 2 3; do
@@ -3113,12 +2967,12 @@ test_tier115() {
 
 test_evt101() {
   local body code
-  body="$(admin_api PUT "/rustfs/admin/v3/target/notify_webhook/secondary" "" "{\"key_values\":[{\"key\":\"endpoint\",\"value\":\"${NOTIFY_ENDPOINT}\"},{\"key\":\"auth_token\",\"value\":\"secondary-token\"}]}")"; code="$(admin_api_code)"
+  body="$(admin_api POST notificationTargets/webhook:secondary "" "$(jq -nc --arg ep "${NOTIFY_ENDPOINT}" '{endpoint:$ep,token:"secondary-token"}')")"; code="$(admin_api_code)"
   [ "${code}" = "200" ] || { echo "PUT target notify_webhook/secondary -> HTTP ${code}: ${body}"; return 1; }
-  body="$(admin_api GET /rustfs/admin/v3/target/list "")"; code="$(admin_api_code)"
+  body="$(admin_api GET notificationTargets "")"; code="$(admin_api_code)"
   [ "${code}" = "200" ] || { echo "GET target/list -> HTTP ${code}: ${body}"; return 1; }
   printf '%s' "${body}" | grep -q "secondary" || { echo "secondary target not in list: ${body}"; return 1; }
-  body="$(admin_api GET /rustfs/admin/v3/target/arns "")"; code="$(admin_api_code)"
+  body="$(admin_api GET notificationTargets "view=ONLINE")"; code="$(admin_api_code)"
   [ "${code}" = "200" ] || { echo "GET target/arns -> HTTP ${code}: ${body}"; return 1; }
   [ -n "${body}" ] || { echo "target/arns empty"; return 1; }
 }
@@ -3323,7 +3177,7 @@ evt106_check_offline_replay() (
 test_evt106() {
   new_bucket "evt106-b1" || return 1
   local raw arn
-  raw="$(admin_api GET /rustfs/admin/v3/target/arns "")"
+  raw="$(admin_api GET notificationTargets "view=ONLINE")"
   arn="$(jq -r 'first(.[] | select(endswith(":primary:webhook"))) // empty' <<<"${raw}")" || return 1
   [ -n "${arn}" ] || { echo "no primary webhook target ARN"; return 1; }
   rc_run event add local/evt106-b1 "${arn}" --event s3:ObjectCreated:*
@@ -3336,29 +3190,29 @@ test_evt107() {
   local body code
   # The discard target must be reachable so the notify runtime converges; the
   # reset below removes it and stops delivery for rules referencing it.
-  body="$(admin_api PUT "/rustfs/admin/v3/target/notify_webhook/discard" "" "{\"key_values\":[{\"key\":\"endpoint\",\"value\":\"http://${HEAL_IP}:${RECEIVER_PORT}/hook2\"}]}")"; code="$(admin_api_code)"
+  body="$(admin_api POST notificationTargets/webhook:discard "" "$(jq -nc --arg ep "http://${HEAL_IP}:${RECEIVER_PORT}/hook2" '{endpoint:$ep}')")"; code="$(admin_api_code)"
   [ "${code}" = "200" ] || { echo "PUT discard target -> HTTP ${code}: ${body}"; return 1; }
   wait_targets_ready || return 1
   new_bucket "evt107-b1" || return 1
   local arn raw
-  raw="$(admin_api GET /rustfs/admin/v3/target/arns "")"
+  raw="$(admin_api GET notificationTargets "view=ONLINE")"
   arn="$(printf '%s' "${raw}" | jq -r '.[] | select(test("discard"; "i")) | .' 2>/dev/null | head -1)"
   [ -n "${arn}" ] || { echo "discard arn not found"; rm_bucket evt107-b1; return 1; }
   rc_run event add local/evt107-b1 "${arn}" --event s3:ObjectCreated:*
   assert_rc_ok || return 1
-  body="$(admin_api DELETE "/rustfs/admin/v3/target/notify_webhook/discard/reset" "")"; code="$(admin_api_code)"
+  body="$(admin_api DELETE notificationTargets/webhook:discard "")"; code="$(admin_api_code)"
   # The server refuses to remove a target while a rule references it (500 /
   # convergence failure), so drop the referencing rule first and retry.
   if [ "${code}" != "200" ] && [ "${code}" != "204" ]; then
     echo "note: reset while rule references target -> HTTP ${code}; removing rule and retrying"
     rc_run event remove local/evt107-b1 "${arn}"
     sleep 2
-    body="$(admin_api DELETE "/rustfs/admin/v3/target/notify_webhook/discard/reset" "")"; code="$(admin_api_code)"
+    body="$(admin_api DELETE notificationTargets/webhook:discard "")"; code="$(admin_api_code)"
   fi
   # Acceptance: the target disappears from the list.
   local waited=0
   while [ "${waited}" -lt 60 ]; do
-    body="$(admin_api GET /rustfs/admin/v3/target/list "")"; code="$(admin_api_code)"
+    body="$(admin_api GET notificationTargets "")"; code="$(admin_api_code)"
     if [ "${code}" = "200" ] && ! printf '%s' "${body}" | grep -q "discard"; then
       echo "note: discard target removed (reset HTTP ${code})"
       break
@@ -3383,7 +3237,7 @@ test_evt108() {
   [ -n "${arn}" ] || { echo "no target arn"; rm_bucket evt108-b1; return 1; }
   rc_run event add local/evt108-b1 "${arn}" --event s3:ObjectCreated:*
   assert_rc_ok || return 1
-  body="$(admin_api PUT /rustfs/admin/v3/module-switches "" '{"notify_enabled":false,"audit_enabled":true}')"; code="$(admin_api_code)"
+  body="$(admin_api PATCH moduleSwitches "" '{"notify_enabled":false,"audit_enabled":true}')"; code="$(admin_api_code)"
   [ "${code}" = "200" ] || { echo "disable notify -> HTTP ${code}: ${body}"; return 1; }
   events_reset
   make_test_file ${TEST_TMP}/tier-f1 65536
@@ -3391,7 +3245,7 @@ test_evt108() {
   assert_aws_ok || return 1
   sleep 5
   if [ "$(notify_count)" -ne 0 ]; then echo "events delivered while notify disabled: $(notify_grep .)"; return 1; fi
-  body="$(admin_api PUT /rustfs/admin/v3/module-switches "" '{"notify_enabled":true,"audit_enabled":true}')"; code="$(admin_api_code)"
+  body="$(admin_api PATCH moduleSwitches "" '{"notify_enabled":true,"audit_enabled":true}')"; code="$(admin_api_code)"
   [ "${code}" = "200" ] || { echo "enable notify -> HTTP ${code}: ${body}"; return 1; }
   wait_targets_ready || return 1
   aws_run s3api put-object --bucket evt108-b1 --key f2 --body ${TEST_TMP}/tier-f1
@@ -3410,15 +3264,15 @@ test_evt108() {
 
 test_aud101() {
   local body code
-  body="$(admin_api PUT "/rustfs/admin/v3/audit/target/audit_webhook/audit1" "" "{\"key_values\":[{\"key\":\"endpoint\",\"value\":\"${AUDIT_ENDPOINT}\"},{\"key\":\"auth_token\",\"value\":\"${AUDIT_TOKEN}\"}]}")"; code="$(admin_api_code)"
+  body="$(admin_api POST auditTargets/webhook:audit1 "" "$(jq -nc --arg ep "${AUDIT_ENDPOINT}" --arg token "${AUDIT_TOKEN}" '{endpoint:$ep,token:$token}')")"; code="$(admin_api_code)"
   [ "${code}" = "200" ] || { echo "PUT audit target (audit_webhook) -> HTTP ${code}: ${body}"; return 1; }
-  body="$(admin_api GET /rustfs/admin/v3/audit/target/list "")"; code="$(admin_api_code)"
+  body="$(admin_api GET auditTargets "")"; code="$(admin_api_code)"
   [ "${code}" = "200" ] || { echo "GET audit target list -> HTTP ${code}: ${body}"; return 1; }
   printf '%s' "${body}" | grep -q "audit1" || { echo "audit1 not listed: ${body}"; return 1; }
-  admin_api DELETE "/rustfs/admin/v3/audit/target/audit_webhook/audit1/reset" "" >/dev/null
+  admin_api DELETE auditTargets/webhook:audit1 "" >/dev/null
   [ "$(admin_api_code)" = "200" ] || { echo "resetting audit1 returned HTTP $(admin_api_code)"; return 1; }
-  body="$(admin_api GET "/rustfs/admin/v3/audit/target/list" "")"
-  [ "$(admin_api_code)" = "200" ] && ! printf '%s' "${body}" | grep -q '"audit1"' \
+  body="$(admin_api GET auditTargets "")"
+  [ "$(admin_api_code)" = "200" ] && ! printf '%s' "${body}" | grep -q 'webhook:audit1' \
     || { echo "audit1 is still registered or the listing failed"; return 1; }
 }
 
@@ -3577,7 +3431,7 @@ test_aud106() {
 test_aud107() {
   new_bucket "aud107-b1" || return 1
   local body code
-  body="$(admin_api PUT /rustfs/admin/v3/module-switches "" '{"notify_enabled":true,"audit_enabled":false}')"; code="$(admin_api_code)"
+  body="$(admin_api PATCH moduleSwitches "" '{"notify_enabled":true,"audit_enabled":false}')"; code="$(admin_api_code)"
   [ "${code}" = "200" ] || { echo "disable audit -> HTTP ${code}: ${body}"; return 1; }
   events_reset
   make_test_file ${TEST_TMP}/tier-f1 65536
@@ -3585,7 +3439,7 @@ test_aud107() {
   assert_aws_ok || return 1
   sleep 5
   if [ "$(audit_count)" -ne 0 ]; then echo "audit entries written while disabled: $(audit_grep .)"; return 1; fi
-  body="$(admin_api PUT /rustfs/admin/v3/module-switches "" '{"notify_enabled":true,"audit_enabled":true}')"; code="$(admin_api_code)"
+  body="$(admin_api PATCH moduleSwitches "" '{"notify_enabled":true,"audit_enabled":true}')"; code="$(admin_api_code)"
   [ "${code}" = "200" ] || { echo "enable audit -> HTTP ${code}: ${body}"; return 1; }
   wait_targets_ready || return 1
   aws_run s3api put-object --bucket aud107-b1 --key f2 --body ${TEST_TMP}/tier-f1

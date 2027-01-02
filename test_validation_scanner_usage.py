@@ -139,9 +139,11 @@ class FakeClient:
             raise AssertionError(operation)
         return {}
 
-    def admin(self, path="/rustfs/admin/v3/datausageinfo", endpoint_index=0):
+    def admin(self, path="/rustfs/admin/v5/dataUsage?view=DETAIL", endpoint_index=0):
         if self.malformed:
             raise ProbeError("Admin returned invalid JSON")
+        if path == "/rustfs/admin/v5/scanner":
+            return {"name": "scanner", "etag": '"scanner-revision"'}
         value = {"scanner_cycle": self.reset_next_cycle if self.reset_next_cycle is not None else self.serial,
                  "scanner_epoch": self.leader_epoch, "usage_snapshot_complete": True,
                  "usage_snapshot_converged": not self.pending, "buckets_usage": {}}
@@ -159,7 +161,8 @@ class FakeClient:
         if self.malformed:
             raise ProbeError("Admin returned invalid JSON")
         payload = json.loads(body)
-        assert path == "/rustfs/admin/v3/scanner/usage-state/reset" and payload == {"mode": "full-rebuild"}
+        assert path == "/rustfs/admin/v5/scanner:resetUsage" and payload["validateOnly"] is False
+        assert payload["etag"] == '"scanner-revision"' and payload["reason"] and payload["requestId"]
         self.reset_requests.append((path, payload))
         previous_cycle = self.reset_next_cycle if self.reset_next_cycle is not None else self.serial
         self.leader_epoch += 1
@@ -168,7 +171,8 @@ class FakeClient:
                  "leader_epoch": self.leader_epoch, "next_cycle": self.reset_next_cycle,
                  "reset_paths": ["buckets/.usage.v2.json"]}
         self.last_evidence = self.evidence.save("fake-admin-post", {"path": path, "body": payload, "response": value})
-        return value
+        return {"name": "operations/scanner-reset-f8ebe75e-4751-4bd7-a5c6-6b638ca4001d", "done": True,
+                "metadata": {"state": "SUCCEEDED", "target": "scanner"}, "response": {"state": "COMPLETED", "reset": value}}
 
 
 class ValueContractTests(unittest.TestCase):
@@ -264,10 +268,10 @@ class ValueContractTests(unittest.TestCase):
             self.assertEqual(error.exception.verdict, "FAIL")
 
     def test_signed_admin_requests_canonicalize_path_and_query_separately(self):
-        self.assertEqual(canonical_sigv4_target("/rustfs/admin/v3/datausageinfo?view=snapshot&a=2&a=1"),
-                         ("/rustfs/admin/v3/datausageinfo", "a=1&a=2&view=snapshot"))
-        self.assertEqual(canonical_sigv4_target("/rustfs/admin/v3/datausageinfo"),
-                         ("/rustfs/admin/v3/datausageinfo", ""))
+        self.assertEqual(canonical_sigv4_target("/rustfs/admin/v5/dataUsage?view=DETAIL&a=2&a=1"),
+                         ("/rustfs/admin/v5/dataUsage", "a=1&a=2&view=DETAIL"))
+        self.assertEqual(canonical_sigv4_target("/rustfs/admin/v5/dataUsage?view=DETAIL"),
+                         ("/rustfs/admin/v5/dataUsage", "view=DETAIL"))
         captured = {}
         class Response:
             code = 200
@@ -283,9 +287,9 @@ class ValueContractTests(unittest.TestCase):
             captured["headers"] = {key.lower(): value for key, value in req.header_items()}
             return Response()
         with tempfile.TemporaryDirectory() as directory:
-            client = Client(["http://example.invalid"], [], Evidence(directory), environment={
+            client = Client(["http://data.invalid:9000"], ["http://example.invalid"], Evidence(directory), environment={
                 "RUSTFS_ACCESS_KEY": "unit-access", "RUSTFS_SECRET_KEY": "unit-secret"})
-            target = "/rustfs/admin/v3/datausageinfo?view=snapshot&a=2&a=1"
+            target = "/rustfs/admin/v5/dataUsage?view=DETAIL&a=2&a=1"
             with patch.object(client.http, "open", side_effect=fake_open):
                 self.assertEqual(client.admin(target), {"ok": True})
             self.assertEqual(captured["url"], "http://example.invalid" + target)
@@ -294,7 +298,7 @@ class ValueContractTests(unittest.TestCase):
             day = stamp[:8]
             payload = hashlib.sha256(b"").hexdigest()
             signed = "host;x-amz-content-sha256;x-amz-date"
-            canonical = ("GET\n/rustfs/admin/v3/datausageinfo\na=1&a=2&view=snapshot\n"
+            canonical = ("GET\n/rustfs/admin/v5/dataUsage\na=1&a=2&view=DETAIL\n"
                          f"host:{headers['host']}\n"
                          f"x-amz-content-sha256:{headers['x-amz-content-sha256']}\n"
                          f"x-amz-date:{stamp}\n\n{signed}\n{payload}")
@@ -332,7 +336,7 @@ class ValueContractTests(unittest.TestCase):
             server.destination = "http://127.0.0.1/unused"
         origin = f"http://127.0.0.1:{servers[0].server_port}"
         with tempfile.TemporaryDirectory() as directory:
-            client = Client([origin], [], Evidence(directory), environment={
+            client = Client(["http://data.invalid:9000"], [origin], Evidence(directory), environment={
                 "RUSTFS_ACCESS_KEY": "unit-access", "RUSTFS_SECRET_KEY": "unit-secret", "AWS_SESSION_TOKEN": "unit-token"})
             for status in (301, 302, 303, 307, 308):
                 for destination in (origin + "/unexpected", f"http://127.0.0.1:{servers[1].server_port}/unexpected"):
@@ -342,9 +346,9 @@ class ValueContractTests(unittest.TestCase):
                         with self.assertRaisesRegex(ProbeError, f"HTTP {status}") as error:
                             client.admin()
                         self.assertEqual(error.exception.verdict, "FAIL")
-                        self.assertEqual(received, [(servers[0].server_port, "/rustfs/admin/v3/datausageinfo")])
+                        self.assertEqual(received, [(servers[0].server_port, "/rustfs/admin/v5/dataUsage?view=DETAIL")])
                         record = json.loads((Path(directory) / client.last_evidence).read_text())
-                        self.assertEqual((record["status"], record["url"]), (status, origin + "/rustfs/admin/v3/datausageinfo"))
+                        self.assertEqual((record["status"], record["url"]), (status, origin + "/rustfs/admin/v5/dataUsage?view=DETAIL"))
 
     def test_signed_admin_post_includes_body_hash_and_content_type(self):
         captured = {}
@@ -364,10 +368,10 @@ class ValueContractTests(unittest.TestCase):
             captured["headers"] = {key.lower(): value for key, value in req.header_items()}
             return Response()
         with tempfile.TemporaryDirectory() as directory:
-            client = Client(["http://example.invalid"], [], Evidence(directory), environment={
+            client = Client(["http://data.invalid:9000"], ["http://example.invalid"], Evidence(directory), environment={
                 "RUSTFS_ACCESS_KEY": "unit-access", "RUSTFS_SECRET_KEY": "unit-secret"})
             body = b'{"mode":"full-rebuild"}'
-            target = "/rustfs/admin/v3/scanner/usage-state/reset"
+            target = "/rustfs/admin/v5/scanner:resetUsage"
             with patch.object(client.http, "open", side_effect=fake_open):
                 self.assertEqual(client.admin_post(target, body), {"status": "reset"})
             self.assertEqual((captured["method"], captured["data"], captured["url"]),
@@ -378,7 +382,7 @@ class ValueContractTests(unittest.TestCase):
             day = stamp[:8]
             payload = hashlib.sha256(body).hexdigest()
             signed = "content-type;host;x-amz-content-sha256;x-amz-date"
-            canonical = ("POST\n" + target + "\n\n"
+            canonical = ("POST\n" + target.replace(":", "%3A") + "\n\n"
                          f"content-type:{headers['content-type']}\n"
                          f"host:{headers['host']}\n"
                          f"x-amz-content-sha256:{payload}\n"
@@ -501,11 +505,11 @@ class RunnerTests(unittest.TestCase):
 
     @staticmethod
     def snapshot_estimate_client(snapshot_value, account_value, paths):
-        def admin(path="/rustfs/admin/v3/datausageinfo", endpoint_index=0):
+        def admin(path="/rustfs/admin/v5/dataUsage?view=DETAIL", endpoint_index=0):
             paths.append(path)
-            if path == "/rustfs/admin/v3/datausageinfo?view=snapshot":
+            if path == "/rustfs/admin/v5/dataUsage?view=DETAIL":
                 return copy.deepcopy(snapshot_value)
-            if path == "/rustfs/admin/v3/accountinfo?view=snapshot":
+            if path == "/rustfs/admin/v5/account/usage?view=DETAIL":
                 return copy.deepcopy(account_value)
             raise AssertionError(path)
         return SimpleNamespace(admin=admin)
@@ -537,8 +541,8 @@ class RunnerTests(unittest.TestCase):
         self.assertEqual(result["row"]["state"], "carried")
         self.assertEqual(result["row"]["count"], 10)
         self.assertEqual(result["account_progress"]["stage"], "completed")
-        self.assertEqual(paths, ["/rustfs/admin/v3/datausageinfo?view=snapshot",
-                                 "/rustfs/admin/v3/accountinfo?view=snapshot"])
+        self.assertEqual(paths, ["/rustfs/admin/v5/dataUsage?view=DETAIL",
+                                 "/rustfs/admin/v5/account/usage?view=DETAIL"])
 
     def test_snapshot_estimate_requires_completed_consistent_account_progress(self):
         cases = {
@@ -604,8 +608,8 @@ class RunnerTests(unittest.TestCase):
         probe = PublicProbe(self.snapshot_estimate_client(snapshot_value, account_value, paths),
                             Mock(), Mock(), options())
         self.assertIsNone(probe.snapshot_estimate("bucket"))
-        self.assertEqual(paths, ["/rustfs/admin/v3/datausageinfo?view=snapshot",
-                                 "/rustfs/admin/v3/accountinfo?view=snapshot"])
+        self.assertEqual(paths, ["/rustfs/admin/v5/dataUsage?view=DETAIL",
+                                 "/rustfs/admin/v5/account/usage?view=DETAIL"])
 
         cases = {
             "certified_transition_same_certificate": lambda s, a: a["buckets"][0].update(
@@ -645,8 +649,8 @@ class RunnerTests(unittest.TestCase):
         probe = PublicProbe(self.snapshot_estimate_client(snapshot_value, account_value, paths),
                             Mock(), Mock(), options())
         self.assertIsNone(probe.snapshot_estimate("bucket"))
-        self.assertEqual(paths, ["/rustfs/admin/v3/datausageinfo?view=snapshot",
-                                 "/rustfs/admin/v3/accountinfo?view=snapshot"])
+        self.assertEqual(paths, ["/rustfs/admin/v5/dataUsage?view=DETAIL",
+                                 "/rustfs/admin/v5/account/usage?view=DETAIL"])
         snapshot_value, account_value = self.snapshot_estimate_payloads()
         account_value["buckets"][0].pop("scan_progress")
         probe = PublicProbe(self.snapshot_estimate_client(snapshot_value, account_value, []),
@@ -683,7 +687,7 @@ class RunnerTests(unittest.TestCase):
                 probe = PublicProbe(self.snapshot_estimate_client(value, account_value, paths),
                                     Mock(), Mock(), options())
                 self.assertIsNone(probe.snapshot_estimate("bucket"))
-                self.assertEqual(paths, ["/rustfs/admin/v3/datausageinfo?view=snapshot"])
+                self.assertEqual(paths, ["/rustfs/admin/v5/dataUsage?view=DETAIL"])
 
     def test_freshness_requires_a_separate_snapshot_estimate(self):
         fixture = Mock()
@@ -1036,14 +1040,14 @@ class RunnerTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as directory:
             environment = {"RUSTFS_ACCESS_KEY": "unit-access", "RUSTFS_SECRET_KEY": "unit-secret",
                            "HTTPS_PROXY": "http://proxy.invalid", "http_proxy": "http://proxy.invalid"}
-            client = Client(["http://example.invalid"], [], Evidence(directory), environment=environment)
+            client = Client(["http://data.invalid:9000"], ["http://example.invalid"], Evidence(directory), environment=environment)
             self.assertNotIn("HTTPS_PROXY", client.environment)
             self.assertNotIn("http_proxy", client.environment)
             self.assertEqual(client.environment["NO_PROXY"], "*")
 
     def test_failed_request_retains_service_code_without_credentials(self):
         with tempfile.TemporaryDirectory() as directory:
-            client = Client(["http://example.invalid"], [], Evidence(directory), environment={
+            client = Client(["http://data.invalid:9000"], ["http://example.invalid"], Evidence(directory), environment={
                 "RUSTFS_ACCESS_KEY": "unit-access-secret", "RUSTFS_SECRET_KEY": "unit-signing-secret"})
             response = {"command": ["aws"], "exit_code": 1, "timed_out": False, "duration_seconds": 1,
                         "stdout": "", "stderr": "An error occurred (ServiceUnavailable): unit-signing-secret unit-access-secret"}
@@ -1057,7 +1061,7 @@ class RunnerTests(unittest.TestCase):
 
     def test_admin_timeout_is_infra_error_and_retains_evidence(self):
         with tempfile.TemporaryDirectory() as directory:
-            client = Client(["http://example.invalid"], [], Evidence(directory), environment={
+            client = Client(["http://data.invalid:9000"], ["http://example.invalid"], Evidence(directory), environment={
                 "RUSTFS_ACCESS_KEY": "unit-access", "RUSTFS_SECRET_KEY": "unit-secret"})
             with patch.object(client.http, "open", side_effect=TimeoutError("socket deadline")), self.assertRaises(ProbeError) as error:
                 client.admin()
@@ -1089,7 +1093,8 @@ class RunnerTests(unittest.TestCase):
             def configure(client, mutation=mutation):
                 original_post = client.admin_post
                 def admin_post(path, body, endpoint_index=0):
-                    value = original_post(path, body, endpoint_index)
+                    receipt = original_post(path, body, endpoint_index)
+                    value = receipt["response"]["reset"]
                     if mutation == "status":
                         value["status"] = "accepted"
                     elif mutation == "leader":
@@ -1103,7 +1108,7 @@ class RunnerTests(unittest.TestCase):
                     elif mutation == "adopt":
                         client.leader_epoch = 1
                         client.reset_next_cycle = 1
-                    return value
+                    return receipt
                 client.admin_post = admin_post
             with self.subTest(mutation=mutation):
                 failed = self.run_case(case, configure=configure, convergence_timeout=0.2)
@@ -1117,10 +1122,10 @@ class RunnerTests(unittest.TestCase):
             original_admin = client.admin
             state = {"posts": 0, "polls": 0}
             def admin_post(path, body, endpoint_index=0):
-                value = original_post(path, body, endpoint_index)
+                receipt = original_post(path, body, endpoint_index)
                 state["posts"] += 1
-                return value
-            def admin(path="/rustfs/admin/v3/datausageinfo", endpoint_index=0):
+                return receipt
+            def admin(path="/rustfs/admin/v5/dataUsage?view=DETAIL", endpoint_index=0):
                 if state["posts"] == 0:
                     return original_admin(path, endpoint_index=endpoint_index)
                 state["polls"] += 1
@@ -1153,11 +1158,11 @@ class NativeTests(unittest.TestCase):
         self.name = "scanner::tests::usage_exact_fixture"
         self.ids = [assertion_id(self.case, index) for index in range(len(self.case.assertions))]
 
-    def manifest(self, *, missing=False, cleanup="PASS", zero=False, fail=False):
+    def manifest(self, *, missing=False, cleanup="PASS", zero=False, fail=False, evidence=None):
         binary = self.root / "native-test"
         output = ["running 1 test", f"test {self.name} ... ok"]
         output += ["usage_assertion: " + json.dumps({"case_id": self.case.design_id, "assertion_id": identifier,
-                    "status": "PASS", "evidence": {"test_double": True}}) for identifier in self.ids if not missing]
+                    "status": "PASS", "evidence": evidence or {"test_double": True}}) for identifier in self.ids if not missing]
         output += ["usage_cleanup: " + json.dumps({"case_id": self.case.design_id, "status": cleanup}),
                    "test result: ok. 1 passed; 0 failed; 0 ignored; 20 filtered out;"]
         if zero:
@@ -1182,6 +1187,63 @@ class NativeTests(unittest.TestCase):
             with self.subTest(values=values), self.assertRaises(ProbeError) as error:
                 self.run_native(self.manifest(**values))
             self.assertEqual(error.exception.cleanup_status, "FAIL")
+
+    def test_recreation_requires_separate_exact_quota_and_prefix_tests(self):
+        self.case, = select_cases("USAGE-11")
+        for identifier, name, evidence, bad in (
+            ("USAGE-11-A03", "data_usage::tests::persisted_bucket_usage_rejects_stale_bucket_incarnation",
+             {"matching_bytes": 4096, "stale_bytes": None, "disk_lookup_failed": True, "after_corruption_bytes": None},
+             {"matching_bytes": True, "stale_bytes": 4096, "disk_lookup_failed": False, "after_corruption_bytes": 0}),
+            ("USAGE-11-A04", "prefix_usage::tests::bucket_prefix_usage_reads_live_disk_incarnation_and_fails_closed",
+             {"incarnation_changed": True, "previous_bytes": 42, "legacy_bytes": 99, "sets_reporting": 0, "objects": 0, "bytes": 0},
+             {"incarnation_changed": False, "previous_bytes": 0, "legacy_bytes": 0, "sets_reporting": 1, "objects": False, "bytes": 42}),
+        ):
+            self.name = name
+            self.ids = [identifier]
+            manifest = self.manifest(evidence=evidence)
+            self.assertEqual(self.run_native(manifest)[identifier]["native_evidence"], [evidence])
+            manifest["cases"]["USAGE-11"]["tests"][0]["test"] = name.split("::")[-1]
+            with self.assertRaisesRegex(ProbeError, "requires native test"):
+                self.run_native(manifest)
+            with self.assertRaisesRegex(ProbeError, "omitted required assertion evidence"):
+                self.run_native(self.manifest(missing=True))
+            for key, value in bad.items():
+                incomplete = dict(evidence)
+                del incomplete[key]
+                for row in (incomplete, {**evidence, key: value}):
+                    with self.subTest(identifier=identifier, row=row):
+                        with self.assertRaises(ProbeError) as error:
+                            evaluate_native_assertion(self.case, identifier, row)
+                        self.assertEqual(error.exception.verdict, "FAIL")
+
+    def test_recreation_preserves_certificates_and_accepts_only_full_source_observations(self):
+        self.case, = select_cases("USAGE-11")
+        self.name = "data_usage::tests::companion_projection::post_baseline_observation_only_companion_retains_certified_buckets_and_full_source_observations"
+        self.ids = ["USAGE-11-A05"]
+        retained = {"objects": 4, "bytes": 400, "timestamp_preserved": True, "converged": True,
+                    "complete": True, "certified": True, "hot_visible": False, "partial_visible": False}
+        evidence = {
+            "sets": 2, "incomplete_sources": 1, "complete_sources": 2, "incarnation_changed": True,
+            "missing_set": retained, "stale_identity": retained, "recreated": retained,
+            "observed_bytes": 5000, "observed": True, "display_bytes": 5400, "quota_bytes": 400,
+        }
+        manifest = self.manifest(evidence=evidence)
+        self.assertEqual(self.run_native(manifest)[self.ids[0]]["native_evidence"], [evidence])
+        manifest["cases"]["USAGE-11"]["tests"][0]["test"] = self.name.split("::")[-1]
+        with self.assertRaisesRegex(ProbeError, "requires native test"):
+            self.run_native(manifest)
+        with self.assertRaisesRegex(ProbeError, "omitted required assertion evidence"):
+            self.run_native(self.manifest(missing=True))
+        for field, value in evidence.items():
+            mutations = [{}] if isinstance(value, dict) else [not value if type(value) is bool else value + 1]
+            if isinstance(value, dict):
+                for key, original in value.items():
+                    mutations.append({k: v for k, v in value.items() if k != key})
+                    mutations.append({**value, key: not original if type(original) is bool else original + 1})
+            for replacement in mutations + [None]:
+                with self.subTest(field=field, replacement=replacement), self.assertRaises(ProbeError) as error:
+                    evaluate_native_assertion(self.case, self.ids[0], {**evidence, field: replacement})
+                self.assertEqual(error.exception.verdict, "FAIL")
 
     def test_native_child_stack_uses_a_default_and_preserves_the_callers_setting(self):
         for inherited, expected in ((None, "4194304"), ("8388608", "8388608")):
@@ -1482,6 +1544,36 @@ class RegistrationTests(unittest.TestCase):
             self.assertEqual(result["exit_code"], 0, result)
             self.assertEqual(len(json.loads(result["stdout"])["cases"]), 25)
             self.assertFalse(destination.exists())
+
+    def test_observations_cannot_change_quota_authority_even_with_a_pass_marker(self):
+        fixtures = [{"protocol": protocol, "primary_baseline": primary, "companion_size": size}
+                    for protocol in range(3)
+                    for primary, size in ((True, 0), (True, 1_000_000), (False, 1_000_000))]
+        cases = [
+            ("USAGE-08-A02", {"primary_buckets": 0, "legacy_bucket_sizes": 0, "quota_baseline_buckets": 0,
+                              "companion_buckets": 1, "partial": True},
+             [{"primary_buckets": 1}, {"legacy_bucket_sizes": 1}, {"quota_baseline_buckets": 1},
+              {"quota_baseline_buckets": False}, {"companion_buckets": 0}, {"partial": False}]),
+            ("USAGE-18-A03", {"admin_and_quota_byte_samples": [[250, 100], [250, 100]],
+                              "rejected_projected_writes": 2, "quota_memory_entries": 0,
+                              "persisted_canonical_unchanged": True},
+             [{"admin_and_quota_byte_samples": [[250, 100], [250, 250]]}, {"quota_memory_entries": 1},
+              {"rejected_projected_writes": 1}, {"persisted_canonical_unchanged": False}]),
+            ("USAGE-19-A02", {"validated_companion_fixtures": list(reversed(fixtures)), "legacy_primary_bytes": 1000,
+                              "durable_limit_bytes": 4096, "companion_only_legacy_admission": "UsageUnavailable"},
+             [{"validated_companion_fixtures": fixtures[:-1] + [fixtures[0]]},
+              {"validated_companion_fixtures": [dict(fixtures[0], protocol=False)] + fixtures[1:]},
+              {"legacy_primary_bytes": 0}, {"durable_limit_bytes": 1_000_000},
+              {"companion_only_legacy_admission": "Allowed"}]),
+        ]
+        for identifier, good, mutations in cases:
+            case, = select_cases(identifier.rsplit("-", 1)[0])
+            evaluate_native_assertion(case, identifier, good)
+            for bad in [dict(good, **mutation) for mutation in mutations] + [{"result": "PASS"}]:
+                with self.subTest(identifier=identifier, evidence=bad):
+                    with self.assertRaisesRegex(ProbeError, "quota isolation") as failure:
+                        evaluate_native_assertion(case, identifier, bad)
+                    self.assertEqual(failure.exception.verdict, "FAIL")
 
     def test_usage_24_contract_oracle_and_native_command_binding(self):
         case, = select_cases("USAGE-24")

@@ -90,6 +90,7 @@ Usage:
 Options:
   --rustfs-bin <path>       Path to rustfs binary to start over dmsetup XFS mounts
   --endpoint <url>          Existing RustFS endpoint mounted over --dm-prefix drives
+  --admin-endpoint <url>    Separate management URL for GRAY-103/104 with --endpoint
   --server-pid <pid>        Optional RustFS PID when using --endpoint
   --drives <4..16>          Number of loop+dmsetup block drives (e.g. 4 or 16, default: 4)
   --image-size-mib <mib>    Sparse image size per drive in MiB (default: 512)
@@ -108,6 +109,7 @@ EOF
 
 RUSTFS_BIN="${RUSTFS_BIN:-}"
 ENDPOINT="${RUSTFS_ENDPOINT:-}"
+ADMIN_ENDPOINT="${RUSTFS_ADMIN_ENDPOINT:-}"
 SERVER_PID=""
 DRIVES=4
 IMAGE_SIZE_MIB=512
@@ -127,6 +129,9 @@ while [ "$#" -gt 0 ]; do
     --endpoint)
       [ "$#" -ge 2 ] || die "--endpoint requires a URL"
       ENDPOINT="$2"; shift 2 ;;
+    --admin-endpoint)
+      [ "$#" -ge 2 ] || die "--admin-endpoint requires a URL"
+      ADMIN_ENDPOINT="$2"; shift 2 ;;
     --server-pid)
       [ "$#" -ge 2 ] || die "--server-pid requires a PID"
       SERVER_PID="$2"; shift 2 ;;
@@ -201,6 +206,7 @@ PY_ARGS=(
 
 [ -n "${RUSTFS_BIN}" ] && PY_ARGS+=(--rustfs-bin "${RUSTFS_BIN}")
 [ -n "${ENDPOINT}" ] && PY_ARGS+=(--endpoint "${ENDPOINT}")
+[ -n "${ADMIN_ENDPOINT}" ] && PY_ARGS+=(--admin-endpoint "${ADMIN_ENDPOINT}")
 [ -n "${SERVER_PID}" ] && PY_ARGS+=(--server-pid "${SERVER_PID}")
 [ "${KEEP_TMP}" -eq 1 ] && PY_ARGS+=(--keep-work-dir)
 

@@ -161,7 +161,7 @@ def run_branch(args, topology, nodes, branch, foreign):
         member, disk = (node, target["disk"]), target["disk"]
         physical_format = next(item for item in before[node]["formats"] if item["disk"] == disk)
         fleet.start()
-        original = member_state(fleet.record("original-member-Admin", probe.admin("/rustfs/admin/v3/info", [], b"", method="GET")),
+        original = member_state(fleet.record("original-member-Admin", probe.admin("/rustfs/admin/v5/cluster", [("view", "DETAIL")], b"", method="GET")),
                                 target, len(target["cohort"]))
         fleet.stop()
         replaced = fleet.record("whole-original-root-quarantined", fleet.remote(node, "replace-drive", disk=disk,
@@ -189,7 +189,7 @@ def run_branch(args, topology, nodes, branch, foreign):
             if branch == "foreign-format":
                 require(current.get("sha256") == foreign["sha256"] and current.get("value") == foreign["value"],
                         "candidate overwrote or reidentified a foreign formatted member")
-            samples.append(refusal(fleet.record("exact-unready-member-Admin", probe.admin("/rustfs/admin/v3/info", [], b"", method="GET")),
+            samples.append(refusal(fleet.record("exact-unready-member-Admin", probe.admin("/rustfs/admin/v5/cluster", [("view", "DETAIL")], b"", method="GET")),
                 target, original["endpoint"], foreign if branch == "foreign-format" else None))
             if time.monotonic() >= deadline: break
             time.sleep(5)

@@ -1,6 +1,6 @@
 # RustFS Console E2E Tests (Playwright)
 
-Black-box browser E2E tests against a live RustFS Console instance (port `9001`).
+Black-box browser tests against a live RustFS Console. The default management port is `9001`.
 
 ## Covered flows
 
@@ -9,6 +9,8 @@ Black-box browser E2E tests against a live RustFS Console instance (port `9001`)
 | `CONSOLE-BKT-001` | Create a bucket and upload an object |
 | `CONSOLE-BKT-002` | Reject a bucket name shorter than three characters |
 | `CONSOLE-BKT-003` | Create a bucket with versioning enabled and verify the setting |
+| `CONSOLE-BKT-10810` | Keep a completed estimate across progress resets and exclude it from measured totals |
+| `CONSOLE-BKT-10810-V5` | Exclude unknown usage from measured totals and mark carried measurements as stale |
 | `P0-BKT-001` | Preserve bucket policy input after a failed save |
 | `CONSOLE-IAM-001` | Create an IAM user |
 | `P0-IAM-001` | Keep the user form open and report a policy-binding failure |
@@ -54,15 +56,14 @@ permission checks, and user feedback remain under test.
 
 ## Local usage
 
-Start a disposable local RustFS instance with `docker-compose-simple.yml` from
-the `rustfs/rustfs` checkout:
+For the bundled compatibility suite, start a disposable RustFS 1.1.0 instance with `docker-compose-simple.yml` from the `rustfs/rustfs` checkout.
 
 ```bash
 RUSTFS_ACCESS_KEY=rustfs@test RUSTFS_SECRET_KEY=rustfs@test \
   docker compose -f docker-compose-simple.yml up -d --wait
 ```
 
-Run the Playwright suite:
+Run the compatibility tests from the root of this repository.
 
 ```bash
 cd console-e2e
@@ -72,10 +73,27 @@ CONSOLE_URL=http://127.0.0.1:9001 \
 RUSTFS_ACCESS_KEY=rustfs@test \
 RUSTFS_SECRET_KEY=rustfs@test \
 RUSTFS_KMS_KEY_DIR=/data/.kms \
-  npm test
+  npm test -- --grep-invert BKT-
 ```
 
-The `Console E2E` GitHub Actions workflow runs on pull requests that change
-`console-e2e/**` and on manual dispatch. It checks out `rustfs/rustfs` separately
-to use its Compose file, runs against the local service, and uploads Playwright
-reports and test results even when a test fails.
+## Console E2E in CI
+
+The [workflow](../.github/workflows/console-e2e.yml) runs on Console and scanner usage changes and on manual dispatch. It starts two isolated servers with [the CI Compose override](compose.ci.yml).
+
+- The compatibility suite uses RustFS 1.1.0 and its bundled Console on port 9001.
+- The bucket suite uses the SHA-256 verified [RustFS build](https://github.com/rustfs/rustfs/actions/runs/52561222186) on port 19001. RustFS 1.1.0 returns 501 during Admin V5 discovery. The current Console export uses the same S3 and STS endpoint as the server's embedded UI. Login and permission checks stay live.
+
+For [#10810](https://github.com/rustfs/rustfs/issues/10810), the bundled Console on the bucket server renders four AccountInfo snapshots covering partial progress, a completed estimate, a scan reset and carried usage. The current Console uses V5 bucket summaries, which expose measurements only. Its separate test checks unknown and stale measurements. Node also compares the current display helper to the pre-fix revision and checks that a reset-only regression is detected.
+
+To run the bucket tests locally, use a V5 server with the matching bundled Console. Set `CONSOLE_SOURCE` to a checkout of `rustfs/console`. With the CI ports and the credentials above, run these commands from `console-e2e` with Node 22 and the Console's pnpm version.
+
+```bash
+(cd "$CONSOLE_SOURCE" && pnpm ci && \
+  NEXT_PUBLIC_S3_ENDPOINT=http://127.0.0.1:19000 \
+  NEXT_PUBLIC_STS_ENDPOINT=http://127.0.0.1:19000 pnpm build)
+BUCKET_CONSOLE_URL=http://127.0.0.1:19001 \
+BUCKET_CONSOLE_DIST="$CONSOLE_SOURCE/out/rustfs/console" \
+RUSTFS_CONSOLE_10810=1 npm test -- tests/specs/bucket
+```
+
+`BUCKET_CONSOLE_URL` defaults to `CONSOLE_URL`. Without `BUCKET_CONSOLE_DIST`, all bucket tests use the bundled UI. Set `RUSTFS_CONSOLE_10810=1` to include both usage tests.

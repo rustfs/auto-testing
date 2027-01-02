@@ -579,15 +579,21 @@ class QuotaRecoveryTests(unittest.TestCase):
         binding = {"endpoints": {"node1": "http://owned"}}
         def admin(path, query, body, method):
             events.append((method, path, query))
-            if method == "PUT": return {"httpStatus": 200, "response": {"bucket": "owned", "quota": 100, "quota_type": "HARD"}}
-            return {"httpStatus": 200, "response": {"quota": 100, "size": 100, "quotatype": "hard"}}
+            value = {"name": "buckets/owned/quota", "etag": '"' + "a" * 64 + '"',
+                     "mode": "HARD", "limitBytes": str(256 * 1024**2)}
+            if method == "PATCH":
+                self.assertEqual(json.loads(body)["limitBytes"], value["limitBytes"])
+                self.assertEqual(query[0], ("updateMask", "limitBytes"))
+                value["reloadState"] = "COMPLETE"
+            return {"httpStatus": 200, "response": value}
         probe = types.SimpleNamespace(binding=binding, admin=admin)
         fleet = types.SimpleNamespace(nodes=["node"], remote=lambda *args: {"pid": 0},
             start=lambda: events.append("start"), record=lambda label, value: value)
         with patch("scripts.validation_heal.capacity.Probe", return_value=probe):
-            result = release_quota(probe, fleet, "owned", 100)
+            result = release_quota(probe, fleet, "owned", 256 * 1024**2)
         self.assertEqual(events[0], "start")
-        self.assertEqual(events[-1], ("GET", "/rustfs/admin/v3/get-bucket-quota", [("bucket", "owned")]))
+        self.assertEqual([event[0] for event in events[1:]], ["GET", "PATCH", "GET"])
+        self.assertEqual(events[-1], ("GET", "/rustfs/admin/v5/buckets/owned/quota", []))
         self.assertFalse(result["authoritativeUsageClaimed"])
 
 

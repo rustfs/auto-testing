@@ -42,14 +42,18 @@ aws_run() {
 
 admin_api() {
   local path="$2" count
+  if [[ "$1" != GET || "${3:-}" != "view=DETAIL" || -n "${4:-}" ]]; then
+    printf 'expected a V5 detail read for %s\n' "${path}" >&2
+    return 1
+  fi
   printf '200' > "${ADMIN_API_CODE_FILE}"
   count="$(wc -l < "${MOCK_OBJECTS_FILE}" | tr -d ' ')"
   case "${path}" in
-    /rustfs/admin/v3/scanner/status)
+    /rustfs/admin/v5/scanner)
       jq -nc --argjson now "$(date -u +%s)" \
         '{enabled:true,freshness:{state:"fresh",last_cycle_end_unix_secs:$now},metrics:{last_cycle_result:"success",leader_lock_held_by_this_process:true},cycle_schedule:{execution_role:"leader"}}'
       ;;
-    /rustfs/admin/v3/datausageinfo)
+    /rustfs/admin/v5/dataUsage)
       if [ "${count}" -eq 0 ]; then
         printf '{"scanner_cycle":0,"usage_snapshot_complete":true,"buckets_usage":{}}\n'
       else

@@ -7,16 +7,16 @@ import time
 try:
     from . import journal_fault as journal
     from .healthy import BASE_OPTIONS
-    from .heal_probe import canonical, require
+    from .heal_probe import admitted_journal_task, canonical, require
     from .fleet_node import PROCESS_FIELDS
 except ImportError:
     import journal_fault as journal
     from healthy import BASE_OPTIONS
-    from heal_probe import canonical, require
+    from heal_probe import admitted_journal_task, canonical, require
     from fleet_node import PROCESS_FIELDS
 
 
-PATH = "/rustfs/admin/v3/heal/"
+PATH = "heal/"
 OPTIONS = {**BASE_OPTIONS, "recursive": True}
 REFERENCE = {"candidateCommit": "072b57b37559fbe626aeda8abf61617fdcbdd926", "sourceFiles": {
     "rustfs/src/admin/handlers/heal.rs": "7e4007c29a8329ced8e48b88111400e79cffd845bd6ddc6243b79f3cd48e8199",
@@ -153,7 +153,7 @@ def admit(probe, fleet, active):
     result = fleet.record("Admin-erasure-set-admission", probe.admin(PATH, [], json.dumps(OPTIONS).encode()))
     require(result.get("httpStatus") == 200 and isinstance(result.get("response"), dict),
             "Admin erasure-set admission failed")
-    token = journal.task_id(result["response"].get("clientToken"))
+    token = journal.task_id(admitted_journal_task(fleet, result))
     active.append((PATH, token))
     return token
 

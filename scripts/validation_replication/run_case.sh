@@ -102,6 +102,8 @@ run_validation() {
   python3 -B "${ROOT}/scripts/validation_replication/replication_behavior.py" \
     --module "${module}" --case "${case_id}" --cleanup-on-failure \
     --endpoint-a "${API_ENDPOINT}" --endpoint-b "${SITE2_ENDPOINT}" \
+    --admin-endpoint-a "${RUSTFS_REPLICATION_ADMIN_ENDPOINT_A:-http://rustfs-node1:9001}" \
+    --admin-endpoint-b "${RUSTFS_REPLICATION_ADMIN_ENDPOINT_B:-http://rustfs-node1:19001}" \
     --access-key "${ACCESS_KEY}" --secret-key "${SECRET_KEY}" \
     --run-id "${case_id}-$(date +%s)-$$" --evidence-dir "${harness}" \
     --rc-bin "$(command -v rc)" \

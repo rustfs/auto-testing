@@ -23,20 +23,22 @@ cleanup() {
 trap cleanup EXIT
 
 # Credentials only exist inside this disposable localhost fixture.
-container=$(docker run --detach --publish 127.0.0.1::9000 \
+container=$(docker run --detach --publish 127.0.0.1::9000 -p 127.0.0.1::9001 \
   --env RUSTFS_ACCESS_KEY=listingbudget \
   --env RUSTFS_SECRET_KEY=listingbudget-local-fixture \
   --env RUSTFS_CONSOLE_ENABLE=false \
+    -e RUSTFS_CONSOLE_ADDRESS=0.0.0.0:9001 -e RUSTFS_ADMIN_LEGACY_ON_S3=false \
   --env RUSTFS_OBJECT_MAX_CONCURRENT_DISK_READS=1 \
   "$image")
 endpoint="http://$(docker port "$container" 9000/tcp)"
+management="http://$(docker port "$container" 9001/tcp)/rustfs/admin/v5"
 curl_options=(--noproxy '*' --fail --silent --show-error)
 auth_options=(--aws-sigv4 aws:amz:us-east-1:s3 --user listingbudget:listingbudget-local-fixture)
 s3() {
   curl "${curl_options[@]}" "${auth_options[@]}" --max-time 10 "$@"
 }
 snapshot() {
-  s3 "$endpoint/rustfs/admin/v4/cluster/snapshot"
+  s3 "$management/clusterSnapshot?view=DETAIL"
 }
 get_state() {
   jq -e --arg state "$1" \

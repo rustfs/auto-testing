@@ -330,7 +330,7 @@ def validate_negative_task(current, bucket, expected, target):
 
 
 def negative_heal(probe, fleet, bucket, expected, target, active):
-    path = '/rustfs/admin/v3/heal/' + quote(bucket, safe='') + '/' + quote(target['key'], safe='/')
+    path = 'heal/' + quote(bucket, safe='') + '/' + quote(target['key'], safe='/')
     admission = fleet.record('partition-Heal-admission', probe.admin(path, [], json.dumps({**BASE_OPTIONS, 'recursive': True}).encode()))
     if admission.get('httpStatus') != 200:
         # No retry: require an actual structured storage/lock refusal. An
@@ -341,14 +341,14 @@ def negative_heal(probe, fleet, bucket, expected, target, active):
             body = {item.tag.rsplit('}', 1)[-1]: item.text for item in ET.fromstring(body).iter()}
         require(admission.get('httpStatus') in {500, 503} and isinstance(body, dict)
                 and (body.get('Code') or body.get('code')) in {'InternalError', 'XMinioWriteQuorum', 'XMinioLockTimeout', 'ServiceUnavailable'}
-                and not body.get('clientToken'), 'partition Heal admission did not return a structured safe refusal')
+                and not body.get('jobId'), 'partition Heal admission did not return a structured safe refusal')
         return {'admissionRefused': True, 'repairClaimed': False, 'requestRetried': False}
-    token = admission.get('response', {}).get('clientToken')
+    token = admission.get('response', {}).get('jobId')
     require(isinstance(token, str) and token, 'partition Heal admitted without an actual token')
     active.append((probe.endpoint_name, path, token))
     deadline = time.monotonic() + 330
     while True:
-        response = fleet.record('partition-Heal-status', probe.admin(path, [('clientToken', token)], b''))
+        response = fleet.record('partition-Heal-status', probe.admin(path, [('jobId', token)], b''))
         require(response.get('httpStatus') == 200 and isinstance(response.get('response'), dict),
                 'partition task status disappeared or has an unknown response')
         current = response['response']
@@ -357,7 +357,7 @@ def negative_heal(probe, fleet, bucket, expected, target, active):
         require(time.monotonic() < deadline, 'partition task exceeded its frozen unresolved-task deadline')
         time.sleep(0.2)
     proof = validate_negative_task(current, bucket, expected, target)
-    repeated = fleet.record('partition-terminal-repeat', probe.admin(path, [('clientToken', token)], b''))
+    repeated = fleet.record('partition-terminal-repeat', probe.admin(path, [('jobId', token)], b''))
     require(repeated.get('httpStatus') == 200 and canonical(repeated.get('response', {}).get('outcome')) == canonical(current['outcome']),
             'negative partition responsibility changed at its original token')
     active.remove((probe.endpoint_name, path, token))
@@ -601,7 +601,7 @@ def run_branch(args, nodes, branch):
             result.setdefault('DB-partition-controls', {})[endpoint] = partition_db(
                 local_probe, fleet, db_bucket, db_representatives, side, plan, contract)
             result.setdefault('partitionTasks', {})[endpoint] = negative_heal(local_probe, fleet, bucket, key_versions, target, active)
-            status = fleet.record('partition-raw-background', local_probe.admin('/rustfs/admin/v3/background-heal/status', [], b''))
+            status = fleet.record('partition-raw-background', local_probe.admin('/rustfs/admin/v5/healSummary', [('view', 'DETAIL')], b'', method='GET'))
             require(status.get('httpStatus') == 200 and isinstance(status.get('response'), dict), 'partition background status unavailable')
             result.setdefault('coverage', {})[endpoint] = validate_partial(status['response'], len(side['members']))
         result['networkAfter'] = witness('all-directed-peer-probes-after')
@@ -681,7 +681,7 @@ def run_branch(args, nodes, branch):
         active.extend(('node1', path, token) for path, token in recovery_active)
         for endpoint, path, token in active:
             try:
-                fleet.record('stop-original-partition-task', Probe(binding, endpoint).admin(path, [('clientToken', token), ('forceStop', 'true')], b''))
+                fleet.record('stop-original-partition-task', Probe(binding, endpoint).admin(path, [('jobId', token), ('cancel', 'true')], b''))
             except Exception as exc:
                 fleet.record('stop-partition-task-error', {'error': str(exc)})
         if dl is not None and not dl.safe_to_cleanup:

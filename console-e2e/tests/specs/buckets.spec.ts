@@ -1,7 +1,7 @@
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { test, expect } from "../fixtures";
+import { bucketTest as test, expect } from "../fixtures";
 import { BucketsPage } from "../pages/buckets-page";
 import { BucketSettingsPage } from "../pages/bucket-settings-page";
 import { createTestData } from "../test-data";
@@ -22,18 +22,16 @@ test.describe("Bucket management", { tag: ["@console", "@environment:local"] }, 
       await expect(uploadButton).toBeVisible();
       await uploadButton.click();
 
-      await consolePage.locator('input[type="file"]').first().setInputFiles(tmpFile);
-      const uploadDialog = consolePage.getByRole("dialog");
-      if (await uploadDialog.isVisible()) {
-        const startButton = uploadDialog.getByRole("button", { name: /upload|start|confirm|submit/i }).last();
-        if (await startButton.isVisible()) {
-          await startButton.click();
-        }
-      }
+      const uploadDialog = consolePage.getByRole("dialog", { name: "Upload File" });
+      await uploadDialog.locator('input[name="upload-files"]').setInputFiles(tmpFile);
+      await uploadDialog.getByRole("button", { name: "Start Upload" }).click();
 
-      await expect(consolePage.getByText(objectFileName, { exact: false }).first()).toBeVisible({
-        timeout: 30_000,
-      });
+      // A queued file can appear before the server accepts it.
+      const tasks = consolePage.getByRole("dialog", { name: "Task Management" });
+      await expect(tasks).toContainText(objectFileName);
+      await expect(tasks).toContainText(/Upload\s*·\s*Success/, { timeout: 30_000 });
+      await bucketsPage.openBucket(bucketName);
+      await expect(consolePage.getByRole("row").filter({ hasText: objectFileName })).toBeVisible();
     } finally {
       fs.rmSync(tmpFile, { force: true });
     }
@@ -61,7 +59,7 @@ test.describe("Bucket management", { tag: ["@console", "@environment:local"] }, 
     await bucketsPage.open();
     await bucketsPage.createBucket(bucketName, true);
 
-    await bucketSettingsPage.open(bucketName);
+    await bucketSettingsPage.openFromBucketList(bucketName);
     await expect(bucketSettingsPage.versioningSwitch).toHaveAttribute("aria-checked", "true");
   });
 
@@ -84,38 +82,41 @@ test.describe("Bucket management", { tag: ["@console", "@environment:local"] }, 
       null,
       2,
     );
-    let policySaveCount = 0;
-
-    await consolePage.route("**/*", async (route) => {
-      const request = route.request();
-      const url = request.url();
-      if (
-        request.method() === "PUT" &&
-        url.includes(`/${bucketName}`) &&
-        /[?&]policy(?:=|&|$)/.test(url)
-      ) {
-        policySaveCount += 1;
-        await route.fulfill({
-          status: 500,
-          contentType: "application/xml",
-          body: "<Error><Message>forced policy save failure</Message></Error>",
-        });
-        return;
-      }
-      await route.fallback();
-    });
-
     await bucketsPage.open();
     await bucketsPage.createBucket(bucketName);
-    await bucketSettingsPage.open(bucketName);
+    await bucketSettingsPage.openFromBucketList(bucketName);
     const dialog = await bucketSettingsPage.openCustomPolicyEditor();
     const policyInput = dialog.locator("textarea");
     await policyInput.fill(policyText);
-    await dialog.getByRole("button", { name: /save policy/i }).click();
 
-    await expect.poll(() => policySaveCount).toBe(1);
+    // Intercept only this bucket's policy after the editor has loaded.
+    let saves = 0;
+    await consolePage.route(
+      (url) =>
+        url.pathname === `/rustfs/admin/v5/buckets/${bucketName}/settings` && url.searchParams.get("updateMask") === "policy",
+      async (route) => {
+        const request = route.request();
+        if (request.method() !== "PATCH") return route.fallback();
+        expect(request.postDataJSON()).toMatchObject({
+          name: `buckets/${bucketName}/settings`,
+          etag: expect.stringMatching(/\S/),
+          policy: JSON.parse(policyText),
+        });
+        expect(request.postData()).toContain(policyText);
+        saves++;
+        await route.fulfill({
+          status: 500,
+          json: { error: { code: 500, status: "INTERNAL", message: "forced policy save failure" } },
+        });
+      },
+    );
+    const save = dialog.getByRole("button", { name: /save policy/i });
+    await save.click();
+
+    await expect(dialog.getByRole("alert")).toHaveText("Unable to load this setting. Refresh before making changes.");
+    expect(saves).toBe(1);
+    await expect(save).toBeDisabled();
     await expect(dialog).toBeVisible();
     await expect(policyInput).toHaveValue(policyText);
-    await expect(consolePage.locator("body")).toContainText(/forced policy save failure|edit failed|failed/i);
   });
 });

@@ -20,6 +20,7 @@ pub struct SpawnedLocalCluster {
 
 struct LocalNodeSlot {
     address: String,
+    management_address: String,
     node_dir: PathBuf,
     log_path: PathBuf,
     child: Option<Child>,
@@ -51,9 +52,14 @@ impl SpawnedLocalCluster {
         let mut nodes = Vec::with_capacity(node_count);
         let mut all_volume_urls = Vec::with_capacity(node_count * drives_per_node);
 
+        // Keep ports reserved until every node has two distinct listeners.
+        let mut reservations = Vec::new();
         for n in 0..node_count {
-            let port = pick_unused_port()?;
-            let address = format!("127.0.0.1:{port}");
+            let data = TcpListener::bind("127.0.0.1:0")?;
+            let management = TcpListener::bind("127.0.0.1:0")?;
+            let address = data.local_addr()?.to_string();
+            let management_address = management.local_addr()?.to_string();
+            reservations.extend([data, management]);
             let node_dir = temp_dir.path().join(format!("node{n}"));
             std::fs::create_dir_all(&node_dir)?;
             for d in 0..drives_per_node {
@@ -69,6 +75,7 @@ impl SpawnedLocalCluster {
             let log_path = log_dir.join(format!("rustfs-node{n}.log"));
             nodes.push(LocalNodeSlot {
                 address,
+                management_address,
                 node_dir,
                 log_path,
                 child: None,
@@ -76,6 +83,7 @@ impl SpawnedLocalCluster {
         }
 
         let volumes_arg = all_volume_urls.join(" ");
+        drop(reservations);
         let mut cluster = Self {
             _temp_dir: temp_dir,
             binary_path: binary_path.to_path_buf(),
@@ -102,6 +110,13 @@ impl SpawnedLocalCluster {
         self.nodes
             .iter()
             .map(|n| format!("http://{}", n.address))
+            .collect()
+    }
+
+    pub fn management_endpoints(&self) -> Vec<String> {
+        self.nodes
+            .iter()
+            .map(|n| format!("http://{}", n.management_address))
             .collect()
     }
 
@@ -169,7 +184,8 @@ impl SpawnedLocalCluster {
             cmd.env(k, v);
         }
 
-        cmd.current_dir(&slot.node_dir)
+        cmd.env("RUSTFS_CONSOLE_ADDRESS", &slot.management_address)
+            .current_dir(&slot.node_dir)
             .stdout(Stdio::from(stdout_file))
             .stderr(Stdio::from(stderr_file));
 
@@ -339,6 +355,7 @@ RUSTFS_ADDRESS="0.0.0.0:9000" \
 RUSTFS_ACCESS_KEY="{access_key}" \
 RUSTFS_SECRET_KEY="{secret_key}" \
 RUSTFS_RPC_SECRET="rustfs-stress-internode-rpc-secret-2026" \
+RUSTFS_CONSOLE_ADDRESS="0.0.0.0:9001" \
 RUSTFS_CONSOLE_ENABLE="false" \
 nohup /usr/local/bin/rustfs >/var/log/rustfs-stress.log 2>&1 &
 "#,
@@ -379,11 +396,6 @@ impl Drop for OrbstackIsolatedCluster {
             }
         }
     }
-}
-
-fn pick_unused_port() -> Result<u16> {
-    let listener = TcpListener::bind("127.0.0.1:0")?;
-    Ok(listener.local_addr()?.port())
 }
 
 #[cfg(test)]

@@ -7,6 +7,8 @@ import copy
 from dataclasses import replace
 import hashlib
 import json
+import uuid
+from urllib.parse import parse_qs
 from pathlib import Path
 import subprocess
 import sys
@@ -373,7 +375,11 @@ class TopologyAndLeaseTests(unittest.TestCase):
                             raise ProbeError("lost remove response")
                         return {}
 
-                    driver._admin_request = admin
+                    api = driver._site_api(source)
+                    api.info = lambda site: snapshots[0 if site.client is source else 1]
+                    api.add = lambda: admin(source, "POST", "sites/add")
+                    api.remove = lambda: admin(source, "POST", "sites/remove")
+                    driver._site_api = lambda _: api
                     with self.assertRaises(ProbeError):
                         driver._configure_site_replication(source)
                     errors = driver._teardown_control_plane(source)
@@ -531,7 +537,7 @@ class TopologyAndLeaseTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             driver = LiveAllInOneDriver(build_topology(run_prefix="metrics"), Evidence(Path(tmp)))
             def admin(_client, _method, path, endpoint_index=0):
-                if path.endswith("datausageinfo"):
+                if path.endswith("dataUsage?view=DETAIL"):
                     return {"scanner_epoch": 9, "scanner_cycle": 12}
                 row = dict(source="heal", checked=endpoint_index, queued=1, executed=int(endpoint_index == 3),
                            failed=0, skipped=0, missed=0)
@@ -567,7 +573,7 @@ class TopologyAndLeaseTests(unittest.TestCase):
             samples = Mock(side_effect=[observed, {**observed, "usage_snapshot_authoritative_baseline": root}])
 
             def admin(_client, _method, path, endpoint_index=0):
-                if path.endswith("datausageinfo"):
+                if path.endswith("dataUsage?view=DETAIL"):
                     return samples()
                 return {"metrics": {"leader_lock_held_by_this_process": endpoint_index == 1}}
 
@@ -684,13 +690,21 @@ class TopologyAndLeaseTests(unittest.TestCase):
                 buckets.clear()
                 return []
             driver._cleanup_buckets = cleanup
-            driver._admin_request = lambda _client, method, path, **_kw: calls.append((method, path))
+            def control(_client, method, path, **kwargs):
+                calls.append((method, path))
+                if method == "GET":
+                    return {"tiers": [{"name": "WARM_FIXTURE", "etag": "tier-rev"}]}
+                query = parse_qs(kwargs["query"])
+                self.assertEqual(query["etag"], ["tier-rev"])
+                return {"name": "operations/tier-change-" + query["requestId"][0], "done": True,
+                        "response": {}, "metadata": {"state": "SUCCEEDED"}}
+            driver._admin_request = control
             driver._scan_orphan_files_on_nodes = lambda _prefix: []
             lease = Mock(entered=False)
             lease.finish.return_value = {"state": "clean"}
             self.assertEqual(driver._finish_case("a", "b", "tier", lease, 0)["status"], "PASS")
             self.assertEqual(calls, [("a", ["dst", "src"]), ("b", ["dst", "src"]),
-                                     ("DELETE", "/rustfs/admin/v3/tier/WARM_FIXTURE"), ("tier", ["warm-bucket"])])
+                                     ("GET", "/rustfs/admin/v5/tiers"), ("DELETE", "/rustfs/admin/v5/tiers/WARM_FIXTURE"), ("tier", ["warm-bucket"])])
 
     def test_operator_scanner_lease_uses_the_same_four_node_quarantine(self):
         run_id = "d7c1b640-bbb8-4c67-9759-4e9bb7641caa"
@@ -730,11 +744,17 @@ class TopologyAndLeaseTests(unittest.TestCase):
                 with self.subTest(response=response):
                     driver._configured_remote_targets = [("source", arn)]
                     client = Mock()
-                    client.admin_request.side_effect = [ProbeError("already removed"), response]
+                    def page(items):
+                        if not isinstance(items, list):
+                            return items
+                        return {"replicationTargets": [
+                            dict(row, name=f"buckets/source/replicationTargets/{row.get('arn')}", etag="rev") for row in items
+                        ]}
+                    client.admin_request.side_effect = [page([{"arn": arn}]), ProbeError("already removed"), page(response)]
                     errors = driver._teardown_control_plane(client)
                     self.assertEqual(not errors, clean)
                     self.assertEqual(driver._configured_remote_targets, [] if clean else [("source", arn)])
-                    self.assertEqual(client.admin_request.call_args.args[1], "/rustfs/admin/v3/list-remote-targets")
+                    self.assertEqual(client.admin_request.call_args.args[1], "/rustfs/admin/v5/buckets/source/replicationTargets")
 
     def test_midcase_failure_records_cleanup_and_releases_the_lease(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -1537,49 +1557,73 @@ class EndToEndReceiptGateTests(unittest.TestCase):
                 self, method: str, path: str, *, query: str = "", payload: object = None, **_kw: object
             ) -> object:
                 self.cluster.admin_ops.append((method, path))
-                if method == "PUT" and path == "/rustfs/admin/v3/tier" and isinstance(payload, dict):
-                    r_cfg = payload["rustfs"]
-                    self.cluster.tier_name = r_cfg["name"]
-                    self.cluster.tier_bucket = r_cfg["bucket"]
-                    return {"status": "ok"}
-                if method == "DELETE" and path.startswith("/rustfs/admin/v3/tier/"):
+                api = "/rustfs/admin/v5/"
+                resource = path.removeprefix(api)
+                params = parse_qs(query)
+                if resource == "tiers":
+                    if method == "POST":
+                        self.cluster.tier_name = params["tierId"][0]
+                        self.cluster.tier_bucket = payload["source"]["bucket"]
+                    row = {"name": self.cluster.tier_name, "etag": "tier-revision"}
+                    return dict(row, name="tiers/" + row["name"], state="ACTIVE") if method == "POST" else {"tiers": [row]}
+                if method == "DELETE" and resource.startswith("tiers/"):
                     self.cluster.tier_name = None
-                    return {"status": "ok"}
-                if method == "PUT" and path == "/rustfs/admin/v3/set-remote-target" and isinstance(payload, dict):
-                    src_bkt = query.split("bucket=")[-1]
-                    dst_bkt = payload["targetbucket"]
-                    self.cluster.bucket_repl_map[src_bkt] = dst_bkt
-                    return f"arn:rustfs:replication::{src_bkt}:{dst_bkt}"
-                if method == "DELETE" and path == "/rustfs/admin/v3/remove-remote-target":
-                    self.cluster.bucket_repl_map.clear()
-                    return {}
-                if method == "PUT" and path == "/rustfs/admin/v3/site-replication/add":
-                    self.cluster.site_repl_enabled = True
-                    return {"success": True}
-                if method == "PUT" and path == "/rustfs/admin/v3/site-replication/remove":
-                    self.cluster.site_repl_enabled = False
-                    return {"status": "ok"}
-                if method == "GET" and path == "/rustfs/admin/v3/site-replication/info":
-                    if not self.cluster.site_repl_enabled:
-                        return {"enabled": False}
-                    return {
-                        "enabled": True, "serviceAccountAccessKey": "case-service",
-                        "sites": [
-                            {"endpoint": site.endpoints[0], "deploymentID": site.role, "sync": "enable"}
-                            for site in (topo.site_a, topo.site_b)
-                        ],
-                    }
-                if method == "GET" and path == "/rustfs/admin/v3/site-replication/status":
-                    return {"enabled": True, "Metrics": {"failedCount": 0}}
+                    return {"name": "operations/tier-change-" + params["requestId"][0],
+                            "metadata": {"state": "SUCCEEDED"}, "done": True, "response": {}}
+                if resource.startswith("buckets/") and "/replicationTargets" in resource:
+                    src_bkt = resource.split("/")[1]
+                    if method == "DELETE":
+                        self.cluster.bucket_repl_map.pop(src_bkt, None)
+                        return {}
+                    if method == "POST":
+                        self.cluster.bucket_repl_map[src_bkt] = payload["source"]["bucket"]
+                    if src_bkt not in self.cluster.bucket_repl_map:
+                        return {"replicationTargets": []}
+                    arn = f"arn:rustfs:replication::{src_bkt}:{self.cluster.bucket_repl_map[src_bkt]}"
+                    row = {"name": f"{resource}/{arn}", "arn": arn, "etag": "target-rev"}
+                    return row if method == "POST" else {"replicationTargets": [row]}
+
+                def deployment(endpoint):
+                    return str(uuid.uuid5(uuid.NAMESPACE_URL, endpoint))
+
+                if resource == "cluster":
+                    return {"deploymentId": deployment(self.endpoint)}
+                if resource == "siteReplication/adminEndpoint":
+                    if method == "GET":
+                        return {"error": {"code": 404, "details": [{"reason": "SITE_ADMIN_ENDPOINT_NOT_FOUND"}]}}
+                    return {"deploymentId": payload["expectedDeploymentId"], "revision": 1}
+                if resource in ("siteReplication:addSites", "siteReplication:removeSites"):
+                    preview = payload.get("validateOnly")
+                    if not preview:
+                        self.cluster.site_repl_enabled = resource.endswith(":addSites")
+                    prefix = "add-replication-sites-" if resource.endswith(":addSites") else "remove-replication-sites-"
+                    return {"name": "operations/" + ("validate-" if preview else "") + prefix + payload["requestId"],
+                            "done": True, "metadata": {"state": "SUCCEEDED"},
+                            "response": {"removalProtocol": "DURABLE_ALL_PEERS_V2", "etag": "rev", "planId": "plan"}}
+                sites = (topo.site_a, topo.site_b)
+                if resource == "siteReplication":
+                    return {"name": resource, "enabled": self.cluster.site_repl_enabled, "etag": "rev",
+                            "healthStatus": {"state": "HEALTHY" if self.cluster.site_repl_enabled else "NOT_CONFIGURED"},
+                            "operationSummary": {"pendingRetries": "0", "failedRetries": "0",
+                                                  "serviceAccountFingerprint": "case-service" if self.cluster.site_repl_enabled else None},
+                            "sites": [{"s3Endpoint": site.endpoints[0], "adminEndpoint": site.admin_endpoints[0],
+                                       "name": "replicationSites/" + deployment(site.endpoints[0]), "etag": "rev",
+                                       "displayName": site.role, "state": "ENABLED", "options": {"replicateIlmExpiry": False}}
+                                      for site in sites] if self.cluster.site_repl_enabled else []}
+                if resource == "siteReplication/status":
+                    return {"name": resource, "state": "HEALTHY",
+                            "peers": [{"site": site.role, "state": "REACHABLE", "queue": {"pendingCount": "0", "failedCount": "0"}}
+                                      for site in sites],
+                            "inventoryMaxima": dict.fromkeys(("buckets", "users", "groups", "policies", "ilmExpiryRules"), "0")}
                 response = self.admin(path)
-                if path.endswith("/scanner/status") and self.cluster.current_case == "scanner.all-in-one.restart-and-recovery":
+                if path.endswith("/scanner?view=DETAIL") and self.cluster.current_case == "scanner.all-in-one.restart-and-recovery":
                     response["metrics"] = {"leader_lock_held_by_this_process": _kw.get("endpoint_index", 0) == 3,
                                            "current_cycle_active": True, "current_cycle": self.cycle}
                 return response
 
             def admin(self, path: str, **_kwargs: object) -> dict:
                 self.admin_calls += 1
-                if path.endswith("/scanner/status"):
+                if path.endswith("/scanner?view=DETAIL"):
                     if self.admin_calls == 1:
                         st = _make_scanner_status(base=0, checked=5, queued=1, executed=1)
                         st.update({"leader_epoch": self.epoch, "scanner_cycle": self.cycle})
@@ -1759,11 +1803,12 @@ class EndToEndReceiptGateTests(unittest.TestCase):
                 obs = driver.run_case(case_id)
                 self.assertEqual(lease_outcomes, ["success"], "lease.finish must be called once with success")
                 self.assertGreaterEqual(cluster.wide_max_keys_seen, 65)
-                self.assertIn(("PUT", "/rustfs/admin/v3/tier"), cluster.admin_ops)
-                self.assertIn(("PUT", "/rustfs/admin/v3/set-remote-target"), cluster.admin_ops)
-                self.assertIn(("PUT", "/rustfs/admin/v3/site-replication/add"), cluster.admin_ops)
-                self.assertLess(cluster.admin_ops.index(("PUT", "/rustfs/admin/v3/site-replication/add")),
-                                cluster.admin_ops.index(("PUT", "/rustfs/admin/v3/set-remote-target")))
+                self.assertIn(("POST", "/rustfs/admin/v5/tiers"), cluster.admin_ops)
+                targets = [item for item in cluster.admin_ops if item[0] == "POST" and item[1].endswith("/replicationTargets")]
+                self.assertTrue(targets)
+                self.assertIn(("POST", "/rustfs/admin/v5/siteReplication:addSites"), cluster.admin_ops)
+                self.assertLess(cluster.admin_ops.index(("POST", "/rustfs/admin/v5/siteReplication:addSites")),
+                                cluster.admin_ops.index(targets[0]))
                 self.assertEqual(obs["cleanup"]["status"], "PASS")
                 self.assertTrue(obs["bitrot_propagated_objects"][0]["transitioned_to_tier"])
                 self.assertTrue(obs["bitrot_propagated_objects"][0]["replicated_to_site_b"])

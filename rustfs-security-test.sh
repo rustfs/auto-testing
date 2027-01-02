@@ -409,6 +409,20 @@ canonical_query() {
 }
 
 admin_api() {
+  local method="$1" resource="$2" query="${3:-}" body="${4:-}"
+  printf '000' > "${ADMIN_API_CODE_FILE}"
+  if [ "${DRY_RUN}" -eq 1 ]; then
+    printf '200' > "${ADMIN_API_CODE_FILE}"
+    return 0
+  fi
+  printf '%s' "${body}" | RUSTFS_V5_S3="${API_ENDPOINT}" RUSTFS_V5_PORT="${RUSTFS_CONSOLE_ADDRESS#:}" \
+    RUSTFS_V5_ENDPOINT="${RUSTFS_ADMIN_ENDPOINT:-}" RUSTFS_V5_TIMEOUT="${API_REQUEST_TIMEOUT}" \
+    RUSTFS_ACCESS_KEY="${ACCESS_KEY}" RUSTFS_SECRET_KEY="${SECRET_KEY}" RUSTFS_REGION="${REGION}" \
+    python3 -B "${SCRIPT_DIR}/scripts/validation_iam_driver.py" "${method}" "${resource}" "${query}" "${ADMIN_API_CODE_FILE}"
+}
+
+# Only the historical signature fixtures call this entry point.
+legacy_admin_api() {
   local method="$1" path="$2" query="${3:-}" body="${4:-}"
   local amz_date date_stamp host_port
   local canonical_headers signed_headers canonical_request string_to_sign
@@ -616,7 +630,7 @@ run_test() {
   fi
   if [ "${id}" = STS-105 ]; then
     started_at="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
-    printf 'STS-105 context: topology=%s started_at=%s method=POST path=/rustfs/admin/v3/revoke-tokens/builtin\n' \
+    printf 'STS-105 context: topology=%s started_at=%s method=POST path=/rustfs/admin/v5/accessKeys:revokeSessions\n' \
       "${CURRENT_TOPOLOGY}" "${started_at}" > "${STS_DIAGNOSTICS_FILE}"
   fi
   printf '\n--- %s %s ---\n' "${id}" "${name}"
@@ -677,11 +691,11 @@ skip_test() {
 
 # ==================== IAM: users / groups / policies ====================
 
-admin_user_add() { admin_api PUT "/rustfs/admin/v3/add-user?accessKey=${1}" "" "{\"secretKey\":\"${2}\",\"status\":\"enabled\"}"; }
-admin_user_remove() { admin_api DELETE "/rustfs/admin/v3/remove-user?accessKey=${1}"; }
-admin_policy_add() { admin_api PUT "/rustfs/admin/v3/add-canned-policy?name=${1}" "" "${2}"; }
-admin_policy_attach() { admin_api POST "/rustfs/admin/v3/idp/builtin/policy/attach" "" "{\"policies\":[\"${2}\"],\"user\":\"${1}\"}"; }
-admin_policy_detach() { admin_api POST "/rustfs/admin/v3/idp/builtin/policy/detach" "" "{\"policies\":[\"${2}\"],\"user\":\"${1}\"}"; }
+admin_user_add() { admin_api POST users "userId=${1}" "$(printf '%s' "${2}" | jq -Rsc '{secretKey:.}')"; }
+admin_user_remove() { admin_api DELETE "users/${1}" "fixturePolicies=${2:-none}"; }
+admin_policy_add() { admin_api POST policies "policyId=${1}" "${2}"; }
+admin_policy_attach() { admin_api POST "policyBindings:attach" "" "{\"policies\":[\"${2}\"],\"user\":\"${1}\"}"; }
+admin_policy_detach() { admin_api POST "policyBindings:detach" "" "{\"policies\":[\"${2}\"],\"user\":\"${1}\"}"; }
 
 # IAM-101 (user CRUD lifecycle) was removed: its core assertion required the
 # user-info response body to echo the access key, which was confirmed
@@ -692,14 +706,14 @@ case_iam_102_user_disable() {
   local user="sec102u" secret="sec102secret" out bucket
   bucket="sec102-location-$(openssl rand -hex 8)"
   new_bucket "${bucket}" || return 1
-  out="$(admin_user_add "${user}" "${secret}")"; assert_admin_ok 200 "add-user"
+  out="$(admin_user_add "${user}" "${secret}")" || return 1; assert_admin_ok 200 "add-user" || return 1
   admin_policy_attach "${user}" readonly >/dev/null; assert_admin_ok 200 "grant read access"
   aws_run_as "${user}" "${secret}" -- s3api get-bucket-location --bucket "${bucket}"; assert_aws_ok "enabled user works"
-  out="$(admin_api PUT "/rustfs/admin/v3/set-user-status?accessKey=${user}&status=disabled")"; assert_admin_ok 200 "disable"
+  out="$(admin_api POST "users/${user}:disable")"; assert_admin_ok 200 "disable"
   aws_run_as "${user}" "${secret}" -- s3api get-bucket-location --bucket "${bucket}"; assert_aws_denied "disabled user denied" InvalidAccessKeyId AccessDenied
-  out="$(admin_api PUT "/rustfs/admin/v3/set-user-status?accessKey=${user}&status=enabled")"; assert_admin_ok 200 "enable"
+  out="$(admin_api POST "users/${user}:enable")"; assert_admin_ok 200 "enable"
   aws_run_as "${user}" "${secret}" -- s3api get-bucket-location --bucket "${bucket}"; assert_aws_ok "re-enabled user works"
-  admin_user_remove "${user}" >/dev/null; assert_admin_ok 200 "cleanup user"
+  admin_user_remove "${user}" readonly >/dev/null; assert_admin_ok 200 "cleanup user"
   aws_run s3api delete-bucket --bucket "${bucket}"; assert_aws_ok "cleanup location bucket"
 }
 
@@ -707,10 +721,10 @@ case_iam_103_delete_invalidates() {
   local user="sec103u" secret="sec103secret" out bucket
   bucket="sec103-location-$(openssl rand -hex 8)"
   new_bucket "${bucket}" || return 1
-  out="$(admin_user_add "${user}" "${secret}")"; assert_admin_ok 200 "add-user"
+  out="$(admin_user_add "${user}" "${secret}")" || return 1; assert_admin_ok 200 "add-user" || return 1
   admin_policy_attach "${user}" readonly >/dev/null; assert_admin_ok 200 "grant read access"
   aws_run_as "${user}" "${secret}" -- s3api get-bucket-location --bucket "${bucket}"; assert_aws_ok "user works before delete"
-  out="$(admin_user_remove "${user}")"; assert_admin_ok 200 "remove-user"
+  out="$(admin_user_remove "${user}" readonly)"; assert_admin_ok 200 "remove-user"
   aws_run_as "${user}" "${secret}" -- s3api get-bucket-location --bucket "${bucket}"; assert_aws_denied "deleted user denied" InvalidAccessKeyId AccessDenied
   aws_run s3api delete-bucket --bucket "${bucket}"; assert_aws_ok "cleanup location bucket"
 }
@@ -721,7 +735,7 @@ case_iam_105_readonly_boundary() {
   local downloaded="${TEST_TMP}/sec105-download"
   local result=0 bucket_created=0
 
-  admin_user_add "${user}" "${secret}" >/dev/null
+  admin_user_add "${user}" "${secret}" >/dev/null || return 1
   assert_admin_ok 200 "add-user" || return 1
   if new_bucket "${bucket}"; then
     bucket_created=1
@@ -755,7 +769,7 @@ case_iam_105_readonly_boundary() {
     aws_run s3api delete-bucket --bucket "${bucket}"
     assert_aws_ok "cleanup readonly bucket" || result=1
   fi
-  admin_user_remove "${user}" >/dev/null
+  admin_user_remove "${user}" readonly >/dev/null
   assert_admin_ok 200 "cleanup readonly user" || result=1
   return "${result}"
 }
@@ -763,13 +777,13 @@ case_iam_105_readonly_boundary() {
 case_iam_106_custom_policy_crud() {
   local policy='{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Action":["s3:GetObject"],"Resource":["arn:aws:s3:::sec106-bucket/*"]}]}'
   local out
-  out="$(admin_policy_add sec106p "${policy}")"; assert_admin_ok 200 "add-canned-policy"
-  out="$(admin_api GET /rustfs/admin/v3/list-canned-policies)"; assert_admin_ok 200 "list-canned-policies"
+  out="$(admin_policy_add sec106p "${policy}")" || return 1; assert_admin_ok 200 "add-canned-policy" || return 1
+  out="$(admin_api GET policies)"; assert_admin_ok 200 "list-canned-policies"
   printf '%s' "${out}" | grep -q sec106p || { echo "list missing policy"; return 1; }
-  out="$(admin_api GET "/rustfs/admin/v3/info-canned-policy?name=sec106p")"; assert_admin_ok 200 "info-canned-policy"
+  out="$(admin_api GET "policies/sec106p")"; assert_admin_ok 200 "info-canned-policy"
   printf '%s' "${out}" | grep -q "s3:GetObject" || { echo "policy body did not round-trip"; return 1; }
-  out="$(admin_api DELETE "/rustfs/admin/v3/remove-canned-policy?name=sec106p")"; assert_admin_ok 200 "remove-canned-policy"
-  out="$(admin_api GET /rustfs/admin/v3/list-canned-policies)"; assert_admin_ok 200 "list after remove"
+  out="$(admin_api DELETE "policies/sec106p")"; assert_admin_ok 200 "remove-canned-policy"
+  out="$(admin_api GET policies)"; assert_admin_ok 200 "list after remove"
   if printf '%s' "${out}" | grep -q sec106p; then echo "policy still listed"; return 1; fi
 }
 
@@ -777,8 +791,8 @@ case_iam_107_attach_detach() {
   local user="sec107u" secret="sec107secret"
   local policy='{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Action":["s3:ListBucket"],"Resource":["arn:aws:s3:::sec107-bucket"]}]}'
   local out
-  out="$(admin_user_add "${user}" "${secret}")"; assert_admin_ok 200 "add-user"
-  out="$(admin_policy_add sec107p "${policy}")"; assert_admin_ok 200 "add policy"
+  out="$(admin_user_add "${user}" "${secret}")" || return 1; assert_admin_ok 200 "add-user" || return 1
+  out="$(admin_policy_add sec107p "${policy}")" || return 1; assert_admin_ok 200 "add policy" || return 1
   new_bucket sec107-bucket || return 1
   out="$(admin_policy_attach "${user}" sec107p)"; assert_admin_ok 200 "attach"
   aws_run_as "${user}" "${secret}" -- s3 ls s3://sec107-bucket; assert_aws_ok "policy grants list"
@@ -793,14 +807,14 @@ case_iam_108_list_buckets_explicit_deny() {
   local user="sec108u" secret="sec108secret" bucket="sec108-bucket-$(openssl rand -hex 8)"
   local policy='{"Version":"2012-10-17","Statement":[{"Effect":"Deny","Action":["s3:ListAllMyBuckets"],"Resource":["arn:aws:s3:::*"]},{"Effect":"Allow","Action":["s3:ListBucket","s3:GetBucketLocation"],"Resource":["arn:aws:s3:::*"]}]}'
   local out result=0
-  out="$(admin_user_add "${user}" "${secret}")"; assert_admin_ok 200 "add-user" || return 1
-  out="$(admin_policy_add sec108p "${policy}")"; assert_admin_ok 200 "add policy" || {
+  out="$(admin_user_add "${user}" "${secret}")" || return 1; assert_admin_ok 200 "add-user" || return 1
+  out="$(admin_policy_add sec108p "${policy}")" || return 1; assert_admin_ok 200 "add policy" || {
     admin_user_remove "${user}" >/dev/null
     return 1
   }
   out="$(admin_policy_attach "${user}" sec108p)"; assert_admin_ok 200 "attach policy" || {
     admin_user_remove "${user}" >/dev/null
-    admin_api DELETE "/rustfs/admin/v3/remove-canned-policy?name=sec108p" >/dev/null
+    admin_api DELETE "policies/sec108p" >/dev/null
     return 1
   }
   if new_bucket "${bucket}"; then
@@ -812,8 +826,8 @@ case_iam_108_list_buckets_explicit_deny() {
   else
     result=1
   fi
-  admin_user_remove "${user}" >/dev/null
-  admin_api DELETE "/rustfs/admin/v3/remove-canned-policy?name=sec108p" >/dev/null
+  admin_user_remove "${user}" sec108p >/dev/null
+  admin_api DELETE "policies/sec108p" >/dev/null
   return "${result}"
 }
 
@@ -822,24 +836,26 @@ case_iam_109_deny_precedence() {
   local allow='{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Action":["s3:ListBucket"],"Resource":["arn:aws:s3:::sec109-bucket"]}]}'
   local deny='{"Version":"2012-10-17","Statement":[{"Effect":"Deny","Action":["s3:ListBucket"],"Resource":["arn:aws:s3:::sec109-bucket"]}]}'
   local out
-  out="$(admin_user_add "${user}" "${secret}")"; assert_admin_ok 200 "add-user"
-  out="$(admin_policy_add sec109-allow "${allow}")"; assert_admin_ok 200 "add allow"
-  out="$(admin_policy_add sec109-deny "${deny}")"; assert_admin_ok 200 "add deny"
+  out="$(admin_user_add "${user}" "${secret}")" || return 1; assert_admin_ok 200 "add-user" || return 1
+  out="$(admin_policy_add sec109-allow "${allow}")" || return 1; assert_admin_ok 200 "add allow" || return 1
+  out="$(admin_policy_add sec109-deny "${deny}")" || return 1; assert_admin_ok 200 "add deny" || return 1
   new_bucket sec109-bucket || return 1
   out="$(admin_policy_attach "${user}" sec109-allow)"; assert_admin_ok 200 "attach allow"
   aws_run_as "${user}" "${secret}" -- s3api list-objects-v2 --bucket sec109-bucket
   assert_aws_ok "allow grants list before attaching deny"
-  out="$(admin_api POST /rustfs/admin/v3/idp/builtin/policy/attach "" "{\"policies\":[\"sec109-allow\",\"sec109-deny\"],\"user\":\"${user}\"}")"
+  out="$(admin_api POST policyBindings:attach "" "{\"policies\":[\"sec109-allow\",\"sec109-deny\"],\"user\":\"${user}\"}")"
   assert_admin_ok 200 "attach allow+deny"
   aws_run_as "${user}" "${secret}" -- s3api list-objects-v2 --bucket sec109-bucket; assert_aws_denied "deny overrides allow" AccessDenied
   rm_bucket sec109-bucket
-  admin_user_remove "${user}" >/dev/null
+  admin_user_remove "${user}" sec109-allow,sec109-deny >/dev/null
 }
 
 validation_iam_policy_body() {
   local user="$1" secret="$2" bucket="$3" policy_name="$4" policy="$5" out
-  out="$(admin_user_add "${user}" "${secret}")"; assert_admin_ok 200 "add validation user" || return 1
-  out="$(admin_policy_add "${policy_name}" "${policy}")"; assert_admin_ok 200 "add validation policy" || return 1
+  out="$(admin_user_add "${user}" "${secret}")" || return 1; assert_admin_ok 200 "add validation user" || return 1
+  created_user=1
+  out="$(admin_policy_add "${policy_name}" "${policy}")" || return 1; assert_admin_ok 200 "add validation policy" || return 1
+  created_policy=1
   out="$(admin_policy_attach "${user}" "${policy_name}")"; assert_admin_ok 200 "attach validation policy" || return 1
   printf 'validation policy attached to %s\n' "${user}"
   printf '%s\n' "${policy}" > "${TEST_TMP}/validation-iam-policy.json"
@@ -861,6 +877,7 @@ validation_iam_policy_body() {
 }
 
 test_validation_iam_policy_enforcement() {
+  local created_user=0 created_policy=0
   local user="valiam-${RUN_TOKEN//-/}" secret
   secret="$(openssl rand -hex 24)" || return 1
   local bucket="val-iam-${RUN_TOKEN}" policy_name="valiam-${RUN_TOKEN//-/}" result=0 out
@@ -875,10 +892,16 @@ test_validation_iam_policy_enforcement() {
     aws_run s3api delete-object --bucket "${bucket}" --key object.bin
     [ "${AWS_CODE}" -eq 0 ] || VALIDATION_OBJECT_CLEANUP_STATUS=FAIL
   fi
-  out="$(admin_user_remove "${user}")"
-  assert_admin_ok 200 "remove validation user" || VALIDATION_OBJECT_CLEANUP_STATUS=FAIL
-  out="$(admin_api DELETE "/rustfs/admin/v3/remove-canned-policy?name=${policy_name}")"
-  assert_admin_ok 200 "remove validation policy" || VALIDATION_OBJECT_CLEANUP_STATUS=FAIL
+  if [ "${created_user}" -eq 1 ]; then
+    local binding=none
+    if [ "${created_policy}" -eq 1 ]; then binding="${policy_name}"; fi
+    out="$(admin_user_remove "${user}" "${binding}")"
+    assert_admin_ok 200 "remove validation user" || VALIDATION_OBJECT_CLEANUP_STATUS=FAIL
+  fi
+  if [ "${created_policy}" -eq 1 ]; then
+    out="$(admin_api DELETE "policies/${policy_name}")"
+    assert_admin_ok 200 "remove validation policy" || VALIDATION_OBJECT_CLEANUP_STATUS=FAIL
+  fi
   aws_run s3api delete-bucket --bucket "${bucket}"
   [ "${AWS_CODE}" -eq 0 ] || VALIDATION_OBJECT_CLEANUP_STATUS=FAIL
   [ "${VALIDATION_OBJECT_CLEANUP_STATUS}" = PASS ] || result=1
@@ -887,8 +910,8 @@ test_validation_iam_policy_enforcement() {
 
 case_iam_113_access_key_list_hides_secret() {
   local user="sec113u" secret="sec113secret-xyz" out
-  out="$(admin_user_add "${user}" "${secret}")"; assert_admin_ok 200 "add-user"
-  out="$(admin_api GET "/rustfs/admin/v3/list-access-keys-bulk?all=true")"; assert_admin_ok 200 "list-access-keys-bulk"
+  out="$(admin_user_add "${user}" "${secret}")" || return 1; assert_admin_ok 200 "add-user" || return 1
+  out="$(admin_api POST accessKeys:search "" '{"provider":"builtin","principals":[]}' )"; assert_admin_ok 200 "list-access-keys-bulk"
   if printf '%s' "${out}" | grep -q '"secretKey"'; then echo "bulk listing exposed secretKey"; return 1; fi
   if printf '%s' "${out}" | grep -q "${secret}"; then echo "bulk listing exposed secret"; return 1; fi
   admin_user_remove "${user}" >/dev/null
@@ -903,14 +926,14 @@ case_iam_115_sse_condition_multipart() {
     {Effect:"Allow",Action:["s3:GetObject"],Resource:["arn:aws:s3:::"+$bucket+"/tasks/*"]}
   ]}')" || return 1
   enc_config='{"Rules":[{"ApplyServerSideEncryptionByDefault":{"SSEAlgorithm":"AES256"}}]}'
-  out="$(admin_user_add "${user}" "${secret}")"; assert_admin_ok 200 "add-user" || return 1
-  out="$(admin_policy_add sec115p "${policy}")"; assert_admin_ok 200 "add policy" || {
+  out="$(admin_user_add "${user}" "${secret}")" || return 1; assert_admin_ok 200 "add-user" || return 1
+  out="$(admin_policy_add sec115p "${policy}")" || return 1; assert_admin_ok 200 "add policy" || {
     admin_user_remove "${user}" >/dev/null
     return 1
   }
   out="$(admin_policy_attach "${user}" sec115p)"; assert_admin_ok 200 "attach policy" || {
     admin_user_remove "${user}" >/dev/null
-    admin_api DELETE "/rustfs/admin/v3/remove-canned-policy?name=sec115p" >/dev/null
+    admin_api DELETE "policies/sec115p" >/dev/null
     return 1
   }
   if new_bucket "${bucket}"; then
@@ -996,8 +1019,8 @@ case_iam_115_sse_condition_multipart() {
   else
     result=1
   fi
-  admin_user_remove "${user}" >/dev/null
-  admin_api DELETE "/rustfs/admin/v3/remove-canned-policy?name=sec115p" >/dev/null
+  admin_user_remove "${user}" sec115p >/dev/null
+  admin_api DELETE "policies/sec115p" >/dev/null
   return "${result}"
 }
 
@@ -1006,12 +1029,13 @@ case_iam_115_sse_condition_multipart() {
 create_service_account() {
   # usage: create_service_account TARGET [POLICY_JSON]; prints AK<TAB>SK
   local target="$1" policy="${2:-}"
-  local body="{\"targetUser\":\"${target}\"}"
-  [ -n "${policy}" ] && body="{\"targetUser\":\"${target}\",\"policy\":${policy}}"
-  local out
-  out="$(admin_api PUT /rustfs/admin/v3/add-service-accounts "" "${body}")"
-  assert_admin_ok 200 "add-service-accounts" || return 1
-  printf '%s' "${out}" | jq -r '.credentials.accessKey + "\t" + .credentials.secretKey'
+  local body out
+  body="$(jq -nc --arg parent "users/${target}" --argjson policy "${policy:-null}" \
+    '{parent:$parent} + (if $policy == null then {} else {policy:$policy} end)')" || return 1
+  out="$(admin_api POST serviceAccounts:issue "" "${body}")" || return 1
+  assert_admin_ok 200 "issue service account" || return 1
+  printf '%s' "${out}" | jq -er 'select((.serviceAccount.accessKey | type) == "string" and (.secretKey | type) == "string")
+    | .serviceAccount.accessKey + "\t" + .secretKey'
 }
 
 case_sa_101_create_and_use() {
@@ -1019,13 +1043,13 @@ case_sa_101_create_and_use() {
   sa="$(create_service_account "${ACCESS_KEY}")" || return 1
   local sa_ak="${sa%%$'\t'*}" sa_sk="${sa#*$'\t'}"
   aws_run_as "${sa_ak}" "${sa_sk}" -- s3 ls; assert_aws_ok "service account can list buckets"
-  admin_api DELETE "/rustfs/admin/v3/delete-service-account?accessKey=${sa_ak}" >/dev/null
+  admin_api DELETE "serviceAccounts/${sa_ak}" >/dev/null
 }
 
 case_sa_103_parent_boundary() {
   local user="sec103p" secret="sec103secret" out
   local policy='{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Action":["s3:PutObject"],"Resource":["arn:aws:s3:::sec103p-bucket/*"]}]}'
-  out="$(admin_user_add "${user}" "${secret}")"; assert_admin_ok 200 "add-user"
+  out="$(admin_user_add "${user}" "${secret}")" || return 1; assert_admin_ok 200 "add-user" || return 1
   out="$(admin_policy_attach "${user}" readonly)"; assert_admin_ok 200 "attach readonly"
   new_bucket sec103p-bucket || return 1
   local sa
@@ -1034,9 +1058,9 @@ case_sa_103_parent_boundary() {
   printf 'authorization fixture\n' > "${TEST_TMP}/sec103p-payload" || return 1
   aws_run_as "${sa_ak}" "${sa_sk}" -- s3api put-object --bucket sec103p-bucket --key hello.txt --body "${TEST_TMP}/sec103p-payload"
   assert_aws_denied "service account cannot exceed readonly parent" AccessDenied
-  admin_api DELETE "/rustfs/admin/v3/delete-service-account?accessKey=${sa_ak}" >/dev/null
+  admin_api DELETE "serviceAccounts/${sa_ak}" >/dev/null
   rm_bucket sec103p-bucket
-  admin_user_remove "${user}" >/dev/null
+  admin_user_remove "${user}" readonly >/dev/null
 }
 
 case_sa_104_delete_invalidates() {
@@ -1045,7 +1069,7 @@ case_sa_104_delete_invalidates() {
   local sa_ak="${sa%%$'\t'*}" sa_sk="${sa#*$'\t'}"
   aws_run_as "${sa_ak}" "${sa_sk}" -- s3 ls; assert_aws_ok "service account works"
   local out
-  out="$(admin_api DELETE "/rustfs/admin/v3/delete-service-account?accessKey=${sa_ak}")"; assert_admin_ok 200 "delete-service-account"
+  out="$(admin_api DELETE "serviceAccounts/${sa_ak}")"; assert_admin_ok 200 "delete-service-account"
   aws_run_as "${sa_ak}" "${sa_sk}" -- s3 ls; assert_aws_denied "deleted service account denied" InvalidAccessKeyId AccessDenied
 }
 
@@ -1088,8 +1112,8 @@ case_sts_102_duration_clamp() {
 case_sts_104_temp_boundary() {
   local user="sec104u" secret="sec104secret" out
   local policy='{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Action":["sts:AssumeRole"],"Resource":["arn:aws:s3:::*"]},{"Effect":"Allow","Action":["s3:ListBucket"],"Resource":["arn:aws:s3:::sec104-a-bucket"]}]}'
-  out="$(admin_user_add "${user}" "${secret}")"; assert_admin_ok 200 "add-user"
-  out="$(admin_policy_add sec104p "${policy}")"; assert_admin_ok 200 "add policy"
+  out="$(admin_user_add "${user}" "${secret}")" || return 1; assert_admin_ok 200 "add-user" || return 1
+  out="$(admin_policy_add sec104p "${policy}")" || return 1; assert_admin_ok 200 "add policy" || return 1
   out="$(admin_policy_attach "${user}" sec104p)"; assert_admin_ok 200 "attach"
   new_bucket sec104-a-bucket || return 1
   new_bucket sec104-b-bucket || return 1
@@ -1103,7 +1127,7 @@ case_sts_104_temp_boundary() {
   assert_aws_denied "STS creds cannot exceed identity scope" AccessDenied
   rm_bucket sec104-a-bucket
   rm_bucket sec104-b-bucket
-  admin_user_remove "${user}" >/dev/null
+  admin_user_remove "${user}" sec104p >/dev/null
 }
 
 case_sts_105_revoke() {
@@ -1112,8 +1136,8 @@ case_sts_105_revoke() {
   local sts_ak sts_sk sts_token sts_exp out
   IFS=$'\t' read -r sts_ak sts_sk sts_token sts_exp <<<"${creds}"
   aws_run_as "${sts_ak}" "${sts_sk}" "${sts_token}" -- s3 ls; assert_aws_ok "STS creds work before revoke" || return 1
-  out="$(admin_api POST "/rustfs/admin/v3/revoke-tokens/builtin?user=${ACCESS_KEY}&fullRevoke=true")"; assert_admin_ok 200 "revoke-tokens" || return 1
-  printf '%s' "${out}" | jq -e '.revoked | numbers | select(. > 0 and floor == .)' >/dev/null 2>&1 || {
+  out="$(admin_api POST accessKeys:revokeSessions "" "$(jq -nc --arg p "${ACCESS_KEY}" '{provider:"builtin",parent:$p}')")"; assert_admin_ok 200 "revoke-tokens" || return 1
+  printf '%s' "${out}" | jq -e '.revokedCount | strings | select(test("^[1-9][0-9]*$"))' >/dev/null 2>&1 || {
     echo "revoke-tokens did not report a positive revoked count" >&2
     return 1
   }
@@ -1349,13 +1373,15 @@ PY
 # ==================== OIDC / SSO ====================
 
 case_oidc_102_validate_rejects_bad_config() {
-  local body='{"provider_id":"bad","enabled":true,"display_name":"bad","config_url":"http://127.0.0.1:1/nope","client_id":"nope","scopes":["openid"]}'
-  local code
-  admin_api POST /rustfs/admin/v3/oidc/validate "" "${body}" >/dev/null
+  local body='{"providerType":"OIDC","settings":{"enabled":true,"displayName":"bad","configUrl":"http://127.0.0.1:1/nope","clientId":"nope","scopes":["openid"]}}'
+  local code result
+  result="$(admin_api POST identityProviders:validate "" "${body}")" || return 1
   code="$(admin_api_code)"
-  if [ "${code}" != "400" ] && [ "${code}" != "403" ]; then
+  if [ "${code}" != 200 ] || ! printf '%s' "${result}" | jq -e '
+    .valid == false and .issues == [{"field":"settings","reason":"INVALID_CONFIGURATION"}]
+  ' >/dev/null 2>&1; then
     assertion_failed=1
-    echo "validate with unreachable config_url returned HTTP ${code} (want 400 or 403)" >&2
+    echo "unexpected OIDC validation result (HTTP ${code})" >&2
     return 1
   fi
 }

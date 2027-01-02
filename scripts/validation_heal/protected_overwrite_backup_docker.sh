@@ -128,7 +128,7 @@ wait_for() {
 }
 
 summary_matches() {
-  signed -f "$endpoint/rustfs/admin/v4/heal/mrf/cluster" > "$evidence/$1-mrf.json" &&
+  signed -f "$admin/healResponsibilities?view=SUMMARY" > "$evidence/$1-mrf.json" &&
     jq -e "$2" "$evidence/$1-mrf.json" >/dev/null
 }
 
@@ -142,11 +142,12 @@ network_id=$(docker network create "$network")
 for index in 1 2 3; do
   node="$network-node$index"
   docker run --pull never -d --name "$node" --hostname "node$index" \
-    --network "$network" --network-alias "node$index" -p 127.0.0.1::9000 \
+    --network "$network" --network-alias "node$index" -p 127.0.0.1::9000 -p 127.0.0.1::9001 \
     -v /data/disk1 -v /data/disk2 -v /data/disk3 \
     -e 'NO_PROXY=*' -e 'no_proxy=*' -e HTTP_PROXY= -e HTTPS_PROXY= -e ALL_PROXY= \
     -e http_proxy= -e https_proxy= -e all_proxy= \
     -e RUSTFS_ADDRESS=0.0.0.0:9000 -e RUSTFS_CONSOLE_ENABLE=false \
+    -e RUSTFS_CONSOLE_ADDRESS=0.0.0.0:9001 -e RUSTFS_ADMIN_LEGACY_ON_S3=false \
     -e RUSTFS_ACCESS_KEY="$access" -e RUSTFS_SECRET_KEY="$secret" \
     -e RUSTFS_STORAGE_CLASS_STANDARD=EC:3 -e RUSTFS_UNSAFE_BYPASS_DISK_CHECK=true \
     -e RUSTFS_HEAL_ENABLED=true -e RUSTFS_HEAL_MRF_ENABLE=true -e RUSTFS_SCANNER_ENABLED=false \
@@ -156,6 +157,7 @@ for index in 1 2 3; do
   endpoints+=("$(endpoint_for "$node")")
 done
 endpoint=${endpoints[0]}
+admin="http://$(docker port "${containers[0]}" 9001/tcp)/rustfs/admin/v5"
 wait_for 'all three peers to become ready' 180 all_ready
 
 dd if=/dev/zero of="$evidence/previous" bs=1048576 count=1 2>/dev/null

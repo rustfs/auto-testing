@@ -17,10 +17,9 @@ import sys
 import time
 from urllib import request
 from urllib.error import URLError
-from urllib.parse import quote
 
 try:
-    from .heal_probe import Probe, compare_inventories, payload, require, save
+    from .heal_probe import Probe, automatic_read, automatic_status, compare_inventories, payload, require, save
     from .heal_workload import Recorder, seed, verify_seed
     from .healthy import Fleet, physical_content, validate_topology
     from .inspector import verify as verify_inspector
@@ -31,7 +30,7 @@ try:
     from .shards import files, map_target, verify_cohort
     from .versions import public_version_id, verify_quorum_contract
 except ImportError:
-    from heal_probe import Probe, compare_inventories, payload, require, save
+    from heal_probe import Probe, automatic_read, automatic_status, compare_inventories, payload, require, save
     from heal_workload import Recorder, seed, verify_seed
     from healthy import Fleet, physical_content, validate_topology
     from inspector import verify as verify_inspector
@@ -218,12 +217,12 @@ def wait_replay(fleet, window, binding, nodes, bucket, expected, obligations, bi
             if key in proofs: continue
             for task in source_tasks(events, obligation, bindings[key], rejoin_time):
                 endpoint = "node" + str(nodes.index(task["node"]) + 1)
-                path = "/rustfs/admin/v3/heal/" + quote(bucket, safe="") + "/" + quote(obligation["key"], safe="/")
                 observed = fleet.record("MRF-exact-task-status", {"source": task,
-                    **Probe(binding, endpoint).admin(path, [("clientToken", task["taskId"])], b"")})
+                    **automatic_read(Probe(binding, endpoint), task["taskId"], bucket, obligation["key"])})
                 require(observed.get("httpStatus") == 200, "MRF source task status is unavailable")
                 try:
-                    proof = verified_receipt(observed.get("response", {}), obligation, bindings[key])
+                    status = automatic_status(observed.get("response", {}), task["taskId"], bucket, obligation["key"])
+                    proof = verified_receipt(status, obligation, bindings[key])
                 except ValueError as exc:
                     fleet.record("MRF-undischarged-task-result", {"task": task, "error": str(exc)})
                     continue

@@ -32,7 +32,7 @@ export class S3ExpressPage {
   async openCreateDialog(): Promise<Locator> {
     await expect(this.createDirectoryBucketButton).toBeVisible();
     await this.createDirectoryBucketButton.click();
-    const dialog = this.page.getByRole("dialog").last();
+    const dialog = this.page.getByRole("dialog").filter({ has: this.page.locator("#bucket-name") });
     await expect(dialog).toBeVisible();
     return dialog;
   }

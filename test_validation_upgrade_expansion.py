@@ -232,6 +232,28 @@ class PlanTests(unittest.TestCase):
 
 
 class AdminAdmissionTests(unittest.TestCase):
+    def test_v5_heal_requires_same_job_and_complete_execution_and_coverage(self):
+        name = "healJobs/697cd6f7-c253-4f58-b4d0-522a7ed3562c"
+        job = {"name": name, "bucket": VERSIONED, "taskIdDigest": "abc", "etag": "revision"}
+        complete = {"state": "SUCCEEDED", "executionComplete": True, "coverageComplete": True}
+        with TemporaryDirectory() as directory:
+            cluster = Mock(node_drives={1: (1,)})
+            cluster.data.return_value = Path(directory)
+            admission = AdminAdmission(cluster, (1,), Mock(), 1)
+            for update in ({"taskIdDigest": "other"}, {"progress": dict(complete, coverageComplete=False)},
+                           {"progress": dict(complete, executionComplete=False)}):
+                cluster.v5.side_effect = [(200, job), (200, dict(job, progress=complete) | update)]
+                with self.assertRaises(AssertionError):
+                    admission.heal(dry_run=False)
+            cluster.v5.side_effect = [(200, job), (200, dict(job, progress=complete))]
+            admission.heal(dry_run=True)
+            start, poll = cluster.v5.call_args_list[-2:]
+            self.assertEqual(start.args[:3], (1, "POST", "healJobs"))
+            self.assertTrue(start.args[3]["requireNew"] and start.args[3]["options"]["dryRun"])
+            self.assertTrue(start.args[4].startswith("requestId="))
+            self.assertEqual(poll.args, (1, "GET", name, None, ""))
+            cluster.admin.assert_not_called()
+
     def test_decommission_rejection_keeps_old_pool_and_checks_all_readbacks(self):
         with TemporaryDirectory() as directory:
             root = Path(directory)
@@ -277,7 +299,7 @@ class AdminAdmissionTests(unittest.TestCase):
                 patch.object(admission, "require_incarnation", return_value=identity),
                 patch.object(admission, "json", side_effect=[
                     {"new_writes_enabled_here": True},
-                    {"state": "paused", "bucket_incarnation": identity, "id": job},
+                    {"state": "paused", "bucket_incarnation": identity, "id": job, "etag": "revision"},
                     {},
                     {"state": "complete", "results": [{"state": "conflict"}]},
                 ]),

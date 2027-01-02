@@ -402,7 +402,14 @@ class IlmHarness:
 
     def admin_datausageinfo(self, case_id: str, name: str) -> dict[str, Any]:
         """Fetch and record the cluster Admin data usage snapshot."""
-        url = f"{self.args.endpoint.rstrip('/')}/rustfs/admin/v3/datausageinfo"
+        from urllib.parse import urlsplit
+        data = urlsplit(self.args.endpoint)
+        admin = getattr(self.args, "admin_endpoint", None)
+        if not admin and data.port == 9000:
+            admin = data._replace(netloc=data.netloc.rsplit(":", 1)[0] + ":9001").geturl()
+        if not admin or admin.rstrip("/") == self.args.endpoint.rstrip("/"):
+            raise ValueError("a separate --admin-endpoint is required")
+        url = f"{admin.rstrip('/')}/rustfs/admin/v5/dataUsage?view=DETAIL"
         headers = {"x-amz-content-sha256": hashlib.sha256(b"").hexdigest()}
         signed = AWSRequest(method="GET", url=url, data=b"", headers=headers)
         SigV4Auth(
@@ -3077,6 +3084,7 @@ class IlmHarness:
 
 def parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--admin-endpoint", default=os.environ.get("RUSTFS_ADMIN_ENDPOINT"))
     parser.add_argument("--endpoint", default=os.environ.get("RUSTFS_ENDPOINT"))
     parser.add_argument(
         "--scanner-endpoint",

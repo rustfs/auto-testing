@@ -5,6 +5,7 @@ import argparse
 import json
 from pathlib import Path
 import secrets
+import socket
 import subprocess
 import tempfile
 from types import SimpleNamespace
@@ -69,13 +70,18 @@ def target(bucket):
     return {"bucket": bucket, "object": KEY, "pool": 0, "set": 0}
 
 
-def read_incarnation(client, bucket, operation):
+def read_incarnation(client, bucket, operation, *, legacy=False):
     if operation == "list":
-        response = client.request("GET", BASE, query={"bucket": bucket, "limit": "32"})
+        if legacy:
+            response = client.request("GET", BASE, query={"bucket": bucket, "limit": "32"})
+        else:
+            response = client.request("GET", "/rustfs/admin/v5/deleteResidues",
+                                      query={"bucket": bucket, "limit": "32", "view": "DETAIL"})
         expected = {"bucket": bucket, "sourceStatus": "scanned", "incompleteSources": 0,
                     "source": {"pool": 0, "set": 0, "drive": 0}, "candidates": [], "nextCursor": None}
     else:
-        response = client.request("GET", f"{BASE}/inspect", query=target(bucket))
+        path = f"{BASE}/inspect" if legacy else "/rustfs/admin/v5/deleteResidueInspection"
+        response = client.request("GET", path, query=target(bucket))
         expected = {**target(bucket), "reason": "no_legacy_residue", "transactions": [], "reclaimed": 0}
     label = f"{bucket} {operation}"
     require_status(response, 200, label)
@@ -83,6 +89,8 @@ def read_incarnation(client, bucket, operation):
     if (not isinstance(data, dict) or data.get("complete") is not True or data.get("fingerprint") is not None
             or any(key not in data or data[key] != value for key, value in expected.items())):
         raise CaseFailed(f"{label}: unexpected clean-object report {data!r}")
+    if not legacy and any(field in data for field in ("name", "etag")):
+        raise CaseFailed(f"{label}: clean object exposed a discard handle")
     identity = data.get("incarnation")
     try:
         parsed = UUID(str(identity))
@@ -93,32 +101,36 @@ def read_incarnation(client, bucket, operation):
     return identity
 
 
-def verify_bucket(client, metadata, bucket, first, version, previous=None):
+def verify_bucket(client, metadata, bucket, first, version, previous=None, *, admin=None, legacy=False):
+    if admin is None:
+        raise CaseFailed("missing dedicated management client")
     sidecar = metadata / bucket / ".bucket-incarnation"
     if previous is None and sidecar.exists():
         raise CaseFailed(f"{bucket}: already initialized before first {first}")
     if previous is not None and not (sidecar / "xl.meta").is_file():
         raise CaseFailed(f"{bucket}: missing incarnation after restart")
 
-    identity = read_incarnation(client, bucket, first)
+    identity = read_incarnation(admin, bucket, first, legacy=legacy)
     if not (sidecar / "xl.meta").is_file():
         raise CaseFailed(f"{bucket}: first {first} did not persist the incarnation")
     if previous is not None and previous != identity:
         raise CaseFailed(f"{bucket}: incarnation changed across restart")
     second = "inspect" if first == "list" else "list"
-    if read_incarnation(client, bucket, second) != identity:
+    if read_incarnation(admin, bucket, second, legacy=legacy) != identity:
         raise CaseFailed(f"{bucket}: list and inspect returned different incarnations")
 
-    if previous is None:
+    # V5 only accepts a resource name issued for a specific transaction.
+    # Keep the blind-discard rejection on the explicit historical wire.
+    if previous is None and legacy:
         body = {**target(bucket), "expectedFingerprint": "0" * 64}
-        response = client.request("POST", f"{BASE}/discard", headers={"Content-Type": "application/json"},
+        response = admin.request("POST", f"{BASE}/discard", headers={"Content-Type": "application/json"},
                                   body=json.dumps(body).encode())
         require_error(response, 412, ["PreconditionFailed"], f"{bucket} discard without matching evidence")
     check_object(client, bucket, version)
     return identity
 
 
-def run(beta7, candidate):
+def run(beta7, candidate, *, legacy=False):
     version = subprocess.run([str(beta7.resolve()), "--version"], check=True, capture_output=True, text=True, timeout=15)
     if version.stdout.splitlines()[:1] != ["rustfs 1.0.0-beta.7"]:
         raise CaseFailed("Use the RustFS 1.0.0-beta.7 binary to create the fixture")
@@ -140,10 +152,16 @@ def run(beta7, candidate):
         env["RUSTFS_SCANNER_ENABLED"] = "false"
         identities = {}
         for phase in ("upgrade", "restart"):
+            with socket.socket() as listener:
+                listener.bind((HOST, 0))
+                management = f"{HOST}:{listener.getsockname()[1]}"
+            env.update(RUSTFS_CONSOLE_ADDRESS=management, RUSTFS_ADMIN_LEGACY_ON_S3="false")
             with local_rustfs(candidate, credentials, root, env) as port:
+                admin = SigV4Client(f"http://{management}", credentials.access_key, credentials.secret_key)
                 client = SigV4Client(f"http://{HOST}:{port}", credentials.access_key, credentials.secret_key)
                 for bucket, (first, _) in BUCKETS.items():
-                    identity = verify_bucket(client, metadata, bucket, first, versions[bucket], identities.get(bucket))
+                    identity = verify_bucket(client, metadata, bucket, first, versions[bucket], identities.get(bucket),
+                                             admin=admin, legacy=legacy)
                     identities[bucket] = identity
                     print(json.dumps({"case": CASE, "phase": phase, "bucket": bucket, "first": first,
                                       "incarnation": identity, "versionId": versions[bucket]}), flush=True)
@@ -156,8 +174,9 @@ if __name__ == "__main__":
     parser.add_argument("--beta7-bin", type=Path, required=True)
     parser.add_argument("--rustfs-bin", type=Path, required=True)
     parser.add_argument("--ecstore-test-bin", type=Path, help="Also check on-disk legacy reservation ownership")
+    parser.add_argument("--legacy-admin", action="store_true", help="Run the original V4 blind-discard regression")
     args = parser.parse_args()
-    run(args.beta7_bin, args.rustfs_bin)
+    run(args.beta7_bin, args.rustfs_bin, legacy=args.legacy_admin)
     if args.ecstore_test_bin is not None:
         if __package__:
             from .storage_cleanup_regressions import run as run_storage
