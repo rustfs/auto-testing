@@ -217,14 +217,63 @@ def _heal_window_point(
 def _fetch_live_v5_admin_json(
     client: Client,
     path: str,
-    opener: Any,
+    opener: Any = None,
     *,
     endpoint_idx: int = 0,
 ) -> dict[str, Any]:
-    """Execute an evidence-free V5 management GET sharing Client's exact signing and status mapping."""
+    """Execute an evidence-free V5 management GET matching Client._admin's signing and status mapping."""
 
     ep_idx = endpoint_idx % len(client.admin_endpoints)
-    return client.admin_no_evidence(path, endpoint_index=ep_idx, opener=opener)
+    if not path.startswith("/rustfs/admin/v5/") or client.admin_endpoints[ep_idx] in client.endpoints:
+        raise ProbeError("Expected V5 on a distinct management listener", "BLOCKED")
+    url = client.admin_endpoints[ep_idx] + path
+    now = datetime.now(timezone.utc)
+    stamp, day = now.strftime("%Y%m%dT%H%M%SZ"), now.strftime("%Y%m%d")
+    host = parse.urlsplit(url).netloc
+    payload = hashlib.sha256(b"").hexdigest()
+    headers = {"host": host, "x-amz-content-sha256": payload, "x-amz-date": stamp}
+    if client.session:
+        headers["x-amz-security-token"] = client.session
+    signed = ";".join(sorted(headers))
+    canonical_uri, canonical_query = canonical_sigv4_target(path)
+    canonical = "GET\n" + canonical_uri + "\n" + canonical_query + "\n"
+    canonical += "".join(f"{k}:{headers[k]}\n" for k in sorted(headers))
+    canonical += "\n" + signed + "\n" + payload
+    scope = f"{day}/{client.region}/s3/aws4_request"
+    msg = "AWS4-HMAC-SHA256\n" + stamp + "\n" + scope + "\n" + hashlib.sha256(canonical.encode()).hexdigest()
+    signing_key = ("AWS4" + client.secret).encode()
+    for part in (day, client.region, "s3", "aws4_request"):
+        signing_key = hmac.new(signing_key, part.encode(), hashlib.sha256).digest()
+    sig = hmac.new(signing_key, msg.encode(), hashlib.sha256).hexdigest()
+    headers["Authorization"] = (
+        f"AWS4-HMAC-SHA256 Credential={client.access}/{scope}, SignedHeaders={signed}, Signature={sig}"
+    )
+    http_opener = opener if opener is not None else client.http
+    try:
+        try:
+            response = http_opener.open(request.Request(url, headers=headers, method="GET"), timeout=client.timeout)
+        except error.HTTPError as exc:
+            response = exc
+        with response:
+            status = response.code
+            raw = response.read(8 * 1024 * 1024 + 1)
+    except OSError as exc:
+        raise ProbeError("Admin request failed or timed out: " + client._redact(str(exc)), "FAIL") from exc
+    if len(raw) > 8 * 1024 * 1024:
+        raise ProbeError("response exceeded the 8 MiB evidence limit", "FAIL")
+    try:
+        parsed = json.loads(raw)
+    except ValueError:
+        parsed = None
+    if status in (401, 403):
+        raise ProbeError("Admin credentials lack the required read permissions", "BLOCKED")
+    if status in (404, 405):
+        raise ProbeError("Candidate does not expose the required Admin endpoint", "UNSUPPORTED")
+    if status != 200:
+        raise ProbeError(f"Admin returned HTTP {status}", "FAIL")
+    if not isinstance(parsed, dict):
+        raise ProbeError("Admin returned invalid JSON", "FAIL")
+    return parsed
 
 
 def _fetch_consistent_scanner_status(

@@ -3577,7 +3577,11 @@ class ChaosDegradedForegroundPerfGateTests(unittest.TestCase):
         import socketserver
         import threading
         import time as _t
-        from scripts.perf_gate.runner import _ChaosActivitySampler, _fetch_consistent_scanner_status
+        from scripts.perf_gate.runner import (
+            _ChaosActivitySampler,
+            _fetch_consistent_scanner_status,
+            _fetch_live_v5_admin_json,
+        )
         from scripts.validation_scanner_usage.client import Client, Evidence, ProbeError
 
         # 1. [5121119359] Consistent throughput units: GET baseline 850 MiB/s vs Mode B 0 MiB/s
@@ -3907,10 +3911,10 @@ class ChaosDegradedForegroundPerfGateTests(unittest.TestCase):
                     environment={"RUSTFS_ACCESS_KEY": "ak", "RUSTFS_SECRET_KEY": "sk"},
                 )
                 with self.assertRaises(ProbeError) as ctx_403:
-                    fleet_client.admin_no_evidence("/rustfs/admin/v5/forbidden")
+                    _fetch_live_v5_admin_json(fleet_client, "/rustfs/admin/v5/forbidden")
                 self.assertEqual(ctx_403.exception.verdict, "BLOCKED")
                 with self.assertRaises(ProbeError) as ctx_404:
-                    fleet_client.admin_no_evidence("/rustfs/admin/v5/missing")
+                    _fetch_live_v5_admin_json(fleet_client, "/rustfs/admin/v5/missing")
                 self.assertEqual(ctx_404.exception.verdict, "UNSUPPORTED")
                 self.assertEqual(ev_fleet.sequence, 0)
 
