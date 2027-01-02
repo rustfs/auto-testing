@@ -636,6 +636,8 @@ def _summarize_raw_samples(
         "ops_per_sec": successful_ops / elapsed,
         "throughput_mib_s": (total_bytes / (1024.0 * 1024.0)) / elapsed,
         "latency_ms": compute_percentiles(latencies),
+        "measured_percentiles": ["p50", "p90", "p95", "p99", "p999"],
+        "synthesized_percentiles": [],
         "ttfb_ms": compute_percentiles(ttfbs) if ttfbs else None,
         "source_format": "raw-samples",
     }
@@ -685,16 +687,31 @@ def parse_warp_json_samples(
         elif isinstance(parsed, Mapping):
             if isinstance(parsed.get("samples"), list):
                 records = [item for item in parsed["samples"] if isinstance(item, Mapping)]
-                if duration_seconds is None and isinstance(parsed.get("duration_seconds"), (int, float)):
-                    duration_seconds = float(parsed["duration_seconds"])
-                if run_start_s is None and isinstance(parsed.get("run_start_s"), (int, float)):
-                    run_start_s = float(parsed["run_start_s"])
-                if run_end_s is None and isinstance(parsed.get("run_end_s"), (int, float)):
-                    run_end_s = float(parsed["run_end_s"])
             elif isinstance(parsed.get("operations"), list):
                 records = [item for item in parsed["operations"] if isinstance(item, Mapping)]
             else:
                 records = [parsed]
+            if (
+                duration_seconds is None
+                and isinstance(parsed.get("duration_seconds"), (int, float))
+                and not isinstance(parsed.get("duration_seconds"), bool)
+                and math.isfinite(float(parsed["duration_seconds"]))
+            ):
+                duration_seconds = float(parsed["duration_seconds"])
+            if (
+                run_start_s is None
+                and isinstance(parsed.get("run_start_s"), (int, float))
+                and not isinstance(parsed.get("run_start_s"), bool)
+                and math.isfinite(float(parsed["run_start_s"]))
+            ):
+                run_start_s = float(parsed["run_start_s"])
+            if (
+                run_end_s is None
+                and isinstance(parsed.get("run_end_s"), (int, float))
+                and not isinstance(parsed.get("run_end_s"), bool)
+                and math.isfinite(float(parsed["run_end_s"]))
+            ):
+                run_end_s = float(parsed["run_end_s"])
     except json.JSONDecodeError:
         for line in stripped.splitlines():
             line = line.strip()
@@ -823,6 +840,20 @@ def parse_warp_text_report(
     if None in (avg_ms, p50_ms, p90_ms, p99_ms):
         raise ValueError(f"incomplete warp Reqs line: {reqs_line!r}")
 
+    measured_percentiles = [
+        name
+        for name, val in (
+            ("p50", p50_ms),
+            ("p90", p90_ms),
+            ("p95", p95_ms),
+            ("p99", p99_ms),
+            ("p999", p999_ms),
+        )
+        if val is not None
+    ]
+    synthesized_percentiles = [
+        name for name, val in (("p95", p95_ms), ("p999", p999_ms)) if val is None
+    ]
     latency = {
         "avg": avg_ms,
         "min": fastest_ms if fastest_ms is not None else p50_ms,
@@ -852,6 +883,8 @@ def parse_warp_text_report(
         "ops_per_sec": ops_per_sec,
         "throughput_mib_s": throughput_mib_s,
         "latency_ms": latency,
+        "measured_percentiles": measured_percentiles,
+        "synthesized_percentiles": synthesized_percentiles,
         "ttfb_ms": ttfb,
         "source_format": "text-summary",
     }
@@ -1153,6 +1186,20 @@ def parse_warp_summary_json(
         if t_avg is not None:
             ttfb_ms = {"avg": t_avg, "p99": t_p99 if t_p99 is not None else t_avg, "max": t_max if t_max is not None else (t_p99 or t_avg)}
 
+    measured_percentiles = [
+        name
+        for name, val in (
+            ("p50", p50_ms),
+            ("p90", p90_ms),
+            ("p95", p95_ms),
+            ("p99", p99_ms),
+            ("p999", p999_ms),
+        )
+        if val is not None
+    ]
+    synthesized_percentiles = [
+        name for name, val in (("p95", p95_ms), ("p999", p999_ms)) if val is None
+    ]
     denom = max(1, total_reqs) if total_reqs > 0 else (errors if errors > 0 else 1)
     result_summary: dict[str, Any] = {
         "method": method,
@@ -1175,6 +1222,8 @@ def parse_warp_summary_json(
             "p999": p999_ms if p999_ms is not None else (max_ms if max_ms is not None else p99_ms),
             "max": max_ms if max_ms is not None else (p999_ms if p999_ms is not None else p99_ms),
         },
+        "measured_percentiles": measured_percentiles,
+        "synthesized_percentiles": synthesized_percentiles,
         "ttfb_ms": ttfb_ms,
         "source_format": "warp-summary-json",
     }
@@ -1286,6 +1335,7 @@ def run_warp_workload(
         warp_bin=warp_bin,
     )
     run_env = dict(os.environ if env is None else env)
+    proc_mono_start_s = time.monotonic()
     proc_wall_start_s = time.time()
     completed = subprocess.run(
         cmd,
@@ -1295,6 +1345,7 @@ def run_warp_workload(
         timeout=timeout_seconds,
     )
     proc_wall_end_s = time.time()
+    proc_mono_end_s = time.monotonic()
     stdout_path.write_text(completed.stdout, encoding="utf-8")
     if completed.returncode != 0:
         raise RuntimeError(
@@ -1418,11 +1469,13 @@ def run_warp_workload(
             )
             metrics["benchmark_bounds_independent"] = False
 
-    # Record subprocess wall-clock anchors solely for translating Warp's own epoch
-    # benchmark_start_s/benchmark_end_s into the caller's phase clock (never as duration).
+    # Record subprocess wall-clock and monotonic anchors solely for translating Warp's
+    # own epoch benchmark_start_s/benchmark_end_s into the caller's phase clock.
     if bench_start_s is not None and bench_end_s is not None:
         metrics["process_wall_start_s"] = proc_wall_start_s
         metrics["process_wall_end_s"] = proc_wall_end_s
+        metrics["process_mono_start_s"] = proc_mono_start_s
+        metrics["process_mono_end_s"] = proc_mono_end_s
     metrics["command"] = cmd
     metrics["stdout_file"] = str(stdout_path)
     if bench_file_used is not None:

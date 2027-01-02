@@ -148,6 +148,33 @@ def _workload_key(item: Mapping[str, Any]) -> str:
     return f"{item.get('method', 'unknown')}:{item.get('object_size', 'default')}"
 
 
+def _chaos_foreground_throughput_value(
+    item: Mapping[str, Any],
+    canon_method: str,
+    failures: list[str],
+    context: str,
+) -> float | None:
+    """Extract throughput in strict method-consistent units (MiB/s for PUT/GET, ops/s for HEAD/LIST)."""
+
+    if canon_method in {"head", "list"}:
+        ops = _finite_float(item.get("ops_per_sec"), f"{context} ops_per_sec", failures)
+        if ops is None:
+            return None
+        if ops <= 0.0:
+            failures.append(f"{context}: {canon_method} workload requires positive ops_per_sec > 0 (got {ops})")
+            return None
+        return ops
+    mib_s = _finite_float(item.get("throughput_mib_s"), f"{context} throughput_mib_s", failures)
+    if mib_s is None:
+        return None
+    if mib_s <= 0.0:
+        failures.append(
+            f"{context}: {canon_method} workload requires positive byte throughput_mib_s > 0 (got {mib_s})"
+        )
+        return None
+    return mib_s
+
+
 def _throughput_value(item: Mapping[str, Any], failures: list[str], context: str) -> float | None:
     # LIST and HEAD/STAT workloads have negligible payload bytes so ops/s is the primary throughput metric.
     ops = _finite_float(item.get("ops_per_sec", 0.0), f"{context} ops_per_sec", failures)
@@ -1697,6 +1724,7 @@ def evaluate_chaos_degraded_foreground_abba(
 
     by_mode_workloads: dict[str, dict[str, list[Mapping[str, Any]]]] = {"A": {}, "B": {}}
     methods_seen_by_mode: dict[str, set[str]] = {"A": set(), "B": set()}
+    group_phase_keys: dict[int, list[tuple[int, str, set[str]]]] = {}
 
     max_observed_stall_secs = 0.0
     any_stall_signal_observed = False
@@ -1796,6 +1824,7 @@ def evaluate_chaos_degraded_foreground_abba(
                     )
 
         phase_valid_methods: set[str] = set()
+        phase_valid_keys: set[str] = set()
         phase_fg_windows: list[tuple[int, str, str, float, float]] = []
         phase_mode_b_stall_by_method: dict[str, list[bool]] = {}
         for wl_slot_idx, wl in enumerate(phase_workloads):
@@ -1815,12 +1844,40 @@ def evaluate_chaos_degraded_foreground_abba(
                     )
                 else:
                     sample_cnt_valid = True
-            tput_check = _throughput_value(wl, throughput_failures, ctx)
+            tput_check = _chaos_foreground_throughput_value(wl, canon_method, throughput_failures, ctx)
             lat_map = wl.get("latency_ms") if isinstance(wl.get("latency_ms"), Mapping) else {}
             lat_vals = [
                 _finite_float(lat_map.get(pk), f"{ctx} latency_ms.{pk}", latency_stall_failures)
                 for pk in ("p50", "p90", "p95", "p99", "p999")
             ]
+            percentiles_measured = True
+            raw_synth_pcts = wl.get("synthesized_percentiles")
+            raw_meas_pcts = wl.get("measured_percentiles")
+            if isinstance(raw_synth_pcts, (list, tuple, set)):
+                bad_synth = sorted(
+                    str(p).strip().lower()
+                    for p in raw_synth_pcts
+                    if str(p).strip().lower() in {"p50", "p90", "p95", "p99", "p999"}
+                )
+                if bad_synth:
+                    percentiles_measured = False
+                    latency_stall_failures.append(
+                        f"{ctx}: tail-latency comparison requires measured percentiles, not synthesized "
+                        f"({', '.join(bad_synth)})"
+                    )
+            if percentiles_measured and raw_meas_pcts is not None:
+                if not isinstance(raw_meas_pcts, (list, tuple, set)) or not {
+                    "p50",
+                    "p90",
+                    "p95",
+                    "p99",
+                    "p999",
+                }.issubset({str(p).strip().lower() for p in raw_meas_pcts}):
+                    percentiles_measured = False
+                    latency_stall_failures.append(
+                        f"{ctx}: tail-latency comparison requires measured p50/p90/p95/p99/p999 percentiles "
+                        f"(got measured_percentiles={raw_meas_pcts!r})"
+                    )
             if err_rate is not None and err_cnt_f is not None:
                 err_cnt = int(err_cnt_f)
                 if err_rate > limits.max_error_rate or err_cnt > 0:
@@ -1987,6 +2044,7 @@ def evaluate_chaos_degraded_foreground_abba(
             if (
                 tput_check is not None
                 and all(v is not None for v in lat_vals)
+                and percentiles_measured
                 and err_rate is not None
                 and err_cnt_f is not None
                 and http_503_f is not None
@@ -1995,6 +2053,11 @@ def evaluate_chaos_degraded_foreground_abba(
                 by_mode_workloads[mode].setdefault(key, []).append(wl)
                 methods_seen_by_mode[mode].add(canon_method)
                 phase_valid_methods.add(canon_method)
+                phase_valid_keys.add(key)
+
+        grp_id = int(phase.get("group")) if isinstance(phase.get("group"), int) else (idx // len(CHAOS_ABBA_GROUP_ORDER) + 1)
+        ph_id = int(phase.get("phase")) if isinstance(phase.get("phase"), int) else (idx + 1)
+        group_phase_keys.setdefault(grp_id, []).append((ph_id, mode, set(phase_valid_keys)))
 
         missing_phase_methods = [
             m for m in CHAOS_REQUIRED_FOREGROUND_METHODS if m not in phase_valid_methods
@@ -2118,6 +2181,9 @@ def evaluate_chaos_degraded_foreground_abba(
             scan_adv_intervals_by_slot: dict[int, list[tuple[float, float]]] = {
                 slot_idx: [] for slot_idx, _, _, _, _ in phase_fg_windows
             }
+            poll_20way_intervals_by_slot: dict[int, list[tuple[float, float]]] = {
+                slot_idx: [] for slot_idx, _, _, _, _ in phase_fg_windows
+            }
             slot_by_wid: dict[str, tuple[int, str, str, float, float]] = {
                 wid: (slot_idx, wid, slot_m, ws, we) for slot_idx, wid, slot_m, ws, we in phase_fg_windows
             }
@@ -2128,7 +2194,7 @@ def evaluate_chaos_degraded_foreground_abba(
                     "proving Scanner activity during foreground I/O"
                 )
             elif phase_fg_windows:
-                scan_by_slot: dict[int, list[tuple[float, float, int, int]]] = {
+                scan_by_slot: dict[int, list[tuple[float, float, int, int, bool]]] = {
                     slot_idx: [] for slot_idx, _, _, _, _ in phase_fg_windows
                 }
                 prev_scan_ts: float | None = None
@@ -2216,7 +2282,9 @@ def evaluate_chaos_degraded_foreground_abba(
                             )
                             continue
                         if ws - 1e-6 <= s_start and s_end <= we + 1e-6:
-                            scan_by_slot[slot_idx].append((s_start, s_end, cur_scan_objs, cur_scan_ops))
+                            scan_by_slot[slot_idx].append(
+                                (s_start, s_end, cur_scan_objs, cur_scan_ops, bool(s_pt.get("discontinuity_before")))
+                            )
                     else:
                         candidates = [
                             (slot_idx, wid, slot_m, ws, we)
@@ -2231,7 +2299,9 @@ def evaluate_chaos_degraded_foreground_abba(
                                 f"{s_end:.3f}s] overlaps multiple workload windows; bind via explicit workload_id"
                             )
                         elif len(candidates) == 1:
-                            scan_by_slot[candidates[0][0]].append((s_start, s_end, cur_scan_objs, cur_scan_ops))
+                            scan_by_slot[candidates[0][0]].append(
+                                (s_start, s_end, cur_scan_objs, cur_scan_ops, bool(s_pt.get("discontinuity_before")))
+                            )
                 phase_scan_obj_delta = 0
                 phase_scan_ops_delta = 0
                 for slot_idx, wid, _slot_m, _ws, _we in phase_fg_windows:
@@ -2253,7 +2323,7 @@ def evaluate_chaos_degraded_foreground_abba(
                     adv_intervals = [
                         (p_a[0], p_b[1])
                         for p_a, p_b in zip(pts, pts[1:])
-                        if p_b[2] > p_a[2] and p_b[3] > p_a[3] and p_b[1] > p_a[0]
+                        if not p_b[4] and p_b[2] > p_a[2] and p_b[3] > p_a[3] and p_b[1] > p_a[0]
                     ]
                     if not adv_intervals:
                         chaos_failures.append(
@@ -2462,6 +2532,41 @@ def evaluate_chaos_degraded_foreground_abba(
                                     f"peak_in_flight {p_cnt} < required {CHAOS_MIN_ADMIN_POLL_CONCURRENCY}-way "
                                     "concurrent Admin polling"
                                 )
+                        raw_20way = ov.get("concurrent_20way_intervals")
+                        valid_20way: list[tuple[float, float]] = []
+                        if not isinstance(raw_20way, list) or not raw_20way:
+                            chaos_failures.append(
+                                f"{phase_ctx}: vacuous-chaos: foreground workload {wl_ident!r} missing "
+                                f"positive-duration concurrent_20way_intervals"
+                            )
+                        else:
+                            for i_idx, iv in enumerate(raw_20way):
+                                if not isinstance(iv, (list, tuple)) or len(iv) != 2:
+                                    chaos_failures.append(
+                                        f"{phase_ctx} admin_polling.workload_overlap[{wl_ident}]"
+                                        f".concurrent_20way_intervals[{i_idx}]: expected [start, end] pair"
+                                    )
+                                    continue
+                                p0 = _finite_float(
+                                    iv[0],
+                                    f"{phase_ctx} workload_overlap[{wl_ident}].concurrent_20way_intervals[{i_idx}][0]",
+                                    chaos_failures,
+                                )
+                                p1 = _finite_float(
+                                    iv[1],
+                                    f"{phase_ctx} workload_overlap[{wl_ident}].concurrent_20way_intervals[{i_idx}][1]",
+                                    chaos_failures,
+                                )
+                                if p0 is None or p1 is None:
+                                    continue
+                                if p1 <= p0 or p0 < _ps - 1e-3 or p1 > _pe + 1e-3:
+                                    chaos_failures.append(
+                                        f"{phase_ctx}: invalid concurrent_20way_intervals[{i_idx}]=[{p0}, {p1}] "
+                                        f"outside [{_ps:.3f}s, {_pe:.3f}s]"
+                                    )
+                                    continue
+                                valid_20way.append((p0, p1))
+                            poll_20way_intervals_by_slot[_slot_idx] = valid_20way
 
                 dangling_f = _finite_float(
                     admin_poll.get("dangling_threads", 0),
@@ -2532,7 +2637,7 @@ def evaluate_chaos_degraded_foreground_abba(
                         "proving active EC Heal during foreground I/O (pre-recovery)"
                     )
                 elif phase_fg_windows:
-                    heal_by_slot: dict[int, list[tuple[float, float, int]]] = {
+                    heal_by_slot: dict[int, list[tuple[float, float, int, bool]]] = {
                         slot_idx: [] for slot_idx, _, _, _, _ in phase_fg_windows
                     }
                     prev_heal_ts: float | None = None
@@ -2664,7 +2769,9 @@ def evaluate_chaos_degraded_foreground_abba(
                                     "foreground heal sample reported neither degraded_pools nor degraded_drives > 0"
                                 )
                             else:
-                                heal_by_slot[target_slot[0]].append((h_start, h_end, int(h_items)))
+                                heal_by_slot[target_slot[0]].append(
+                                    (h_start, h_end, int(h_items), bool(h_pt.get("discontinuity_before")))
+                                )
                     phase_heal_delta = 0
                     for slot_idx, wid, slot_m, _ws, _we in phase_fg_windows:
                         h_pts = heal_by_slot[slot_idx]
@@ -2684,7 +2791,7 @@ def evaluate_chaos_degraded_foreground_abba(
                         heal_adv_intervals = [
                             (p_a[0], p_b[1])
                             for p_a, p_b in zip(h_pts, h_pts[1:])
-                            if p_b[2] > p_a[2] and p_b[1] > p_a[0]
+                            if not p_b[3] and p_b[2] > p_a[2] and p_b[1] > p_a[0]
                         ]
                         if not heal_adv_intervals:
                             chaos_failures.append(
@@ -2694,15 +2801,21 @@ def evaluate_chaos_degraded_foreground_abba(
                             continue
                         phase_heal_delta += wl_heal_d
                         scan_adv_intervals = scan_adv_intervals_by_slot.get(slot_idx) or []
-                        has_concurrent_overlap = bool(scan_adv_intervals) and any(
-                            min(s1, h1) > max(s0, h0)
-                            for s0, s1 in scan_adv_intervals
-                            for h0, h1 in heal_adv_intervals
+                        poll_20way_intervals = poll_20way_intervals_by_slot.get(slot_idx) or []
+                        has_concurrent_overlap = (
+                            bool(scan_adv_intervals)
+                            and bool(poll_20way_intervals)
+                            and any(
+                                min(s1, h1, p1) > max(s0, h0, p0)
+                                for s0, s1 in scan_adv_intervals
+                                for h0, h1 in heal_adv_intervals
+                                for p0, p1 in poll_20way_intervals
+                            )
                         )
                         if not has_concurrent_overlap:
                             chaos_failures.append(
-                                f"{phase_ctx}: vacuous-chaos: advancing Scanner and degraded EC Heal intervals "
-                                f"did not overlap within foreground workload {wid!r}"
+                                f"{phase_ctx}: vacuous-chaos: 20-way Admin polling, advancing Scanner and degraded EC Heal "
+                                f"intervals did not overlap within foreground workload {wid!r}"
                             )
                         else:
                             qualified_overlap_slots.add(slot_idx)
@@ -2739,6 +2852,18 @@ def evaluate_chaos_degraded_foreground_abba(
                 f"Mode {req_mode} missing required foreground S3 workload(s): {', '.join(missing_methods)}"
             )
 
+    # Verify identical method/size workload matrix across every phase of each A-B-B-A group.
+    for grp_id in sorted(group_phase_keys):
+        grp_rows = group_phase_keys[grp_id]
+        if grp_rows:
+            ref_ph_id, _ref_mode, ref_keys = grp_rows[0]
+            for ph_id, ph_mode, ph_keys in grp_rows[1:]:
+                if ph_keys != ref_keys:
+                    throughput_failures.append(
+                        f"group={grp_id}: inconsistent method/size workload matrix across ABBA phases "
+                        f"(phase {ref_ph_id}={sorted(ref_keys)} vs Mode {ph_mode} phase {ph_id}={sorted(ph_keys)})"
+                    )
+
     all_keys = sorted(set(by_mode_workloads["A"]) | set(by_mode_workloads["B"]))
     if not all_keys:
         throughput_failures.append("no foreground workload measurements recorded across chaos-degraded ABBA phases")
@@ -2753,11 +2878,12 @@ def evaluate_chaos_degraded_foreground_abba(
                 f"workload {key} missing measurements in baseline or chaos-degraded mode (A={len(rows_a)}, B={len(rows_b)})"
             )
             continue
+        key_method = key.split(":", 1)[0]
 
-        def _agg(rows: Sequence[Mapping[str, Any]]) -> dict[str, float]:
+        def _agg(rows: Sequence[Mapping[str, Any]], m_name: str = key_method) -> dict[str, float]:
             n = float(len(rows))
             return {
-                "throughput": sum(_throughput_value(r, [], key) or 0.0 for r in rows) / n,
+                "throughput": sum(_chaos_foreground_throughput_value(r, m_name, [], key) or 0.0 for r in rows) / n,
                 "ops_per_sec": sum(float(r.get("ops_per_sec", 0.0)) for r in rows) / n,
                 "p50_ms": sum(float(r["latency_ms"]["p50"]) for r in rows) / n,
                 "p90_ms": sum(float(r["latency_ms"]["p90"]) for r in rows) / n,

@@ -12,11 +12,12 @@ import math
 import os
 from pathlib import Path
 import re
+import struct
 import sys
 import tempfile
 import threading
 import time
-from typing import Any, Callable, Mapping
+from typing import Any, Callable, Iterator, Mapping
 from urllib import error, parse, request
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -220,57 +221,78 @@ def _fetch_live_v5_admin_json(
     *,
     endpoint_idx: int = 0,
 ) -> dict[str, Any]:
-    """Execute a live V5 management-listener GET without writing per-request evidence files."""
+    """Execute an evidence-free V5 management GET sharing Client's exact signing and status mapping."""
 
     ep_idx = endpoint_idx % len(client.admin_endpoints)
-    if not path.startswith("/rustfs/admin/v5/") or client.admin_endpoints[ep_idx] in client.endpoints:
-        raise ProbeError("Expected V5 on a distinct management listener", "BLOCKED")
-    url = client.admin_endpoints[ep_idx] + path
-    now = datetime.now(timezone.utc)
-    stamp, day = now.strftime("%Y%m%dT%H%M%SZ"), now.strftime("%Y%m%d")
-    host = parse.urlsplit(url).netloc
-    payload = hashlib.sha256(b"").hexdigest()
-    headers = {"host": host, "x-amz-content-sha256": payload, "x-amz-date": stamp}
-    if client.session:
-        headers["x-amz-security-token"] = client.session
-    signed = ";".join(sorted(headers))
-    canonical_uri, canonical_query = canonical_sigv4_target(path)
-    canonical = "GET\n" + canonical_uri + "\n" + canonical_query + "\n"
-    canonical += "".join(f"{k}:{headers[k]}\n" for k in sorted(headers))
-    canonical += "\n" + signed + "\n" + payload
-    scope = f"{day}/{client.region}/s3/aws4_request"
-    msg = "AWS4-HMAC-SHA256\n" + stamp + "\n" + scope + "\n" + hashlib.sha256(canonical.encode()).hexdigest()
-    signing_key = ("AWS4" + client.secret).encode()
-    for part in (day, client.region, "s3", "aws4_request"):
-        signing_key = hmac.new(signing_key, part.encode(), hashlib.sha256).digest()
-    sig = hmac.new(signing_key, msg.encode(), hashlib.sha256).hexdigest()
-    headers["Authorization"] = (
-        f"AWS4-HMAC-SHA256 Credential={client.access}/{scope}, SignedHeaders={signed}, Signature={sig}"
-    )
-    try:
-        response = opener.open(request.Request(url, headers=headers, method="GET"), timeout=client.timeout)
-    except error.HTTPError as exc:
-        response = exc
-    with response:
-        status = response.code
-        raw = response.read(8 * 1024 * 1024 + 1)
-    if len(raw) > 8 * 1024 * 1024:
-        raise ProbeError("Admin poll response exceeded 8 MiB limit", "FAIL")
-    if status != 200:
-        raise ProbeError(f"Admin poll returned HTTP {status}", "FAIL")
-    parsed = json.loads(raw)
-    if not isinstance(parsed, dict):
-        raise ProbeError("Admin poll returned non-object JSON", "FAIL")
-    return parsed
+    return client.admin_no_evidence(path, endpoint_index=ep_idx, opener=opener)
+
+
+def _fetch_consistent_scanner_status(
+    admin: Any,
+    *,
+    opener: Any = None,
+    save_evidence: bool = True,
+) -> dict[str, Any]:
+    """Fetch a node-consistent or fleet-aggregated /rustfs/admin/v5/scanner?view=DETAIL snapshot.
+
+    Never round-robins a single monotonic counter stream across different process-local
+    nodes: when ``admin`` is a multi-endpoint ``Client``, aggregates ``fleet_source_work``
+    across all management endpoints (matching ``_fleet_scanner_status``).
+    """
+
+    path = "/rustfs/admin/v5/scanner?view=DETAIL"
+    if isinstance(admin, Client):
+        n_eps = len(admin.admin_endpoints)
+        first = (
+            admin.admin(path, endpoint_index=0)
+            if save_evidence
+            else _fetch_live_v5_admin_json(admin, path, opener, endpoint_idx=0)
+        )
+        if n_eps <= 1 or not isinstance(first.get("metrics"), Mapping):
+            return first
+        nodes = [first] + [
+            (
+                admin.admin(path, endpoint_index=idx)
+                if save_evidence
+                else _fetch_live_v5_admin_json(admin, path, opener, endpoint_idx=idx)
+            )
+            for idx in range(1, n_eps)
+        ]
+        parsed_nodes = [parse_scanner_status(node) for node in nodes]
+        totals: dict[str, dict[str, int]] = {}
+        for source in SCANNER_WORK_SOURCES:
+            if all(pn["work_sources"][source]["present"] for pn in parsed_nodes):
+                totals[source] = {
+                    field: sum(pn["work_sources"][source][field] for pn in parsed_nodes)
+                    for field in ("checked", "queued", "executed", "failed", "skipped", "missed")
+                }
+        leader = next(
+            (
+                node
+                for node in nodes
+                if isinstance(node.get("metrics"), Mapping)
+                and node["metrics"].get("leader_lock_held_by_this_process")
+            ),
+            first,
+        )
+        return {
+            **leader,
+            "fleet_source_work": totals,
+            "source_work_endpoints": list(admin.admin_endpoints),
+        }
+    return admin.admin(path)
+
+
+_POLL_EVENT_STRUCT = struct.Struct("<idqdqi")
 
 
 class _ChaosActivitySampler:
     """Samples Scanner and EC Heal progress strictly while a foreground workload is active.
 
     Uses an evidence-free V5 management read path when backed by a live ``Client`` (avoiding
-    one ``Evidence.save`` file write per 5 ms request), coalesces consecutive unchanged
-    steady-state polls in ``O(1)`` memory while preserving exact transition boundaries,
-    bounds retained samples per workload, and discards any observation completing after
+    one ``Evidence.save`` file write per 5 ms request), samples a consistent fleet-wide
+    aggregate across multi-node clusters, preserves transition boundaries and discontinuity
+    markers under bounded sample compaction, and discards any observation completing after
     workload exit.
     """
 
@@ -284,7 +306,7 @@ class _ChaosActivitySampler:
         clock_fn: Callable[[], float],
         interval_seconds: float = 0.005,
         join_timeout_seconds: float = 5.0,
-        max_samples_per_workload: int = 256,
+        max_samples_per_workload: int = 4096,
     ) -> None:
         self._admin = admin
         self._fault_controller = fault_controller
@@ -337,10 +359,9 @@ class _ChaosActivitySampler:
         buf.append((scan_pt, heal_pt))
         if len(buf) <= self._max_samples_per_workload:
             return
-        # 1) Prefer evicting the interior steady-state duplicate whose removal leaves the
-        # smallest time gap so retained steady checkpoints stay spread across all sub-windows
-        # (including translated post-setup benchmark sub-windows) while preserving every
-        # counter/state transition boundary.
+        # 1) Prefer evicting an interior steady-state duplicate (sig(i-1) == sig(i) == sig(i+1)),
+        # which NEVER removes any counter/state transition boundary while keeping steady
+        # checkpoints spread across all sub-windows.
         best_steady_idx: int | None = None
         best_steady_gap = float("inf")
         for cand in range(1, len(buf) - 1):
@@ -357,8 +378,9 @@ class _ChaosActivitySampler:
         if best_steady_idx is not None:
             buf.pop(best_steady_idx)
             return
-        # 2) All retained points are transitions: preserve index 0..3 (initial baseline +
-        # first advancing transition), any error/non-degraded observation, and latest tail.
+        # 2) If distinct transitions exceed max_samples_per_workload, mark an explicit
+        # discontinuity on the following sample so nonconsecutive observations are NEVER
+        # treated as a contiguous advancing interval to infer false overlap.
         evict_idx: int | None = None
         for cand in range(4, len(buf) - 2):
             if not self._is_anomalous_pair(buf[cand]):
@@ -367,7 +389,43 @@ class _ChaosActivitySampler:
         if evict_idx is None and len(buf) > 4:
             evict_idx = 4
         if evict_idx is not None:
+            if evict_idx + 1 < len(buf):
+                buf[evict_idx + 1][0]["discontinuity_before"] = True
+                buf[evict_idx + 1][1]["discontinuity_before"] = True
             buf.pop(evict_idx)
+
+    def refine_workload_window(
+        self,
+        workload_id: str,
+        bench_start_secs: float | None,
+        bench_end_secs: float | None,
+    ) -> None:
+        """Prune out-of-benchmark setup/teardown observations once translated bounds are known."""
+
+        with self._lock:
+            buf = self._samples_by_workload.get(workload_id)
+            if not buf:
+                return
+            if bench_start_secs is None or bench_end_secs is None or bench_end_secs <= bench_start_secs:
+                self._samples_by_workload[workload_id] = []
+                return
+            bs = float(bench_start_secs)
+            be = float(bench_end_secs)
+            kept: list[tuple[dict[str, Any], dict[str, Any]]] = []
+            dropped_since_last = False
+            for s_pt, h_pt in buf:
+                s0 = float(s_pt["sampled_start_secs"])
+                s1 = float(s_pt["sampled_at_secs"])
+                if bs - 1e-6 <= s0 and s1 <= be + 1e-6:
+                    if dropped_since_last and kept:
+                        s_pt = {**s_pt, "discontinuity_before": True}
+                        h_pt = {**h_pt, "discontinuity_before": True}
+                    kept.append((s_pt, h_pt))
+                    dropped_since_last = False
+                else:
+                    if kept:
+                        dropped_since_last = True
+            self._samples_by_workload[workload_id] = kept
 
     def start(self) -> None:
         self._stop.clear()
@@ -399,7 +457,6 @@ class _ChaosActivitySampler:
             if is_live_client
             else None
         )
-        step = 0
         while not self._stop.is_set():
             self._wake.wait(timeout=0.01)
             if self._stop.is_set():
@@ -412,16 +469,11 @@ class _ChaosActivitySampler:
             wid, wl_start = active
             s_start = max(0.0, self._clock_fn() - self._phase_start)
             try:
-                if is_live_client:
-                    st_raw = _fetch_live_v5_admin_json(
-                        self._admin,
-                        "/rustfs/admin/v5/scanner?view=DETAIL",
-                        opener,
-                        endpoint_idx=step,
-                    )
-                else:
-                    st_raw = self._admin.admin("/rustfs/admin/v5/scanner?view=DETAIL")
-                step += 1
+                st_raw = _fetch_consistent_scanner_status(
+                    self._admin,
+                    opener=opener,
+                    save_evidence=False,
+                )
                 parsed_st = parse_scanner_status(st_raw)
                 obs_raw = dict(
                     self._fault_controller(
@@ -528,6 +580,7 @@ class AdminSnapshotPoller:
         sleep_fn: Callable[[float], None] = time.sleep,
         time_origin: float | None = None,
         max_evidence_samples: int = 8,
+        max_memory_events: int = 16384,
     ) -> None:
         if concurrency < 1:
             raise ValueError("AdminSnapshotPoller requires concurrency >= 1")
@@ -541,6 +594,7 @@ class AdminSnapshotPoller:
         self._sleep_fn = sleep_fn
         self._time_origin = time_origin
         self._max_evidence_samples = max(1, int(max_evidence_samples))
+        self._max_memory_events = max(128, int(max_memory_events))
         self._stop = threading.Event()
         self._all_started = threading.Event()
         self._wave_barrier: threading.Barrier | None = None
@@ -558,11 +612,43 @@ class AdminSnapshotPoller:
         self._worker_stats: list[dict[str, Any]] = []
         self._workload_stats: dict[str, dict[str, Any]] = {}
         self._poll_events: list[tuple[int, float, int, float, int, bool]] = []
+        self._event_spool: Any | None = None
+        self._closed = False
         self._sampled_polls: list[dict[str, Any]] = []
 
     def _next_seq_locked(self) -> int:
         self._event_seq += 1
         return self._event_seq
+
+    def _iter_recorded_events_locked(self) -> Iterator[tuple[int, float, int, float, int, bool]]:
+        if self._event_spool is not None:
+            self._event_spool.seek(0)
+            chunk_bytes = _POLL_EVENT_STRUCT.size * 2048
+            while True:
+                buf = self._event_spool.read(chunk_bytes)
+                if not buf:
+                    break
+                for w_id, rs, s_sq, re_s, e_sq, ok_i in _POLL_EVENT_STRUCT.iter_unpack(buf):
+                    yield (int(w_id), float(rs), int(s_sq), float(re_s), int(e_sq), bool(ok_i))
+        yield from self._poll_events
+
+    def _reset_recorded_events_locked(
+        self,
+        keep_tail: list[tuple[int, float, int, float, int, bool]],
+    ) -> None:
+        self._poll_events = keep_tail
+        if self._event_spool is not None:
+            self._event_spool.seek(0)
+            self._event_spool.truncate(0)
+
+    def _close_event_spool_locked(self) -> None:
+        spool = self._event_spool
+        self._event_spool = None
+        if spool is not None:
+            try:
+                spool.close()
+            except OSError:
+                pass
 
     @property
     def alive_threads(self) -> tuple[threading.Thread, ...]:
@@ -581,10 +667,13 @@ class AdminSnapshotPoller:
                     "orig_exit_secs": None,
                     "enter_seq": seq,
                     "exit_seq": None,
+                    "finalized": False,
                     "requests_completed": 0,
                     "error_count": 0,
                     "active_worker_ids": set(),
                     "peak_in_flight": 0,
+                    "concurrent_20way_intervals": [],
+                    "per_worker_fg_counts": {},
                 },
             )
 
@@ -608,15 +697,15 @@ class AdminSnapshotPoller:
         orig_exit_secs: float | None = None,
         enter_seq: int | None = None,
         exit_seq: int | None = None,
-    ) -> tuple[int, int, set[int], int]:
-        """Compute (requests, errors, active_worker_ids, peak_in_flight) from clipped post-drain intervals."""
+    ) -> tuple[int, int, set[int], int, list[list[float]], dict[int, int]]:
+        """Compute completions (`e_pt <= end_bound`), clipped post-drain peak, and 20-way intervals."""
 
         if we is not None and we <= ws:
-            return 0, 0, set(), 0
+            return 0, 0, set(), 0, [], {}
         eff_we = (
             float(we)
             if we is not None
-            else max([re_s for _, _, _, re_s, _, _ in self._poll_events], default=ws + 1e-6)
+            else max([re_s for _, _, _, re_s, _, _ in self._iter_recorded_events_locked()], default=ws + 1e-6)
         )
         if enter_seq is not None and orig_enter_secs is not None and abs(ws - orig_enter_secs) <= 1e-9:
             start_bound = (ws, enter_seq)
@@ -635,7 +724,7 @@ class AdminSnapshotPoller:
         # Wait until all pre-window (setup) polls already in flight at start_bound have drained
         # so overlapping setup polls cannot inflate active_workers or peak_in_flight.
         drain_bound = start_bound
-        for _wid_w, rs, s_seq, re_s, e_seq, _ok in self._poll_events:
+        for _wid_w, rs, s_seq, re_s, e_seq, _ok in self._iter_recorded_events_locked():
             s_pt = (rs, s_seq)
             e_pt = (re_s, e_seq)
             if s_pt < start_bound and e_pt > start_bound:
@@ -646,8 +735,9 @@ class AdminSnapshotPoller:
         reqs = 0
         errs = 0
         active_ids: set[int] = set()
+        per_worker_fg: dict[int, int] = {}
         sweep_events: list[tuple[float, int, int]] = []
-        for wid_worker, rs, s_seq, re_s, e_seq, ok in self._poll_events:
+        for wid_worker, rs, s_seq, re_s, e_seq, ok in self._iter_recorded_events_locked():
             s_pt = (rs, s_seq)
             e_pt = (re_s, e_seq)
             if s_pt < start_bound or s_pt > end_bound:
@@ -657,10 +747,14 @@ class AdminSnapshotPoller:
             if c_end <= c_start:
                 continue
             if ok:
-                reqs += 1
-                active_ids.add(wid_worker)
+                # Retain clipped intervals for in-flight peak and 20-way overlap windows,
+                # while counting completions and active workers strictly when e_pt <= end_bound.
                 sweep_events.append((c_start[0], c_start[1], 1))
                 sweep_events.append((c_end[0], c_end[1], -1))
+                if e_pt <= end_bound:
+                    reqs += 1
+                    active_ids.add(wid_worker)
+                    per_worker_fg[wid_worker] = per_worker_fg.get(wid_worker, 0) + 1
             else:
                 errs += 1
 
@@ -668,61 +762,31 @@ class AdminSnapshotPoller:
         sweep_events.sort(key=lambda item: (item[0], item[1], item[2]))
         cur_in_flight = 0
         peak = 0
+        enter_20way_ts: float | None = None
+        intervals_20way: list[list[float]] = []
         for _ts, _sq, delta in sweep_events:
+            prev_in_flight = cur_in_flight
             cur_in_flight += delta
             if cur_in_flight > peak:
                 peak = cur_in_flight
-        return reqs, errs, active_ids, peak
+            if prev_in_flight < CHAOS_MIN_ADMIN_POLL_CONCURRENCY <= cur_in_flight:
+                enter_20way_ts = _ts
+            elif prev_in_flight >= CHAOS_MIN_ADMIN_POLL_CONCURRENCY > cur_in_flight:
+                if enter_20way_ts is not None and _ts > enter_20way_ts:
+                    if intervals_20way and abs(enter_20way_ts - intervals_20way[-1][1]) <= 1e-9:
+                        intervals_20way[-1][1] = _ts
+                    else:
+                        intervals_20way.append([enter_20way_ts, _ts])
+                enter_20way_ts = None
+        return reqs, errs, active_ids, peak, intervals_20way, per_worker_fg
 
     def _recompute_foreground_worker_totals_locked(self) -> None:
         for row in self._worker_stats:
             row["foreground_requests_completed"] = 0
-        window_bounds: list[tuple[tuple[float, int], tuple[float, int], tuple[float, int]]] = []
         for w in self._workload_stats.values():
-            ws = w["window_start_secs"]
-            we = w["window_end_secs"]
-            if we is not None and we <= ws:
-                continue
-            eff_we = (
-                float(we)
-                if we is not None
-                else max([re_s for _, _, _, re_s, _, _ in self._poll_events], default=ws + 1e-6)
-            )
-            if w.get("enter_seq") is not None and w.get("orig_enter_secs") is not None and abs(ws - w["orig_enter_secs"]) <= 1e-9:
-                sb = (ws, int(w["enter_seq"]))
-            else:
-                sb = (ws - 1e-9, -1)
-            if (
-                w.get("exit_seq") is not None
-                and we is not None
-                and w.get("orig_exit_secs") is not None
-                and abs(eff_we - w["orig_exit_secs"]) <= 1e-9
-            ):
-                eb = (eff_we, int(w["exit_seq"]))
-            else:
-                eb = (eff_we + 1e-9, self._event_seq + 1)
-            db = sb
-            for _ww, rs, s_seq, re_s, e_seq, _ok in self._poll_events:
-                s_pt = (rs, s_seq)
-                e_pt = (re_s, e_seq)
-                if s_pt < sb and e_pt > sb:
-                    cand = min(e_pt, eb)
-                    if cand > db:
-                        db = cand
-            window_bounds.append((sb, db, eb))
-
-        if not window_bounds:
-            return
-        for wid_worker, rs, s_seq, re_s, e_seq, ok in self._poll_events:
-            if not ok:
-                continue
-            s_pt = (rs, s_seq)
-            e_pt = (re_s, e_seq)
-            if any(
-                s_pt >= sb and s_pt <= eb and min(e_pt, eb) > max(s_pt, db)
-                for sb, db, eb in window_bounds
-            ):
-                self._worker_stats[wid_worker]["foreground_requests_completed"] += 1
+            for w_idx, cnt in (w.get("per_worker_fg_counts") or {}).items():
+                if 0 <= w_idx < len(self._worker_stats):
+                    self._worker_stats[w_idx]["foreground_requests_completed"] += int(cnt)
 
     def refine_foreground_window(
         self,
@@ -743,7 +807,7 @@ class AdminSnapshotPoller:
                 orig_ex = existing.get("orig_exit_secs") if existing else None
                 en_seq = existing.get("enter_seq") if existing else None
                 ex_seq = existing.get("exit_seq") if existing else None
-                reqs, errs, active_ids, peak = self._compute_window_overlap_locked(
+                reqs, errs, active_ids, peak, iv_20way, per_w_fg = self._compute_window_overlap_locked(
                     ws=bs,
                     we=be,
                     orig_enter_secs=orig_en,
@@ -758,12 +822,22 @@ class AdminSnapshotPoller:
                     "orig_exit_secs": orig_ex,
                     "enter_seq": en_seq,
                     "exit_seq": ex_seq,
+                    "finalized": True,
                     "requests_completed": reqs,
                     "error_count": errs,
                     "active_worker_ids": active_ids,
                     "peak_in_flight": peak,
+                    "concurrent_20way_intervals": iv_20way,
+                    "per_worker_fg_counts": per_w_fg,
                 }
             self._recompute_foreground_worker_totals_locked()
+            # Discard finalized workload events from memory and spool immediately when no
+            # active or unfinalized workload remains, retaining only a small tail for next-window drain checks.
+            if self._current_workload_id is None and all(
+                w.get("finalized") for w in self._workload_stats.values()
+            ):
+                tail_cap = max(64, self.concurrency * 2)
+                self._reset_recorded_events_locked(self._poll_events[-tail_cap:])
 
     def _poll_live_client(self, worker_idx: int, step: int, path: str, opener: Any) -> None:
         _fetch_live_v5_admin_json(self._admin, path, opener, endpoint_idx=worker_idx + step)
@@ -788,9 +862,30 @@ class AdminSnapshotPoller:
         elapsed_s: float,
         err_msg: str | None,
     ) -> None:
-        self._poll_events.append(
-            (worker_idx, req_start_secs, start_seq, req_end_secs, end_seq, err_msg is None)
-        )
+        event_row = (worker_idx, req_start_secs, start_seq, req_end_secs, end_seq, err_msg is None)
+        if not self._closed:
+            if self._current_workload_id is None and all(
+                w.get("finalized") for w in self._workload_stats.values()
+            ):
+                tail_cap = max(64, self.concurrency * 4)
+                self._poll_events.append(event_row)
+                if len(self._poll_events) > tail_cap:
+                    del self._poll_events[: len(self._poll_events) - tail_cap]
+            else:
+                self._poll_events.append(event_row)
+                if len(self._poll_events) >= self._max_memory_events:
+                    if self._event_spool is None:
+                        self._event_spool = tempfile.TemporaryFile(mode="w+b")
+                    tail_keep = max(64, self.concurrency * 2)
+                    flush_rows = self._poll_events[:-tail_keep]
+                    self._event_spool.seek(0, os.SEEK_END)
+                    self._event_spool.write(
+                        b"".join(
+                            _POLL_EVENT_STRUCT.pack(w_i, rs, s_sq, re_s, e_sq, 1 if ok_b else 0)
+                            for w_i, rs, s_sq, re_s, e_sq, ok_b in flush_rows
+                        )
+                    )
+                    self._poll_events = self._poll_events[-tail_keep:]
         wrec = self._worker_stats[worker_idx]
         if wrec["first_start_secs"] is None or req_start_secs < wrec["first_start_secs"]:
             wrec["first_start_secs"] = req_start_secs
@@ -902,6 +997,8 @@ class AdminSnapshotPoller:
         if self._time_origin is None:
             self._time_origin = self._clock_fn()
         with self._lock:
+            self._close_event_spool_locked()
+            self._closed = False
             self._started_workers = 0
             self._event_seq = 0
             self._in_flight = 0
@@ -947,20 +1044,29 @@ class AdminSnapshotPoller:
         alive = [thread for thread in self._threads if thread.is_alive()]
         self._threads = alive
         with self._lock:
-            for wid, wstat in self._workload_stats.items():
-                reqs, errs, active_ids, peak = self._compute_window_overlap_locked(
-                    ws=wstat["window_start_secs"],
-                    we=wstat["window_end_secs"],
-                    orig_enter_secs=wstat.get("orig_enter_secs"),
-                    orig_exit_secs=wstat.get("orig_exit_secs"),
-                    enter_seq=wstat.get("enter_seq"),
-                    exit_seq=wstat.get("exit_seq"),
-                )
-                wstat["requests_completed"] = reqs
-                wstat["error_count"] = errs
-                wstat["active_worker_ids"] = active_ids
-                wstat["peak_in_flight"] = peak
-            self._recompute_foreground_worker_totals_locked()
+            try:
+                for wid, wstat in self._workload_stats.items():
+                    if not wstat.get("finalized"):
+                        reqs, errs, active_ids, peak, iv_20way, per_w_fg = self._compute_window_overlap_locked(
+                            ws=wstat["window_start_secs"],
+                            we=wstat["window_end_secs"],
+                            orig_enter_secs=wstat.get("orig_enter_secs"),
+                            orig_exit_secs=wstat.get("orig_exit_secs"),
+                            enter_seq=wstat.get("enter_seq"),
+                            exit_seq=wstat.get("exit_seq"),
+                        )
+                        wstat["requests_completed"] = reqs
+                        wstat["error_count"] = errs
+                        wstat["active_worker_ids"] = active_ids
+                        wstat["peak_in_flight"] = peak
+                        wstat["concurrent_20way_intervals"] = iv_20way
+                        wstat["per_worker_fg_counts"] = per_w_fg
+                        wstat["finalized"] = True
+                self._recompute_foreground_worker_totals_locked()
+            finally:
+                self._closed = True
+                self._poll_events = []
+                self._close_event_spool_locked()
             worker_activity = [dict(row) for row in self._worker_stats]
             active_workers = sum(1 for row in worker_activity if row["requests_completed"] > 0)
             fg_active_workers = sum(1 for row in worker_activity if row["foreground_requests_completed"] > 0)
@@ -973,6 +1079,7 @@ class AdminSnapshotPoller:
                     "error_count": wstat["error_count"],
                     "active_workers": len(wstat["active_worker_ids"]),
                     "peak_in_flight": wstat["peak_in_flight"],
+                    "concurrent_20way_intervals": list(wstat.get("concurrent_20way_intervals") or []),
                 }
                 for wid, wstat in self._workload_stats.items()
             }
@@ -1338,7 +1445,7 @@ class LivePerfGateDriver:
                         current_mode = mode
                     snap_start = collector.collect_once()
                     status_before = (
-                        admin.admin("/rustfs/admin/v5/scanner?view=DETAIL") if mode == "C" else {}
+                        _fetch_consistent_scanner_status(admin) if mode == "C" else {}
                     )
                     workloads = []
                     for method in self.profile.methods:
@@ -1358,7 +1465,7 @@ class LivePerfGateDriver:
                                 )
                             )
                     status_after = (
-                        admin.admin("/rustfs/admin/v5/scanner?view=DETAIL") if mode == "C" else {}
+                        _fetch_consistent_scanner_status(admin) if mode == "C" else {}
                     )
                     snap_end = collector.collect_once()
                     phases.append(
@@ -1396,7 +1503,7 @@ class LivePerfGateDriver:
                     env["RUSTFS_SCANNER_SPEED"] = speed
                     self._apply_cluster_env(env, admin)
                     snap_start = collector.collect_once()
-                    st_before = parse_scanner_status(admin.admin("/rustfs/admin/v5/scanner?view=DETAIL"))
+                    st_before = parse_scanner_status(_fetch_consistent_scanner_status(admin))
                     t0 = self._clock_fn()
                     wl = self._run_tracked_warp(
                         "mixed",
@@ -1410,7 +1517,7 @@ class LivePerfGateDriver:
                         warp_bin=self.warp_bin,
                     )
                     elapsed_s = max(0.001, self._clock_fn() - t0)
-                    raw_after = admin.admin("/rustfs/admin/v5/scanner?view=DETAIL")
+                    raw_after = _fetch_consistent_scanner_status(admin)
                     snap_end = collector.collect_once()
                     st_after = parse_scanner_status(raw_after)
                     scanned_delta = max(0, st_after["objects_scanned"] - st_before["objects_scanned"])
@@ -1432,7 +1539,7 @@ class LivePerfGateDriver:
                 target_hours = 24.0 if case_id.endswith("24h") else 6.0
                 min_windows = max(4, int(os.environ.get("RUSTFS_SOAK_MIN_WINDOWS", "4")))
                 self._apply_cluster_env(dict(DEFAULT_ALL_IN_ONE_ENV), admin)
-                status_before = admin.admin("/rustfs/admin/v5/scanner?view=DETAIL")
+                status_before = _fetch_consistent_scanner_status(admin)
                 soak_samples: list[dict[str, Any]] = []
                 start_mono = self._clock_fn()
                 idx = 0
@@ -1454,7 +1561,7 @@ class LivePerfGateDriver:
                         warp_bin=self.warp_bin,
                     )
                     host_snap = collector.collect_once()
-                    st_raw = admin.admin("/rustfs/admin/v5/scanner?view=DETAIL")
+                    st_raw = _fetch_consistent_scanner_status(admin)
                     st = parse_scanner_status(st_raw)
                     node_metrics: dict[str, dict[str, Any]] = {}
                     node_errors: dict[str, str] = {}
@@ -1506,7 +1613,7 @@ class LivePerfGateDriver:
                                 cleanup_status="FAIL",
                             )
 
-                status_after = admin.admin("/rustfs/admin/v5/scanner?view=DETAIL")
+                status_after = _fetch_consistent_scanner_status(admin)
                 final_usage = admin.admin("/rustfs/admin/v5/dataUsage?view=DETAIL")
                 collector.stop()
                 cleanup_report = self._cleanup_cluster(admin)
@@ -1595,6 +1702,7 @@ class LivePerfGateDriver:
                                     if activity_sampler is not None:
                                         activity_sampler.enter_workload(workload_id, wl_start)
                                     try:
+                                        warp_invoked_phase_s = max(wl_start, self._clock_fn() - phase_start)
                                         wl = dict(
                                             self._run_tracked_warp(
                                                 method,
@@ -1620,8 +1728,39 @@ class LivePerfGateDriver:
                                     wl["wrapper_phase_end_secs"] = wl_end
                                     wrapper_dur = max(0.0, wl_end - wl_start)
                                     # Translate Warp's independently measured benchmark bounds into the phase
-                                    # clock for chaos-overlap checks; never use unaligned wrapper bounds (which
-                                    # include fixture preparation and teardown) as chaos-overlap bounds.
+                                    # clock using the monotonic subprocess anchor captured alongside
+                                    # process_wall_start_s (excluding pre-subprocess wrapper setup).
+                                    proc_anchor_s = warp_invoked_phase_s
+                                    proc_anchor_end_s = wl_end
+                                    raw_p_phase_s = wl.get("process_phase_start_secs")
+                                    raw_p_mono_s = wl.get("process_mono_start_s")
+                                    raw_p_mono_e = wl.get("process_mono_end_s")
+                                    if (
+                                        isinstance(raw_p_phase_s, (int, float))
+                                        and not isinstance(raw_p_phase_s, bool)
+                                        and math.isfinite(float(raw_p_phase_s))
+                                    ):
+                                        proc_anchor_s = max(wl_start, float(raw_p_phase_s))
+                                    elif (
+                                        isinstance(raw_p_mono_s, (int, float))
+                                        and not isinstance(raw_p_mono_s, bool)
+                                        and math.isfinite(float(raw_p_mono_s))
+                                    ):
+                                        cand_mono_s = float(raw_p_mono_s) - phase_start
+                                        if self._clock_fn is time.monotonic or (
+                                            wl_start - 1e-6 <= cand_mono_s <= wl_end + 1e-6
+                                        ):
+                                            proc_anchor_s = max(wl_start, cand_mono_s)
+                                    if (
+                                        isinstance(raw_p_mono_e, (int, float))
+                                        and not isinstance(raw_p_mono_e, bool)
+                                        and math.isfinite(float(raw_p_mono_e))
+                                    ):
+                                        cand_mono_e = float(raw_p_mono_e) - phase_start
+                                        if self._clock_fn is time.monotonic or (
+                                            proc_anchor_s <= cand_mono_e <= wl_end + 1e-6
+                                        ):
+                                            proc_anchor_end_s = min(wl_end, max(proc_anchor_s, cand_mono_e))
                                     bounds_independent = wl.get("benchmark_bounds_independent") is not False
                                     bench_phase_s: float | None = None
                                     bench_phase_e: float | None = None
@@ -1660,8 +1799,12 @@ class LivePerfGateDriver:
                                         ):
                                             off_s = max(0.0, float(b_epoch_s) - float(p_wall_s))
                                             span_s = float(b_epoch_e) - float(b_epoch_s)
-                                            cand_s = wl_start + off_s
-                                            cand_e = min(wl_end, cand_s + span_s) if wl_end > cand_s else (cand_s + span_s)
+                                            cand_s = proc_anchor_s + off_s
+                                            cand_e = (
+                                                min(proc_anchor_end_s, cand_s + span_s)
+                                                if proc_anchor_end_s > cand_s
+                                                else (cand_s + span_s)
+                                            )
                                             if cand_e > cand_s:
                                                 bench_phase_s, bench_phase_e = cand_s, cand_e
                                         elif (
@@ -1674,8 +1817,12 @@ class LivePerfGateDriver:
                                             and math.isfinite(float(b_dur))
                                             and float(b_dur) > 0.0
                                         ):
-                                            cand_s = wl_start + float(b_offset)
-                                            cand_e = min(wl_end, cand_s + float(b_dur)) if wl_end > cand_s else (cand_s + float(b_dur))
+                                            cand_s = proc_anchor_s + float(b_offset)
+                                            cand_e = (
+                                                min(proc_anchor_end_s, cand_s + float(b_dur))
+                                                if proc_anchor_end_s > cand_s
+                                                else (cand_s + float(b_dur))
+                                            )
                                             if cand_e > cand_s:
                                                 bench_phase_s, bench_phase_e = cand_s, cand_e
                                         elif (
@@ -1700,10 +1847,18 @@ class LivePerfGateDriver:
                                                 bench_phase_s,
                                                 bench_phase_e,
                                             )
+                                        if activity_sampler is not None:
+                                            activity_sampler.refine_workload_window(
+                                                str(wl["workload_id"]),
+                                                bench_phase_s,
+                                                bench_phase_e,
+                                            )
                                     else:
                                         wl["chaos_overlap_bounds_aligned"] = False
                                         if poller is not None:
                                             poller.refine_foreground_window(str(wl["workload_id"]), None, None)
+                                        if activity_sampler is not None:
+                                            activity_sampler.refine_workload_window(str(wl["workload_id"]), None, None)
 
                                     has_own_observed_bounds = (
                                         wl.get("observed_window_start_secs") is not None

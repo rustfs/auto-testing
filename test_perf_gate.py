@@ -453,6 +453,11 @@ def _healthy_chaos_degraded_phases(
                     "error_count": 0,
                     "active_workers": active_w,
                     "peak_in_flight": active_w,
+                    "concurrent_20way_intervals": (
+                        [[float(wl["window_start_secs"]) + 0.05, float(wl["window_end_secs"]) - 0.05]]
+                        if active_w >= 20 and per_wl_reqs > 0
+                        else []
+                    ),
                 }
                 for wl in wls
             }
@@ -1526,9 +1531,9 @@ class ChaosDegradedForegroundPerfGateTests(unittest.TestCase):
 
         def fake_warp(method: str, **_kwargs: object) -> dict:
             t0 = clock["now"]
-            for _ in range(5):
-                _t.sleep(0.011)
-                clock["now"] += 0.4
+            for _ in range(40):
+                _t.sleep(0.0015)
+                clock["now"] += 0.05
             t1 = clock["now"]
             dur = round(t1 - t0, 6)
             return {
@@ -3327,6 +3332,7 @@ class ChaosDegradedForegroundPerfGateTests(unittest.TestCase):
         put_wid = shifted_ov[1]["workloads"][0]["workload_id"]
         shifted_ov[1]["admin_polling"]["workload_overlap"][put_wid]["window_start_secs"] = 50.0
         shifted_ov[1]["admin_polling"]["workload_overlap"][put_wid]["window_end_secs"] = 56.0
+        shifted_ov[1]["admin_polling"]["workload_overlap"][put_wid]["concurrent_20way_intervals"] = [[50.1, 55.9]]
         res_shifted_ov = evaluate_chaos_degraded_foreground_abba(shifted_ov)
         self.assertFalse(res_shifted_ov["passed"])
         self.assertTrue(
@@ -3554,6 +3560,9 @@ class ChaosDegradedForegroundPerfGateTests(unittest.TestCase):
         ov_untagged[1]["admin_polling"]["workload_overlap"][ov_untagged[1]["workloads"][1]["workload_id"]][
             "window_end_secs"
         ] = 6.0
+        ov_untagged[1]["admin_polling"]["workload_overlap"][ov_untagged[1]["workloads"][1]["workload_id"]][
+            "concurrent_20way_intervals"
+        ] = [[0.05, 5.95]]
         for pt in ov_untagged[1]["scanner_window_samples"]:
             pt.pop("workload_id", None)
         res_ov_untagged = evaluate_chaos_degraded_foreground_abba(ov_untagged)
@@ -3562,6 +3571,361 @@ class ChaosDegradedForegroundPerfGateTests(unittest.TestCase):
             any("overlaps multiple workload windows" in f for f in res_ov_untagged["failures"]),
             res_ov_untagged["failures"],
         )
+
+    def test_review_6588618277_all_twelve_engineering_hardening_checks(self) -> None:
+        import http.server
+        import socketserver
+        import threading
+        import time as _t
+        from scripts.perf_gate.runner import _ChaosActivitySampler, _fetch_consistent_scanner_status
+        from scripts.validation_scanner_usage.client import Client, Evidence, ProbeError
+
+        # 1. [5121119359] Consistent throughput units: GET baseline 850 MiB/s vs Mode B 0 MiB/s
+        # with 3,264 ops/s must FAIL zero-byte throughput instead of passing 3264/850 == 3.84!
+        unit_mix = _healthy_chaos_degraded_phases()
+        for p in unit_mix:
+            for wl in p["workloads"]:
+                if wl["method"] == "get":
+                    if p["mode"] == "A":
+                        wl["throughput_mib_s"] = 850.0
+                        wl["ops_per_sec"] = 3400.0
+                    else:
+                        wl["throughput_mib_s"] = 0.0
+                        wl["ops_per_sec"] = 3264.0
+        res_unit_mix = evaluate_chaos_degraded_foreground_abba(unit_mix)
+        self.assertFalse(res_unit_mix["passed"])
+        self.assertTrue(
+            any("positive byte throughput_mib_s > 0" in f for f in res_unit_mix["failures"]),
+            res_unit_mix["failures"],
+        )
+
+        # 2. [5121119373] Summary parsers mark synthesized P95/P99.9 percentiles and chaos gate rejects them.
+        synth_sum = parse_warp_summary_json(
+            json.dumps(
+                {
+                    "total": {
+                        "throughput": {"obj_per_sec": 500.0, "bytes_per_sec": 10 * 1024 * 1024},
+                        "latencies": {"avg_ms": 2.0, "p50_ms": 1.5, "p90_ms": 3.0, "p99_ms": 6.0, "max_ms": 40.0},
+                        "total_requests": 500,
+                    }
+                }
+            ),
+            method="get",
+            object_size="4KiB",
+            concurrency=16,
+        )
+        self.assertEqual(synth_sum["synthesized_percentiles"], ["p95", "p999"])
+        synth_phases = _healthy_chaos_degraded_phases()
+        synth_phases[0]["workloads"][1]["synthesized_percentiles"] = ["p95", "p999"]
+        res_synth = evaluate_chaos_degraded_foreground_abba(synth_phases)
+        self.assertFalse(res_synth["passed"])
+        self.assertTrue(
+            any("requires measured percentiles, not synthesized" in f for f in res_synth["failures"]),
+            res_synth["failures"],
+        )
+
+        # 3. [5121119379] 20-way Admin polling burst [0.05..1.5s] disjoint from advancing Scanner/Heal [2.5..5.9s] fails!
+        disjoint_triple = _healthy_chaos_degraded_phases()
+        put_wid = disjoint_triple[1]["workloads"][0]["workload_id"]
+        disjoint_triple[1]["admin_polling"]["workload_overlap"][put_wid]["concurrent_20way_intervals"] = [[0.05, 1.5]]
+        disjoint_triple[1]["scanner_window_samples"] = [
+            pt for pt in disjoint_triple[1]["scanner_window_samples"] if pt.get("workload_id") != put_wid
+        ] + [
+            {"workload_id": put_wid, "sampled_start_secs": 2.5, "sampled_at_secs": 2.6, "objects_scanned": 600, "active_ops": 300},
+            {"workload_id": put_wid, "sampled_start_secs": 5.8, "sampled_at_secs": 5.9, "objects_scanned": 750, "active_ops": 375},
+        ]
+        disjoint_triple[1]["ec_heal_fault"]["heal_window_samples"] = [
+            pt for pt in disjoint_triple[1]["ec_heal_fault"]["heal_window_samples"] if pt.get("workload_id") != put_wid
+        ] + [
+            {"workload_id": put_wid, "sampled_start_secs": 2.5, "sampled_at_secs": 2.6, "healed_items": 100, "heal_errors": 0, "degraded_pools": 1, "degraded_drives": 1},
+            {"workload_id": put_wid, "sampled_start_secs": 5.8, "sampled_at_secs": 5.9, "healed_items": 112, "heal_errors": 0, "degraded_pools": 1, "degraded_drives": 1},
+        ]
+        disjoint_triple[1]["scanner_window_samples"].sort(key=lambda r: r["sampled_at_secs"])
+        disjoint_triple[1]["ec_heal_fault"]["heal_window_samples"].sort(key=lambda r: r["sampled_at_secs"])
+        res_triple = evaluate_chaos_degraded_foreground_abba(disjoint_triple)
+        self.assertFalse(res_triple["passed"])
+        self.assertTrue(
+            any("20-way Admin polling, advancing Scanner and degraded EC Heal intervals did not overlap" in f for f in res_triple["failures"]),
+            res_triple["failures"],
+        )
+
+        # 4. [5121119386] Mismatched workload sizes across ABBA phases (put:4KiB in phases 1-2, put:4MiB in phases 3-4) fails!
+        mismatched_matrix = _healthy_chaos_degraded_phases()
+        for ph_idx in (2, 3):
+            mismatched_matrix[ph_idx]["workloads"][0]["object_size"] = "4MiB"
+        res_matrix = evaluate_chaos_degraded_foreground_abba(mismatched_matrix)
+        self.assertFalse(res_matrix["passed"])
+        self.assertTrue(
+            any("inconsistent method/size workload matrix across ABBA phases" in f for f in res_matrix["failures"]),
+            res_matrix["failures"],
+        )
+
+        # 5. [5121119406] Discontinuity marker prevents evicted intermediate transitions from fabricating overlap,
+        # and refine_workload_window prunes out-of-benchmark setup/teardown observations cleanly.
+        disc_phases = _healthy_chaos_degraded_phases()
+        for pt in disc_phases[1]["scanner_window_samples"]:
+            if pt.get("workload_id") == put_wid and pt["sampled_at_secs"] > 3.0:
+                pt["discontinuity_before"] = True
+        res_disc = evaluate_chaos_degraded_foreground_abba(disc_phases)
+        self.assertFalse(res_disc["passed"])
+        self.assertTrue(any(put_wid in f for f in res_disc["failures"]), res_disc["failures"])
+
+        comp_sampler = _ChaosActivitySampler(
+            admin=object(),
+            fault_controller=lambda _a, _s: {},
+            spec={"group": 1, "phase": 2},
+            phase_start=0.0,
+            clock_fn=lambda: 0.0,
+            max_samples_per_workload=8,
+        )
+        for i in range(12):
+            comp_sampler._commit_pair_locked(
+                "wl-disc",
+                {"workload_id": "wl-disc", "sampled_start_secs": float(i), "sampled_at_secs": float(i) + 0.1, "objects_scanned": 100 + i, "active_ops": 50 + i},
+                {"workload_id": "wl-disc", "sampled_start_secs": float(i), "sampled_at_secs": float(i) + 0.1, "healed_items": 10 + i, "heal_errors": 0, "degraded_pools": 1, "degraded_drives": 1},
+            )
+        self.assertTrue(
+            any(s.get("discontinuity_before") is True for s, _h in comp_sampler._samples_by_workload["wl-disc"])
+        )
+        comp_sampler.refine_workload_window("wl-disc", 8.5, 11.5)
+        self.assertTrue(
+            all(8.5 <= s["sampled_start_secs"] and s["sampled_at_secs"] <= 11.5 for s, _h in comp_sampler._samples_by_workload["wl-disc"])
+        )
+
+        # 6. [5121119428] & [5121119518] Post-exit completions ([1..3s] for [0..2s] window) do not count
+        # toward requests_completed/active_workers, and max_memory_events spills + discards cleanly.
+        post_exit_poller = AdminSnapshotPoller(object(), concurrency=20, max_memory_events=128, time_origin=0.0)
+        post_exit_poller._worker_stats = [
+            {"worker_id": i, "requests_completed": 1, "foreground_requests_completed": 0, "error_count": 0, "first_start_secs": 1.0, "last_end_secs": 3.0}
+            for i in range(20)
+        ]
+        post_exit_poller.enter_foreground_window("wl-post-exit", 0.0)
+        s_sqs = [post_exit_poller._next_seq_locked() for _ in range(20)]
+        post_exit_poller.exit_foreground_window("wl-post-exit", 2.0)
+        for i in range(20):
+            e_sq = post_exit_poller._next_seq_locked()
+            post_exit_poller._record_poll_outcome(
+                worker_idx=i,
+                path="/rustfs/admin/v5/dataUsage?view=DETAIL",
+                req_start_secs=1.0,
+                start_seq=s_sqs[i],
+                req_end_secs=3.0,
+                end_seq=e_sq,
+                elapsed_s=2.0,
+                err_msg=None,
+            )
+        post_exit_poller.refine_foreground_window("wl-post-exit", 0.0, 2.0)
+        pe_stats = post_exit_poller.stop()
+        self.assertEqual(pe_stats["workload_overlap"]["wl-post-exit"]["requests_completed"], 0)
+        self.assertEqual(pe_stats["workload_overlap"]["wl-post-exit"]["active_workers"], 0)
+        self.assertEqual(pe_stats["foreground_requests_completed"], 0)
+        self.assertEqual(pe_stats["workload_overlap"]["wl-post-exit"]["peak_in_flight"], 20)
+
+        spool_poller = AdminSnapshotPoller(object(), concurrency=20, max_memory_events=128, time_origin=0.0)
+        spool_poller._worker_stats = [
+            {"worker_id": i, "requests_completed": 0, "foreground_requests_completed": 0, "error_count": 0, "first_start_secs": None, "last_end_secs": None}
+            for i in range(20)
+        ]
+        spool_poller.enter_foreground_window("wl-spool", 0.0)
+        for wave in range(15):
+            w_s = 0.1 + wave * 0.2
+            w_e = w_s + 0.05
+            wave_sqs = [spool_poller._next_seq_locked() for _ in range(20)]
+            for i in range(20):
+                e_sq = spool_poller._next_seq_locked()
+                spool_poller._record_poll_outcome(
+                    worker_idx=i,
+                    path="/rustfs/admin/v5/scanner?view=DETAIL",
+                    req_start_secs=w_s,
+                    start_seq=wave_sqs[i],
+                    req_end_secs=w_e,
+                    end_seq=e_sq,
+                    elapsed_s=0.05,
+                    err_msg=None,
+                )
+        self.assertLessEqual(len(spool_poller._poll_events), 128)
+        self.assertIsNotNone(spool_poller._event_spool)
+        spool_poller.exit_foreground_window("wl-spool", 4.0)
+        spool_poller.refine_foreground_window("wl-spool", 0.0, 4.0)
+        sp_stats = spool_poller.stop()
+        self.assertIsNone(spool_poller._event_spool)
+        self.assertEqual(sp_stats["workload_overlap"]["wl-spool"]["requests_completed"], 300)
+        self.assertEqual(sp_stats["workload_overlap"]["wl-spool"]["active_workers"], 20)
+        self.assertEqual(sp_stats["workload_overlap"]["wl-spool"]["peak_in_flight"], 20)
+        self.assertTrue(len(sp_stats["workload_overlap"]["wl-spool"]["concurrent_20way_intervals"]) >= 15)
+
+        # 7. [5121119449] Subprocess anchor (`process_phase_start_secs` / `process_mono_start_s`) prevents
+        # pre-subprocess wrapper setup from shifting benchmark bounds earlier.
+        anchor_clock = {"now": 10.0}
+
+        def _anchored_warp(method: str, **_kwargs: object) -> dict:
+            # 3.0s wrapper pre-work before subprocess starts at phase t=3.0s (`clock=13.0s`)
+            anchor_clock["now"] += 3.0
+            proc_phase_anchor = anchor_clock["now"] - 10.0
+            p_wall = 1_900_000_000.0
+            # Subprocess takes 5.0s: 1.0s warp internal setup + 4.0s benchmark [4.0s..8.0s]
+            anchor_clock["now"] += 5.0
+            return {
+                "method": method,
+                "object_size": "4KiB",
+                "sample_count": 100,
+                "duration_seconds": 4.0,
+                "process_phase_start_secs": proc_phase_anchor,
+                "process_wall_start_s": p_wall,
+                "process_wall_end_s": p_wall + 5.0,
+                "benchmark_start_s": p_wall + 1.0,
+                "benchmark_end_s": p_wall + 5.0,
+                "observed_window_start_secs": p_wall + 1.0,
+                "observed_window_end_secs": p_wall + 5.0,
+                "observed_span_secs": 4.0,
+                "max_stall_secs": 0.1,
+                "throughput_mib_s": 0.0 if method in {"head", "list"} else 100.0,
+                "ops_per_sec": 20000.0,
+                "error_count": 0,
+                "error_rate": 0.0,
+                "http_503_count": 0,
+                "latency_ms": {"p50": 1.0, "p90": 2.0, "p95": 2.5, "p99": 3.0, "p999": 4.0},
+            }
+
+        with tempfile.TemporaryDirectory() as tmp:
+            drv_anchor = LivePerfGateDriver(
+                hosts=["127.0.0.1:9000"],
+                nodes=["vm000"],
+                workload_profile="smoke",
+                ssh_user="azureuser",
+                evidence=Evidence(Path(tmp) / "ev-anchor"),
+                admin_client=object(),
+                mode_switcher=lambda _e: None,
+                warp_executor=_anchored_warp,
+                collector_factory=lambda p: TelemetryCollector(["vm000"], p, interval_seconds=60.0, node_fetcher=lambda _n: {}),
+                clock_fn=lambda: anchor_clock["now"],
+                sleep_fn=lambda _s: None,
+                readiness_waiter=lambda: None,
+                fault_controller=lambda act, _s: (
+                    {"fault_injected": True, "degraded_pools": 1, "degraded_drives": 1}
+                    if act == "inject"
+                    else (
+                        {"healed_items": 10, "heal_errors": 0, "degraded_pools": 1, "degraded_drives": 1}
+                        if act == "observe"
+                        else {"fault_recovered": True}
+                    )
+                ),
+            )
+            obs_anchor = drv_anchor.run_case("perf.chaos-degraded-foreground-abba")
+            first_wl = obs_anchor["phases"][0]["workloads"][0]
+            # Without subprocess anchor, cand_s would have been shifted 3s early to 0.0+1.0=1.0s instead of 3.0+1.0=4.0s!
+            self.assertAlmostEqual(first_wl["benchmark_phase_start_secs"], 4.0, places=3)
+            self.assertAlmostEqual(first_wl["benchmark_phase_end_secs"], 8.0, places=3)
+
+        # 8. [5121119461] `operations` container honors `duration_seconds`, `run_start_s`, and `run_end_s`.
+        ops_container = parse_warp_json_samples(
+            json.dumps(
+                {
+                    "duration_seconds": 60.0,
+                    "run_start_s": 10.0,
+                    "run_end_s": 70.0,
+                    "operations": [
+                        {"start_ns": 10_000_000_000, "end_ns": 10_010_000_000, "bytes": 1048576, "http_status": 200},
+                        {"start_ns": 10_100_000_000, "end_ns": 10_110_000_000, "bytes": 1048576, "http_status": 200},
+                    ],
+                }
+            ),
+            method="put",
+            object_size="1MiB",
+            concurrency=4,
+        )
+        self.assertTrue(ops_container["benchmark_bounds_independent"])
+        self.assertAlmostEqual(ops_container["duration_seconds"], 60.0, places=3)
+        self.assertAlmostEqual(ops_container["ops_per_sec"], 2.0 / 60.0, places=6)
+        self.assertAlmostEqual(ops_container["max_stall_secs"], 70.0 - 10.11, places=2)
+
+        # 9. [5121119475], [5121119488], [5121119507] Evidence-free Client status mapping (403->BLOCKED,
+        # 404->UNSUPPORTED) and multi-node V5 `metrics.source_work` fleet aggregation without counter regression.
+        node_calls = [0, 0]
+
+        def _make_node_handler(node_idx: int, base_checked: int):
+            class _NodeHandler(http.server.BaseHTTPRequestHandler):
+                def do_GET(self) -> None:  # noqa: N802
+                    if self.path.endswith("/forbidden"):
+                        self.send_response(403)
+                        self.end_headers()
+                        self.wfile.write(b"{}")
+                        return
+                    if self.path.endswith("/missing"):
+                        self.send_response(404)
+                        self.end_headers()
+                        self.wfile.write(b"{}")
+                        return
+                    node_calls[node_idx] += 1
+                    step_add = node_calls[node_idx] * 2
+                    v5_payload = {
+                        "metrics": {
+                            "leader_lock_held_by_this_process": node_idx == 0,
+                            "current_cycle": 7,
+                            "leader_epoch": 3,
+                            "source_work": [
+                                {
+                                    "source": src,
+                                    "checked": base_checked + step_add,
+                                    "queued": base_checked + step_add,
+                                    "executed": base_checked + step_add,
+                                    "failed": 0,
+                                    "skipped": 0,
+                                    "missed": 0,
+                                }
+                                for src in SCANNER_WORK_SOURCES
+                            ],
+                        }
+                    }
+                    raw = json.dumps(v5_payload).encode()
+                    self.send_response(200)
+                    self.send_header("Content-Type", "application/json")
+                    self.send_header("Content-Length", str(len(raw)))
+                    self.end_headers()
+                    self.wfile.write(raw)
+
+                def log_message(self, *_args: object) -> None:
+                    return
+
+            return _NodeHandler
+
+        class _QServer(socketserver.ThreadingMixIn, http.server.HTTPServer):
+            daemon_threads = True
+            request_queue_size = 32
+
+        srv0 = _QServer(("127.0.0.1", 0), _make_node_handler(0, 100))
+        srv1 = _QServer(("127.0.0.1", 0), _make_node_handler(1, 5))
+        threading.Thread(target=srv0.serve_forever, daemon=True).start()
+        threading.Thread(target=srv1.serve_forever, daemon=True).start()
+        try:
+            with tempfile.TemporaryDirectory() as tmp:
+                ev_fleet = Evidence(Path(tmp) / "fleet-ev")
+                fleet_client = Client(
+                    ["http://127.0.0.1:9000", "http://127.0.0.1:9001"],
+                    [f"http://127.0.0.1:{srv0.server_address[1]}", f"http://127.0.0.1:{srv1.server_address[1]}"],
+                    ev_fleet,
+                    environment={"RUSTFS_ACCESS_KEY": "ak", "RUSTFS_SECRET_KEY": "sk"},
+                )
+                with self.assertRaises(ProbeError) as ctx_403:
+                    fleet_client.admin_no_evidence("/rustfs/admin/v5/forbidden")
+                self.assertEqual(ctx_403.exception.verdict, "BLOCKED")
+                with self.assertRaises(ProbeError) as ctx_404:
+                    fleet_client.admin_no_evidence("/rustfs/admin/v5/missing")
+                self.assertEqual(ctx_404.exception.verdict, "UNSUPPORTED")
+                self.assertEqual(ev_fleet.sequence, 0)
+
+                snap1 = parse_scanner_status(_fetch_consistent_scanner_status(fleet_client, save_evidence=False))
+                snap2 = parse_scanner_status(_fetch_consistent_scanner_status(fleet_client, save_evidence=False))
+                self.assertEqual(ev_fleet.sequence, 0)
+                # Fleet sum across 6 sources: (100+2 + 5+2)*6 = 654, then (100+4 + 5+4)*6 = 678 (monotonic!)
+                self.assertEqual(snap1["objects_scanned"], (102 + 7) * 6)
+                self.assertEqual(snap2["objects_scanned"], (104 + 9) * 6)
+                self.assertGreater(snap2["objects_scanned"], snap1["objects_scanned"])
+        finally:
+            srv0.shutdown()
+            srv0.server_close()
+            srv1.shutdown()
+            srv1.server_close()
 
 
 if __name__ == "__main__":

@@ -177,10 +177,13 @@ class Client:
     def admin(self, path="/rustfs/admin/v5/dataUsage?view=DETAIL", endpoint_index=0):
         return self._admin("GET", path, b"", None, endpoint_index)
 
+    def admin_no_evidence(self, path="/rustfs/admin/v5/dataUsage?view=DETAIL", endpoint_index=0, *, opener=None):
+        return self._admin("GET", path, b"", None, endpoint_index, opener=opener, save_evidence=False)
+
     def admin_post(self, path, body, endpoint_index=0):
         return self._admin("POST", path, bytes(body), "application/json", endpoint_index)
 
-    def _admin(self, method, path, body, content_type, endpoint_index):
+    def _admin(self, method, path, body, content_type, endpoint_index, *, opener=None, save_evidence=True):
         if not path.startswith("/rustfs/admin/v5/") or self.admin_endpoints[endpoint_index] in self.endpoints:
             raise ProbeError("Expected V5 on a distinct management listener", "BLOCKED")
         url = self.admin_endpoints[endpoint_index] + path
@@ -206,10 +209,11 @@ class Client:
         signature = hmac.new(key, message.encode(), hashlib.sha256).hexdigest()
         headers["Authorization"] = f"AWS4-HMAC-SHA256 Credential={self.access}/{scope}, SignedHeaders={signed}, Signature={signature}"
         started = time.monotonic()
+        http_opener = opener if opener is not None else self.http
         try:
             try:
-                response = self.http.open(request.Request(url, data=body or None, headers=headers, method=method),
-                                          timeout=self.timeout)
+                response = http_opener.open(request.Request(url, data=body or None, headers=headers, method=method),
+                                            timeout=self.timeout)
             except error.HTTPError as exc:
                 response = exc
             with response:
@@ -217,28 +221,36 @@ class Client:
                 raw = response.read(8 * 1024 * 1024 + 1)
                 request_id = response.headers.get("x-amz-request-id")
         except OSError as exc:
-            self.last_evidence = self.evidence.save("admin-error", {
-                "url": url, "collected_at": utc_now(), "duration_seconds": time.monotonic() - started,
-                "error": self._redact(str(exc))})
-            raise ProbeError("Admin request failed or timed out; inspect " + self.last_evidence) from exc
-        record = {"url": url, "method": method, "status": status, "request_id": request_id,
-                  "collected_at": utc_now(), "duration_seconds": time.monotonic() - started}
+            if save_evidence:
+                self.last_evidence = self.evidence.save("admin-error", {
+                    "url": url, "collected_at": utc_now(), "duration_seconds": time.monotonic() - started,
+                    "error": self._redact(str(exc))})
+                raise ProbeError("Admin request failed or timed out; inspect " + self.last_evidence) from exc
+            raise ProbeError("Admin request failed or timed out: " + self._redact(str(exc)), "FAIL") from exc
         if len(raw) > 8 * 1024 * 1024:
-            record["error"] = "response exceeded the 8 MiB evidence limit"
-            self.last_evidence = self.evidence.save("admin", record)
-            raise ProbeError(record["error"])
+            if save_evidence:
+                record = {"url": url, "method": method, "status": status, "request_id": request_id,
+                          "collected_at": utc_now(), "duration_seconds": time.monotonic() - started,
+                          "error": "response exceeded the 8 MiB evidence limit"}
+                self.last_evidence = self.evidence.save("admin", record)
+            raise ProbeError("response exceeded the 8 MiB evidence limit")
         try:
             value = json.loads(raw)
         except ValueError:
             value = None
-        record["response"] = json.loads(self._redact(json.dumps(value))) if isinstance(value, dict) else self._redact(raw.decode(errors="replace"))
-        self.last_evidence = self.evidence.save("admin", record)
+        if save_evidence:
+            record = {"url": url, "method": method, "status": status, "request_id": request_id,
+                      "collected_at": utc_now(), "duration_seconds": time.monotonic() - started}
+            record["response"] = json.loads(self._redact(json.dumps(value))) if isinstance(value, dict) else self._redact(raw.decode(errors="replace"))
+            self.last_evidence = self.evidence.save("admin", record)
         if status in (401, 403):
             raise ProbeError("Admin credentials lack the required read permissions", "BLOCKED")
         if status in (404, 405):
             raise ProbeError("Candidate does not expose the required Admin endpoint", "UNSUPPORTED")
         if status != 200:
-            raise ProbeError(f"Admin returned HTTP {status}; inspect {self.last_evidence}", "FAIL")
+            if save_evidence:
+                raise ProbeError(f"Admin returned HTTP {status}; inspect {self.last_evidence}", "FAIL")
+            raise ProbeError(f"Admin returned HTTP {status}", "FAIL")
         if not isinstance(value, dict):
             raise ProbeError("Admin returned invalid JSON")
         return value
