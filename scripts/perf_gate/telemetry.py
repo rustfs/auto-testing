@@ -379,15 +379,35 @@ def compute_net_dev_delta(
 def parse_scanner_status(payload: Mapping[str, Any]) -> dict[str, Any]:
     """Normalize /rustfs/admin/v5/scanner?view=DETAIL into cycle, source, pacing, and disk-budget views."""
 
-    cycle_work = payload.get("cycle_work") or payload.get("cycleWork") or {}
-    raw_sources = (
-        payload.get("work_sources")
-        or payload.get("workSources")
-        or cycle_work.get("work_sources")
-        or cycle_work.get("workSources")
-        or payload.get("sources")
-        or {}
-    )
+    metrics = payload.get("metrics") if isinstance(payload.get("metrics"), Mapping) else {}
+    raw_cw = payload.get("cycle_work") or payload.get("cycleWork") or metrics.get("cycle_work") or metrics.get("cycleWork")
+    cycle_work = raw_cw if isinstance(raw_cw, Mapping) else {}
+
+    raw_sources: Mapping[str, Any] = {}
+    fleet = payload.get("fleet_source_work")
+    if isinstance(fleet, Mapping):
+        raw_sources = fleet
+    elif isinstance(metrics.get("source_work"), list):
+        raw_sources = {
+            row["source"]: row
+            for row in metrics["source_work"]
+            if isinstance(row, Mapping) and isinstance(row.get("source"), str)
+        }
+    elif isinstance(metrics.get("source_work"), Mapping):
+        raw_sources = metrics["source_work"]
+    else:
+        for candidate_key in ("work_sources", "workSources", "sources", "scanner_work_sources"):
+            cand = payload.get(candidate_key)
+            if isinstance(cand, Mapping):
+                raw_sources = cand
+                break
+        if not raw_sources:
+            for candidate_key in ("work_sources", "workSources", "sources"):
+                cand = cycle_work.get(candidate_key)
+                if isinstance(cand, Mapping):
+                    raw_sources = cand
+                    break
+
     sources: dict[str, dict[str, int]] = {}
     for canonical in SCANNER_WORK_SOURCES:
         entry = None
@@ -417,7 +437,13 @@ def parse_scanner_status(payload: Mapping[str, Any]) -> dict[str, Any]:
                 "missed": _as_int(entry.get("missed")),
             }
 
-    pacing_raw = payload.get("pacing_pressure") or payload.get("pacingPressure") or {}
+    raw_pacing = (
+        payload.get("pacing_pressure")
+        or payload.get("pacingPressure")
+        or metrics.get("pacing_pressure")
+        or metrics.get("pacingPressure")
+    )
+    pacing_raw = raw_pacing if isinstance(raw_pacing, Mapping) else {}
     pacing = {
         "throttle_sleep_events": _as_int(
             pacing_raw.get("throttle_sleep_events", pacing_raw.get("throttleSleepEvents"))
@@ -443,7 +469,13 @@ def parse_scanner_status(payload: Mapping[str, Any]) -> dict[str, Any]:
         "concurrency": _as_int(pacing_raw.get("concurrency"), default=1),
     }
 
-    raw_budget = payload.get("disk_io_budget") or payload.get("diskIoBudget") or {}
+    raw_budget = (
+        payload.get("disk_io_budget")
+        or payload.get("diskIoBudget")
+        or metrics.get("disk_io_budget")
+        or metrics.get("diskIoBudget")
+        or {}
+    )
     disk_budgets: list[dict[str, Any]] = []
     if isinstance(raw_budget, list):
         entries = raw_budget
@@ -479,24 +511,46 @@ def parse_scanner_status(payload: Mapping[str, Any]) -> dict[str, Any]:
             }
         )
 
-    objects_scanned = _as_int(
-        payload.get(
-            "objects_scanned",
-            cycle_work.get("objects_scanned", cycle_work.get("objectsScanned", 0)),
-        )
-    )
-    if objects_scanned == 0:
-        objects_scanned = sum(src["checked"] for src in sources.values())
+    # V5 source counters overlap and include folder checks. Only scan_object
+    # counts scanned objects, and zero-valued lifetime counters can be omitted.
+    lifetime = metrics.get("life_time_ops")
+    if "fleet_objects_scanned" in payload:
+        objects_scanned = _as_int(payload["fleet_objects_scanned"])
+    elif isinstance(lifetime, Mapping):
+        objects_scanned = _as_int(lifetime.get("scan_object", 0))
+    else:
+        cycle_objects = cycle_work.get("objects_scanned", cycle_work.get("objectsScanned", 0))
+        objects_scanned = _as_int(payload.get("objects_scanned", metrics.get("objects_scanned", cycle_objects)))
 
+    raw_queues = payload.get("queues") if isinstance(payload.get("queues"), Mapping) else (
+        metrics.get("queues") if isinstance(metrics.get("queues"), Mapping) else {}
+    )
     return {
         "scanner_cycle": _as_int(
-            payload.get("scanner_cycle", payload.get("current_cycle", cycle_work.get("cycle", 0)))
+            payload.get(
+                "scanner_cycle",
+                payload.get(
+                    "current_cycle",
+                    metrics.get("scanner_cycle", metrics.get("current_cycle", cycle_work.get("cycle", 0))),
+                ),
+            )
         ),
-        "leader_epoch": _as_int(payload.get("leader_epoch", payload.get("scanner_epoch", 0))),
+        "leader_epoch": _as_int(
+            payload.get(
+                "leader_epoch",
+                payload.get(
+                    "scanner_epoch",
+                    metrics.get("leader_epoch", metrics.get("scanner_epoch", 0)),
+                ),
+            )
+        ),
         "cycle_duration_seconds": _as_float(
             payload.get(
                 "last_cycle_duration_seconds",
-                cycle_work.get("duration_seconds", cycle_work.get("durationSeconds", 0.0)),
+                metrics.get(
+                    "last_cycle_duration_seconds",
+                    cycle_work.get("duration_seconds", cycle_work.get("durationSeconds", 0.0)),
+                ),
             )
         ),
         "objects_scanned": objects_scanned,
@@ -504,10 +558,10 @@ def parse_scanner_status(payload: Mapping[str, Any]) -> dict[str, Any]:
         "pacing_pressure": pacing,
         "disk_io_budget": disk_budgets,
         "queues": {
-            "mrf_depth": _as_int((payload.get("queues") or {}).get("mrf_depth", payload.get("mrf_queue_depth", 0))),
-            "ilm_depth": _as_int((payload.get("queues") or {}).get("ilm_depth", payload.get("ilm_queue_depth", 0))),
+            "mrf_depth": _as_int(raw_queues.get("mrf_depth", payload.get("mrf_queue_depth", 0))),
+            "ilm_depth": _as_int(raw_queues.get("ilm_depth", payload.get("ilm_queue_depth", 0))),
             "replication_depth": _as_int(
-                (payload.get("queues") or {}).get("replication_depth", payload.get("replication_queue_depth", 0))
+                raw_queues.get("replication_depth", payload.get("replication_queue_depth", 0))
             ),
         },
     }
