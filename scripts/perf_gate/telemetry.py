@@ -511,17 +511,16 @@ def parse_scanner_status(payload: Mapping[str, Any]) -> dict[str, Any]:
             }
         )
 
-    objects_scanned = _as_int(
-        payload.get(
-            "objects_scanned",
-            metrics.get(
-                "objects_scanned",
-                cycle_work.get("objects_scanned", cycle_work.get("objectsScanned", 0)),
-            ),
-        )
-    )
-    if objects_scanned == 0:
-        objects_scanned = sum(src["checked"] for src in sources.values())
+    # V5 source counters overlap and include folder checks. Only scan_object
+    # counts scanned objects, and zero-valued lifetime counters can be omitted.
+    lifetime = metrics.get("life_time_ops")
+    if "fleet_objects_scanned" in payload:
+        objects_scanned = _as_int(payload["fleet_objects_scanned"])
+    elif isinstance(lifetime, Mapping):
+        objects_scanned = _as_int(lifetime.get("scan_object", 0))
+    else:
+        cycle_objects = cycle_work.get("objects_scanned", cycle_work.get("objectsScanned", 0))
+        objects_scanned = _as_int(payload.get("objects_scanned", metrics.get("objects_scanned", cycle_objects)))
 
     raw_queues = payload.get("queues") if isinstance(payload.get("queues"), Mapping) else (
         metrics.get("queues") if isinstance(metrics.get("queues"), Mapping) else {}

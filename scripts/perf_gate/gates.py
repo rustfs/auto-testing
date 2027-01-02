@@ -164,6 +164,9 @@ def _chaos_foreground_throughput_value(
             failures.append(f"{context}: {canon_method} workload requires positive ops_per_sec > 0 (got {ops})")
             return None
         return ops
+    if item.get("byte_throughput_measured") is False:
+        failures.append(f"{context}: {canon_method} workload requires measured throughput_mib_s")
+        return None
     mib_s = _finite_float(item.get("throughput_mib_s"), f"{context} throughput_mib_s", failures)
     if mib_s is None:
         return None
@@ -1286,6 +1289,30 @@ def evaluate_extended_perf_budgets(
             failures.append(f"soak progress stalled for {max_stall:.1f}s > max_stall_secs {limits.max_stall_secs:.1f}s")
 
     return {"passed": not failures, "failures": failures, "details": details}
+
+
+def _has_three_way_overlap(
+    scanner: Sequence[tuple[float, float]],
+    heal: Sequence[tuple[float, float]],
+    polling: Sequence[tuple[float, float]],
+) -> bool:
+    """Find a strictly positive overlap, advancing past the earliest end each time."""
+    scans, heals, polls = sorted(scanner), sorted(heal), sorted(polling)
+    i = j = k = 0
+    while i < len(scans) and j < len(heals) and k < len(polls):
+        s0, s1 = scans[i]
+        h0, h1 = heals[j]
+        p0, p1 = polls[k]
+        end = min(s1, h1, p1)
+        if max(s0, h0, p0) < end:
+            return True
+        if s1 == end:
+            i += 1
+        if h1 == end:
+            j += 1
+        if p1 == end:
+            k += 1
+    return False
 
 
 def _canonical_foreground_method(method: Any) -> str:
@@ -2802,17 +2829,7 @@ def evaluate_chaos_degraded_foreground_abba(
                         phase_heal_delta += wl_heal_d
                         scan_adv_intervals = scan_adv_intervals_by_slot.get(slot_idx) or []
                         poll_20way_intervals = poll_20way_intervals_by_slot.get(slot_idx) or []
-                        has_concurrent_overlap = (
-                            bool(scan_adv_intervals)
-                            and bool(poll_20way_intervals)
-                            and any(
-                                min(s1, h1, p1) > max(s0, h0, p0)
-                                for s0, s1 in scan_adv_intervals
-                                for h0, h1 in heal_adv_intervals
-                                for p0, p1 in poll_20way_intervals
-                            )
-                        )
-                        if not has_concurrent_overlap:
+                        if not _has_three_way_overlap(scan_adv_intervals, heal_adv_intervals, poll_20way_intervals):
                             chaos_failures.append(
                                 f"{phase_ctx}: vacuous-chaos: 20-way Admin polling, advancing Scanner and degraded EC Heal "
                                 f"intervals did not overlap within foreground workload {wid!r}"

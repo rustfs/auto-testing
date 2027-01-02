@@ -12,6 +12,7 @@ import math
 import os
 from pathlib import Path
 import re
+import secrets
 import struct
 import sys
 import tempfile
@@ -327,6 +328,7 @@ def _fetch_consistent_scanner_status(
         return {
             **leader,
             "fleet_source_work": totals,
+            "fleet_objects_scanned": sum(pn["objects_scanned"] for pn in parsed_nodes),
             "source_work_endpoints": list(admin.admin_endpoints),
         }
     return admin.admin(path)
@@ -464,8 +466,8 @@ class _ChaosActivitySampler:
             dropped_since_last = False
             for s_pt, h_pt in buf:
                 s0 = float(s_pt["sampled_start_secs"])
-                s1 = float(s_pt["sampled_at_secs"])
-                if bs - 1e-6 <= s0 and s1 <= be + 1e-6:
+                h1 = float(h_pt["sampled_at_secs"])
+                if bs - 1e-6 <= s0 and h1 <= be + 1e-6:
                     if dropped_since_last and kept:
                         s_pt = {**s_pt, "discontinuity_before": True}
                         h_pt = {**h_pt, "discontinuity_before": True}
@@ -523,7 +525,9 @@ class _ChaosActivitySampler:
                     opener=opener,
                     save_evidence=False,
                 )
+                s_end = max(s_start, self._clock_fn() - self._phase_start)
                 parsed_st = parse_scanner_status(st_raw)
+                h_start = max(s_end, self._clock_fn() - self._phase_start)
                 obs_raw = dict(
                     self._fault_controller(
                         "observe",
@@ -535,7 +539,7 @@ class _ChaosActivitySampler:
                     )
                     or {}
                 )
-                s_end = max(s_start, self._clock_fn() - self._phase_start)
+                h_end = max(h_start, self._clock_fn() - self._phase_start)
                 scan_pt = _scanner_window_point(
                     parsed_st,
                     sampled_start_secs=s_start,
@@ -545,8 +549,8 @@ class _ChaosActivitySampler:
                 )
                 heal_pt = _heal_window_point(
                     obs_raw,
-                    sampled_start_secs=s_start,
-                    sampled_at_secs=s_end,
+                    sampled_start_secs=h_start,
+                    sampled_at_secs=h_end,
                     stage="foreground_workload",
                     workload_id=wid,
                 )
@@ -1295,9 +1299,24 @@ class LivePerfGateDriver:
             self._exec_ssh(node, script, 60.0)
         self._wait_cluster_ready(adm)
 
-    def _run_tracked_warp(self, method: str, *, bucket: str, **kwargs: Any) -> dict[str, Any]:
+    def _create_warp_bucket(self, admin: Any, label: str) -> str:
+        # CreateBucket can succeed for a bucket already owned by the caller.
+        bucket = f"{label}-{secrets.token_hex(10)}"
+        listing = admin.s3("list-buckets")
+        buckets = listing.get("Buckets")
+        if (
+            listing.get("ContinuationToken")
+            or listing.get("NextToken")
+            or not isinstance(buckets, list)
+            or any(
+                not isinstance(row, Mapping) or not isinstance(row.get("Name"), str) or row["Name"] == bucket
+                for row in buckets
+            )
+        ):
+            raise ProbeError(f"Cannot confirm that Warp bucket {bucket} is unused", "BLOCKED")
+        admin.s3("create-bucket", "--bucket", bucket)
         self.created_buckets.add(bucket)
-        return self._warp_executor(method, bucket=bucket, **kwargs)
+        return bucket
 
     def _cleanup_cluster(self, admin: Any) -> dict[str, Any]:
         errors: list[str] = []
@@ -1492,6 +1511,7 @@ class LivePerfGateDriver:
                     if mode != current_mode:
                         self._apply_cluster_env(self._env_for_abba_mode(mode), admin)
                         current_mode = mode
+                    bucket = self._create_warp_bucket(admin, f"perf-{mode.lower()}-g{spec['group']}p{spec['phase']}")
                     snap_start = collector.collect_once()
                     status_before = (
                         _fetch_consistent_scanner_status(admin) if mode == "C" else {}
@@ -1501,10 +1521,10 @@ class LivePerfGateDriver:
                         sizes = ("default",) if method == "list" else self.profile.object_sizes
                         for size in sizes:
                             workloads.append(
-                                self._run_tracked_warp(
+                                self._warp_executor(
                                     method,
                                     hosts=self.hosts,
-                                    bucket=f"perf-{mode.lower()}-g{spec['group']}p{spec['phase']}",
+                                    bucket=bucket,
                                     output_dir=self.evidence.root / f"g{spec['group']}-p{spec['phase']}-{mode}",
                                     object_size="4KiB" if size == "default" else size,
                                     concurrency=self.profile.concurrency,
@@ -1534,10 +1554,10 @@ class LivePerfGateDriver:
             if case_id == "perf.scanner-speed-budget-compliance":
                 # Measure baseline foreground P99 with scanner disabled first.
                 self._apply_cluster_env({"RUSTFS_SCANNER_ENABLED": "false"}, admin)
-                base_wl = self._run_tracked_warp(
+                base_wl = self._warp_executor(
                     "mixed",
                     hosts=self.hosts,
-                    bucket="perf-speed-baseline",
+                    bucket=self._create_warp_bucket(admin, "perf-speed-baseline"),
                     output_dir=self.evidence.root / "speed-baseline",
                     object_size="4KiB",
                     concurrency=self.profile.concurrency,
@@ -1551,13 +1571,14 @@ class LivePerfGateDriver:
                     env = dict(DEFAULT_ALL_IN_ONE_ENV)
                     env["RUSTFS_SCANNER_SPEED"] = speed
                     self._apply_cluster_env(env, admin)
+                    bucket = self._create_warp_bucket(admin, f"perf-speed-{speed}")
                     snap_start = collector.collect_once()
                     st_before = parse_scanner_status(_fetch_consistent_scanner_status(admin))
                     t0 = self._clock_fn()
-                    wl = self._run_tracked_warp(
+                    wl = self._warp_executor(
                         "mixed",
                         hosts=self.hosts,
-                        bucket=f"perf-speed-{speed}",
+                        bucket=bucket,
                         output_dir=self.evidence.root / f"speed-{speed}",
                         object_size="4KiB",
                         concurrency=self.profile.concurrency,
@@ -1588,6 +1609,7 @@ class LivePerfGateDriver:
                 target_hours = 24.0 if case_id.endswith("24h") else 6.0
                 min_windows = max(4, int(os.environ.get("RUSTFS_SOAK_MIN_WINDOWS", "4")))
                 self._apply_cluster_env(dict(DEFAULT_ALL_IN_ONE_ENV), admin)
+                bucket = self._create_warp_bucket(admin, "perf-soak-mixed")
                 status_before = _fetch_consistent_scanner_status(admin)
                 soak_samples: list[dict[str, Any]] = []
                 start_mono = self._clock_fn()
@@ -1598,10 +1620,10 @@ class LivePerfGateDriver:
                     or (soak_samples[-1]["elapsed_hours"] - soak_samples[0]["elapsed_hours"]) < target_hours * 0.95
                 ):
                     iter_start = self._clock_fn()
-                    wl = self._run_tracked_warp(
+                    wl = self._warp_executor(
                         "mixed",
                         hosts=self.hosts,
-                        bucket="perf-soak-mixed",
+                        bucket=bucket,
                         output_dir=self.evidence.root / f"soak-w{idx:03d}",
                         object_size="4KiB",
                         concurrency=self.profile.concurrency,
@@ -1690,6 +1712,9 @@ class LivePerfGateDriver:
                             )
                             self._apply_cluster_env(env_cfg, admin)
                             current_mode = mode
+                        bucket = self._create_warp_bucket(
+                            admin, f"perf-chaos-{mode.lower()}-g{spec['group']}p{spec['phase']}"
+                        )
                         snap_start = collector.collect_once()
                         poller: AdminSnapshotPoller | None = None
                         activity_sampler: _ChaosActivitySampler | None = None
@@ -1753,10 +1778,10 @@ class LivePerfGateDriver:
                                     try:
                                         warp_invoked_phase_s = max(wl_start, self._clock_fn() - phase_start)
                                         wl = dict(
-                                            self._run_tracked_warp(
+                                            self._warp_executor(
                                                 method,
                                                 hosts=self.hosts,
-                                                bucket=f"perf-chaos-{mode.lower()}-g{spec['group']}p{spec['phase']}",
+                                                bucket=bucket,
                                                 output_dir=self.evidence.root
                                                 / f"chaos-g{spec['group']}-p{spec['phase']}-{mode}-{method}",
                                                 object_size=resolved_size,
@@ -2319,6 +2344,9 @@ def main(argv: list[str] | None = None) -> int:
                 preloaded = {selected[0]: loaded}
             else:
                 raise ProbeError("Invalid --observations-file structure", "INFRA_ERROR")
+            for case_id in selected:
+                if not isinstance(preloaded.get(case_id), dict):
+                    raise ProbeError(f"Missing or invalid observations for {case_id}", "INFRA_ERROR")
 
         args.artifacts_dir.mkdir(parents=True)
         _atomic_write_json(
@@ -2347,7 +2375,7 @@ def main(argv: list[str] | None = None) -> int:
                 catalog_path=args.catalog,
                 thresholds=thresholds,
                 historical_baseline=baseline,
-                observations=preloaded.get(case_id),
+                observations=preloaded[case_id] if args.observations_file is not None else None,
             )
             results.append(receipt)
             evaluations[case_id] = ev

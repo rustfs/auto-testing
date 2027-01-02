@@ -449,6 +449,20 @@ def _summarize_raw_samples(
     if not records:
         raise ValueError("no warp samples found")
 
+    explicit_run_dur: float | None = None
+    if run_start_s is not None or run_end_s is not None:
+        if (
+            run_start_s is None
+            or run_end_s is None
+            or not math.isfinite(run_start_s)
+            or not math.isfinite(run_end_s)
+            or run_end_s <= run_start_s
+        ):
+            raise ValueError("invalid Warp benchmark window")
+        explicit_run_dur = run_end_s - run_start_s
+
+    total_ops = 0
+    measured_byte_ops = 0
     latencies: list[float] = []
     ttfbs: list[float] = []
     total_bytes = 0
@@ -461,24 +475,6 @@ def _summarize_raw_samples(
 
     for row in records:
         dur = _extract_sample_duration_ms(row)
-        if dur is not None:
-            latencies.append(dur)
-        ttfb = _extract_sample_ttfb_ms(row)
-        if ttfb is not None:
-            ttfbs.append(ttfb)
-        size_val = row.get("bytes")
-        if size_val is None:
-            size_val = row.get("size")
-        coerced_size = _coerce_finite_nonneg_float(size_val, field_name="bytes")
-        if coerced_size is not None:
-            total_bytes += int(coerced_size)
-        is_err = _is_error_sample(row)
-        if is_err:
-            errors += 1
-        code = row.get("http_status") or row.get("status_code")
-        err_text = str(row.get("error") or row.get("err") or "")
-        if str(code) == "503" or (not code and err_text and _HTTP_503_TOKEN_RE.search(err_text)):
-            status_503 += 1
         row_start_s: float | None = None
         row_end_s: float | None = None
         row_point_s: float | None = None
@@ -493,22 +489,51 @@ def _summarize_raw_samples(
             ts_val = _coerce_finite_nonneg_float(row.get(ts_field), field_name=ts_field)
             if ts_val is not None:
                 scaled = ts_val * scale
-                timestamps_s.append(scaled)
                 if ts_field in {"start_ns", "start"} and row_start_s is None:
                     row_start_s = scaled
                 elif ts_field in {"end_ns", "end"} and row_end_s is None:
                     row_end_s = scaled
                 elif row_point_s is None:
                     row_point_s = scaled
-        if row_start_s is not None:
-            start_ts_s.append(row_start_s)
-        if row_end_s is not None:
-            end_ts_s.append(row_end_s)
         completion_s = row_end_s
         if completion_s is None and row_start_s is not None and dur is not None:
             completion_s = row_start_s + (dur / 1000.0)
         if completion_s is None:
             completion_s = row_point_s
+        # Apply the same bounds to rates, errors, latency and completion gaps.
+        if run_start_s is not None and run_end_s is not None:
+            if completion_s is None:
+                raise ValueError("cannot place Warp operation within the benchmark window")
+            if not run_start_s <= completion_s <= run_end_s:
+                continue
+            if row_start_s is not None and row_start_s < run_start_s:
+                continue
+
+        total_ops += 1
+        timestamps_s.extend(t for t in (row_start_s, row_end_s, row_point_s) if t is not None)
+        if row_start_s is not None:
+            start_ts_s.append(row_start_s)
+        if row_end_s is not None:
+            end_ts_s.append(row_end_s)
+        if dur is not None:
+            latencies.append(dur)
+        ttfb = _extract_sample_ttfb_ms(row)
+        if ttfb is not None:
+            ttfbs.append(ttfb)
+        size_val = row.get("bytes")
+        if size_val is None:
+            size_val = row.get("size")
+        coerced_size = _coerce_finite_nonneg_float(size_val, field_name="bytes")
+        if coerced_size is not None:
+            measured_byte_ops += 1
+            total_bytes += int(coerced_size)
+        is_err = _is_error_sample(row)
+        if is_err:
+            errors += 1
+        code = row.get("http_status") or row.get("status_code")
+        err_text = str(row.get("error") or row.get("err") or "")
+        if str(code) == "503" or (not code and err_text and _HTTP_503_TOKEN_RE.search(err_text)):
+            status_503 += 1
         if not is_err and completion_s is not None:
             completed_ts_s.append(completion_s)
 
@@ -523,26 +548,14 @@ def _summarize_raw_samples(
     min_start_s = min(start_ts_s) if start_ts_s else None
     max_end_s = max(end_ts_s) if end_ts_s else None
 
-    explicit_run_dur: float | None = None
-    if (
-        run_start_s is not None
-        and run_end_s is not None
-        and math.isfinite(run_start_s)
-        and math.isfinite(run_end_s)
-        and run_end_s > run_start_s
-    ):
-        explicit_run_dur = run_end_s - run_start_s
-
     has_independent_duration = (
         duration_seconds is not None and math.isfinite(duration_seconds) and duration_seconds > 0
     )
     has_independent_benchmark_bounds = bool(has_independent_duration or explicit_run_dur is not None)
 
-    effective_run_dur: float | None = None
-    if has_independent_duration and duration_seconds is not None:
-        effective_run_dur = float(duration_seconds)
-    if explicit_run_dur is not None:
-        effective_run_dur = max(effective_run_dur or 0.0, explicit_run_dur)
+    effective_run_dur = explicit_run_dur
+    if effective_run_dur is None and has_independent_duration:
+        effective_run_dur = duration_seconds
 
     # Whenever independent benchmark bounds exist (duration_seconds or run_start_s/run_end_s),
     # use effective_run_dur as the throughput denominator so dead heads/tails cannot inflate rates.
@@ -554,23 +567,9 @@ def _summarize_raw_samples(
             # Fall back to effective active wall duration implied by concurrency.
             elapsed = max(1e-3, sum(latencies) / 1000.0 / max(1, concurrency))
 
-    aligned_start_s: float | None = min_start_s
-    aligned_end_s: float | None = max_end_s
-    same_domain = False
-    if (
-        run_start_s is not None
-        and run_end_s is not None
-        and math.isfinite(run_start_s)
-        and math.isfinite(run_end_s)
-        and run_end_s > run_start_s
-        and timestamps_s
-    ):
-        ts_min, ts_max = min(timestamps_s), max(timestamps_s)
-        span_ref = max(run_end_s - run_start_s, ts_max - ts_min, 1.0)
-        if ts_max >= run_start_s - span_ref and ts_min <= run_end_s + span_ref:
-            same_domain = True
-            aligned_start_s = run_start_s if aligned_start_s is None else min(run_start_s, aligned_start_s)
-            aligned_end_s = run_end_s if aligned_end_s is None else max(run_end_s, aligned_end_s)
+    same_domain = explicit_run_dur is not None
+    aligned_start_s = run_start_s if same_domain else min_start_s
+    aligned_end_s = run_end_s if same_domain else max_end_s
 
     if len(completed_ts_s) >= 2:
         ordered_completions = sorted(completed_ts_s)
@@ -613,9 +612,8 @@ def _summarize_raw_samples(
         measured_max_stall_secs = ts_span
         observed_span_secs = ts_span
 
-    total_ops = len(records)
     successful_ops = total_ops - errors
-    if total_bytes == 0 and method.strip().lower() not in {"list", "head", "stat"}:
+    if measured_byte_ops == 0 and method.strip().lower() not in {"list", "head", "stat"}:
         total_bytes = successful_ops * parse_size_bytes(object_size)
 
     sample_span_s: float | None = None
@@ -635,6 +633,7 @@ def _summarize_raw_samples(
         "error_rate": errors / total_ops,
         "ops_per_sec": successful_ops / elapsed,
         "throughput_mib_s": (total_bytes / (1024.0 * 1024.0)) / elapsed,
+        "byte_throughput_measured": measured_byte_ops == total_ops,
         "latency_ms": compute_percentiles(latencies),
         "measured_percentiles": ["p50", "p90", "p95", "p99", "p999"],
         "synthesized_percentiles": [],
@@ -882,6 +881,7 @@ def parse_warp_text_report(
         "error_rate": 1.0 if error_lines > 0 else 0.0,
         "ops_per_sec": ops_per_sec,
         "throughput_mib_s": throughput_mib_s,
+        "byte_throughput_measured": True,
         "latency_ms": latency,
         "measured_percentiles": measured_percentiles,
         "synthesized_percentiles": synthesized_percentiles,
@@ -1135,6 +1135,7 @@ def parse_warp_summary_json(
     if duration_seconds is None and benchmark_start_s is not None and benchmark_end_s is not None:
         duration_seconds = benchmark_end_s - benchmark_start_s
 
+    byte_throughput_measured = throughput_mib_s is not None
     if throughput_mib_s is None:
         throughput_mib_s = (
             0.0
@@ -1212,6 +1213,7 @@ def parse_warp_summary_json(
         "error_rate": (errors / denom) if errors > 0 else 0.0,
         "ops_per_sec": ops_per_sec,
         "throughput_mib_s": throughput_mib_s,
+        "byte_throughput_measured": byte_throughput_measured,
         "latency_ms": {
             "avg": avg_ms if avg_ms is not None else p50_ms,
             "min": min_ms if min_ms is not None else p50_ms,
@@ -1390,6 +1392,7 @@ def run_warp_workload(
         ):
             bench_start_s = float(raw_bs)
             bench_end_s = float(raw_be)
+            authoritative_dur_s = bench_end_s - bench_start_s
 
     bench_candidates = (
         Path(f"{benchdata}.csv.zst"),
@@ -1419,10 +1422,15 @@ def run_warp_workload(
     )
     if bench_metrics is not None and summary_metrics is not None:
         merged = dict(bench_metrics)
-        if summary_metrics.get("ops_per_sec", 0.0) > 0:
-            merged["ops_per_sec"] = summary_metrics["ops_per_sec"]
-        if summary_metrics.get("throughput_mib_s", 0.0) > 0:
-            merged["throughput_mib_s"] = summary_metrics["throughput_mib_s"]
+        # Preserve scoped raw rates and explicit zero-byte measurements.
+        if bench_start_s is None:
+            if summary_metrics.get("ops_per_sec", 0.0) > 0:
+                merged["ops_per_sec"] = summary_metrics["ops_per_sec"]
+            if summary_metrics.get("byte_throughput_measured") and (
+                not bench_metrics["byte_throughput_measured"] or method == "mixed"
+            ):
+                merged["throughput_mib_s"] = summary_metrics["throughput_mib_s"]
+                merged["byte_throughput_measured"] = True
         if authoritative_dur_s is not None:
             merged["duration_seconds"] = authoritative_dur_s
         else:

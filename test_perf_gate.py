@@ -10,6 +10,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
+from unittest import mock
 
 ROOT = Path(__file__).resolve().parent
 if str(ROOT) not in sys.path:
@@ -492,6 +493,83 @@ def _healthy_chaos_degraded_phases(
 
 
 class WarpRunnerTests(unittest.TestCase):
+    def test_get_rate_and_latency_use_only_the_measured_window(self) -> None:
+        phases = _healthy_chaos_degraded_phases(groups=1)
+        for phase in phases:
+            wl = phase["workloads"][1]
+            count = 60 if phase["mode"] == "A" else 30
+            rows = [
+                {"timestamp_s": 6.0 + (i + 0.5) * 6 / count, "duration_ms": 2, "bytes": 262144}
+                for i in range(count)
+            ]
+            if phase["mode"] == "B":
+                rows += [{"timestamp_s": 3.05 + i / 10, "duration_ms": 987, "bytes": 262144} for i in range(30)]
+                rows.append({"timestamp_s": 12.5, "duration_ms": 999, "http_status": 503})
+            raw = {"run_start_s": 6, "run_end_s": 12, "operations": rows}
+            result = parse_warp_json_samples(json.dumps(raw), method="get", object_size="256KiB")
+            self.assertEqual(result["sample_count"], count)
+            self.assertEqual(result["latency_ms"]["p99"], 2)
+            self.assertEqual(result["http_503_count"], 0)
+            self.assertAlmostEqual(result["max_stall_secs"], 6 / count)
+            phase["workloads"][1] = {**result, "workload_id": wl["workload_id"]}
+            phase["progress_samples"] = [pt for pt in phase["progress_samples"] if pt["method"] != "get"]
+        ev = evaluate_chaos_degraded_foreground_abba(phases)
+        self.assertEqual(ev["comparisons"]["get:256KiB"]["ratios"]["tput_b_over_a"], 0.5)
+        self.assertFalse(ev["passed"])
+        with self.assertRaises(ValueError):
+            parse_warp_csv_samples(
+                "timestamp_s,duration_ms,bytes\n1,2,4096\n", method="put", object_size="4KiB",
+                run_start_s=6.0, run_end_s=12.0,
+            )
+
+    def test_zero_or_missing_bytes_cannot_qualify_foreground_throughput(self) -> None:
+        for size in ({"bytes": 0}, {"size": 0}, {}):
+            with self.subTest(size=size):
+                phases = _healthy_chaos_degraded_phases(groups=1)
+                for phase in phases:
+                    wl = phase["workloads"][1]
+                    amount = {"bytes": 262144} if phase["mode"] == "A" else size
+                    rows = [{"timestamp_s": 6.05 + i / 10, "duration_ms": 2, **amount} for i in range(60)]
+                    result = parse_warp_json_samples(
+                        json.dumps(rows), method="get", object_size="256KiB", run_start_s=6, run_end_s=12,
+                    )
+                    if phase["mode"] == "B" and size:
+                        self.assertEqual(result["throughput_mib_s"], 0)
+                    phase["workloads"][1] = {**result, "workload_id": wl["workload_id"]}
+                ev = evaluate_chaos_degraded_foreground_abba(phases)
+                self.assertFalse(ev["passed"])
+                self.assertTrue(any("throughput_mib_s" in msg for msg in ev["failures"]), ev)
+
+    def test_warp_summary_cannot_replace_windowed_raw_rates_or_zero_bytes(self) -> None:
+        summary = {
+            "throughput": {"obj_per_sec": 500, "benchmark_start_s": 10, "benchmark_end_s": 12},
+            "latencies": {"median_ms": 1, "p90_ms": 2, "p99_ms": 3},
+        }
+        inferred = parse_warp_summary_json(json.dumps(summary), method="put", object_size="4KiB")
+        self.assertFalse(inferred["byte_throughput_measured"])
+        summary["throughput"]["bytes_per_sec"] = 4096 * 500
+
+        def warp(cmd, **kwargs):
+            dest = cmd[cmd.index("--benchdata") + 1]
+            Path(f"{dest}.csv").write_text(
+                "start_ns,end_ns,bytes\n"
+                "9990000000,10010000000,4096\n"
+                "10500000000,10501000000,0\n"
+                "11000000000,11001000000,0\n"
+                "11990000000,12010000000,4096\n"
+            )
+            return subprocess.CompletedProcess(cmd, 0, stdout=json.dumps(summary), stderr="")
+
+        with tempfile.TemporaryDirectory() as tmp, mock.patch("scripts.perf_gate.warp_runner.subprocess.run", warp):
+            result = run_warp_workload(
+                "put", hosts=["test.invalid:9000"], bucket="test", output_dir=Path(tmp), object_size="4KiB",
+            )
+        self.assertEqual(result["sample_count"], 2)
+        self.assertEqual(result["ops_per_sec"], 1)
+        self.assertTrue(result["byte_throughput_measured"])
+        self.assertEqual(result["throughput_mib_s"], 0)
+        self.assertEqual(result["latency_ms"]["p99"], 1)
+
     def test_warp_commands_cover_all_four_methods_without_cli_secrets(self) -> None:
         for method in ("put", "get", "mixed", "list"):
             cmd = build_warp_command(
@@ -961,6 +1039,28 @@ class PerfGateReceiptAndCliTests(unittest.TestCase):
         )
         self.catalog = json.loads((ROOT / "validation-cases.json").read_text(encoding="utf-8"))
 
+    def test_incomplete_offline_selection_never_runs_live(self) -> None:
+        chaos = "perf.chaos-degraded-foreground-abba"
+        scanner = "perf.scanner-impact-abba"
+        obs = self.root / "observations.json"
+        selections = (
+            ([], {chaos: {}}),
+            (["--cases", "all"], {scanner: {}}),
+            (["--cases", scanner], {scanner: None}),
+            (["--cases", f"{chaos},{scanner}"], {chaos: {}, scanner: []}),
+        )
+        for index, (cases, data) in enumerate(selections):
+            with self.subTest(cases=cases), mock.patch("scripts.perf_gate.runner.LivePerfGateDriver") as live:
+                obs.write_text(json.dumps(data))
+                out = self.root / f"offline-{index}"
+                rc = perf_runner_main([
+                    *cases, "--observations-file", str(obs), "--artifacts-dir", str(out),
+                    "--candidate-manifest", str(self.manifest), "--rc-bin", str(self.rc_bin),
+                ])
+                live.assert_not_called()
+                self.assertEqual(rc, 2)
+                self.assertFalse(out.exists())
+
     def test_all_four_perf_cases_pass_validation_report_and_dashboard_schema(self) -> None:
         obs_map = {
             "perf.scanner-impact-abba": {"phases": _healthy_abba_phases(), "cleanup": {"status": "PASS"}},
@@ -1135,6 +1235,8 @@ class PerfGateReceiptAndCliTests(unittest.TestCase):
 
             def s3(self, op: str, *args: object, **_kwargs: object) -> dict:
                 tokens = [str(a) for a in args]
+                if op == "list-buckets":
+                    return {"Buckets": []}
                 if op == "list-object-versions":
                     return {"Versions": [], "DeleteMarkers": []}
                 if op == "delete-bucket" and "--bucket" in tokens:
@@ -1362,6 +1464,112 @@ class ExtendedPerfBudgetGatesTest(unittest.TestCase):
 
 
 class ChaosDegradedForegroundPerfGateTests(unittest.TestCase):
+    def test_cleanup_only_targets_confirmed_new_buckets(self) -> None:
+        from scripts.validation_scanner_usage.client import Evidence, ProbeError
+
+        for scenario in ("existing", "incomplete_listing", "create_failed", "warp_failed"):
+            with self.subTest(scenario=scenario), tempfile.TemporaryDirectory() as tmp:
+                attempts = []
+                admin = mock.Mock()
+                warp = mock.Mock(side_effect=FileNotFoundError("warp"))
+                existing = "perf-chaos-a-g1p1-" + "a" * 20
+
+                def s3(op, *args):
+                    attempts.append(op)
+                    if op == "list-buckets":
+                        if scenario == "incomplete_listing":
+                            return {"Buckets": [], "ContinuationToken": "more"}
+                        return {"Buckets": [{"Name": existing}]} if scenario == "existing" else {"Buckets": []}
+                    self.assertEqual(args[1], existing)
+                    if op == "create-bucket" and scenario == "create_failed":
+                        raise ProbeError("create failed")
+                    if op == "list-object-versions" and scenario != "warp_failed":
+                        return {"Versions": [{"Key": "sentinel", "VersionId": "old"}]}
+                    return {}
+
+                admin.s3.side_effect = s3
+                driver = LivePerfGateDriver(
+                    hosts=["test.invalid:9000"], nodes=["test.invalid"], workload_profile="smoke",
+                    ssh_user="test", evidence=Evidence(Path(tmp)), admin_client=admin, mode_switcher=mock.Mock(),
+                    readiness_waiter=mock.Mock(), warp_executor=warp, collector_factory=mock.Mock(),
+                    fault_controller=mock.Mock(),
+                )
+                with mock.patch("secrets.token_hex", return_value="a" * 20):
+                    with self.assertRaises(FileNotFoundError if scenario == "warp_failed" else ProbeError):
+                        driver.run_case("perf.chaos-degraded-foreground-abba")
+                if scenario == "warp_failed":
+                    self.assertEqual(warp.call_args.kwargs["bucket"], existing)
+                    self.assertEqual(attempts, ["list-buckets", "create-bucket", "list-object-versions", "delete-bucket"])
+                else:
+                    warp.assert_not_called()
+                    expected = ["list-buckets", "create-bucket"] if scenario == "create_failed" else ["list-buckets"]
+                    self.assertEqual(attempts, expected)
+                self.assertFalse(driver.created_buckets)
+
+    def test_delayed_heal_cannot_extend_scanner_progress_into_polling(self) -> None:
+        from scripts.perf_gate.runner import _ChaosActivitySampler
+
+        phases = _healthy_chaos_degraded_phases(groups=1)
+        phase = phases[1]
+        wid = phase["workloads"][0]["workload_id"]
+        phase["admin_polling"]["workload_overlap"][wid]["concurrent_20way_intervals"] = [[2.0, 3.0]]
+        clock = iter([0.10, 0.15, 0.16, 0.20, 1.0, 1.10, 1.11, 4.0, 4.1, 4.15, 4.16, 4.2])
+        admin = mock.Mock()
+        admin.admin.side_effect = [
+            {"objects_scanned": objects, "work_sources": {"usage": {"executed": ops}}}
+            for objects, ops in [(600, 300), (750, 375), (750, 375)]
+        ]
+        observe = mock.Mock(side_effect=[
+            {"healed_items": n, "heal_errors": 0, "degraded_pools": 1, "degraded_drives": 1}
+            for n in (100, 112, 112)
+        ])
+        sampler = _ChaosActivitySampler(
+            admin=admin, fault_controller=observe, spec={}, phase_start=0.0, clock_fn=clock.__next__,
+        )
+        sampler.enter_workload(wid, 0.0)
+        with mock.patch.object(sampler._stop, "wait", side_effect=lambda _: observe.call_count == 3 and sampler._stop.set()):
+            sampler._loop()
+        sampler.exit_workload(wid)
+        sampler.refine_workload_window(wid, 0.0, 6.0)
+        result = sampler.stop()
+        self.assertIsNone(result["fatal_error"])
+        phase["scanner_window_samples"][:2] = result["scanner_window_samples"]
+        phase["ec_heal_fault"]["heal_window_samples"][:2] = result["heal_window_samples"]
+        self.assertEqual(result["scanner_window_samples"][1]["sampled_at_secs"], 1.1)
+        self.assertEqual(result["heal_window_samples"][1]["sampled_start_secs"], 1.11)
+        ev = evaluate_chaos_degraded_foreground_abba(phases)
+        self.assertTrue(any("intervals did not overlap" in msg for msg in ev["failures"]), ev)
+        sampler.refine_workload_window(wid, 0.0, 1.5)
+        self.assertEqual(len(sampler.stop()["heal_window_samples"]), 1)
+
+    def test_v5_folder_checks_do_not_count_as_scanned_objects(self) -> None:
+        phases = _healthy_chaos_degraded_phases(groups=1)
+        for scanned in (0, 100):
+            for stage, folders in (("before", 1), ("after", 20)):
+                metrics = {
+                    "life_time_ops": {"scan_object": scanned, "scan_folder": folders, "save_usage": folders},
+                    "source_work": [{"source": "usage", "checked": scanned + folders, "executed": folders}],
+                }
+                phases[1][f"scanner_status_{stage}"] = {"metrics": metrics}
+                parsed = parse_scanner_status({"metrics": metrics})
+                self.assertEqual(parsed["objects_scanned"], scanned)
+                self.assertEqual(parsed["work_sources"]["usage"]["checked"], scanned + folders)
+            result = evaluate_chaos_degraded_foreground_abba(phases)
+            self.assertFalse(result["passed"])
+            self.assertTrue(any("active Scanner scanned 0 objects" in msg for msg in result["failures"]))
+        del metrics["life_time_ops"]["scan_object"]
+        self.assertEqual(parse_scanner_status({"metrics": metrics})["objects_scanned"], 0)
+
+    def test_overlap_handles_disjoint_streams_and_strict_boundaries(self) -> None:
+        from scripts.perf_gate.gates import _has_three_way_overlap
+
+        intervals = [(i, i + 1) for i in range(4096)]
+        later = [(i + 4096, i + 4097) for i in range(4096)]
+        self.assertFalse(_has_three_way_overlap(intervals, intervals, later))
+        self.assertTrue(_has_three_way_overlap(intervals, intervals, later + [(4095.5, 4096.5)]))
+        self.assertFalse(_has_three_way_overlap([(0, 1)], [(1, 2)], [(0, 2)]))
+        self.assertFalse(_has_three_way_overlap([], [(0, 1)], [(0, 1)]))
+
     def test_warp_command_maps_head_to_stat(self) -> None:
         cmd = build_warp_command(
             "head",
@@ -1523,6 +1731,8 @@ class ChaosDegradedForegroundPerfGateTests(unittest.TestCase):
 
             def s3(self, op: str, *args: object, **_kwargs: object) -> dict:
                 tokens = [str(a) for a in args]
+                if op == "list-buckets":
+                    return {"Buckets": []}
                 if op == "list-object-versions":
                     return {"Versions": [], "DeleteMarkers": []}
                 if op == "delete-bucket" and "--bucket" in tokens:
@@ -1735,6 +1945,8 @@ class ChaosDegradedForegroundPerfGateTests(unittest.TestCase):
                     return {"usage_snapshot_complete": True}
 
                 def s3(self, op: str, *_args: object, **_kwargs: object) -> dict:
+                    if op == "list-buckets":
+                        return {"Buckets": []}
                     if op == "list-object-versions":
                         return {"Versions": [], "DeleteMarkers": []}
                     return {}
@@ -2306,6 +2518,8 @@ class ChaosDegradedForegroundPerfGateTests(unittest.TestCase):
                 return _scanner_status_fixture(multiplier=self.step)
 
             def s3(self, op: str, *_args: object, **_kwargs: object) -> dict:
+                if op == "list-buckets":
+                    return {"Buckets": []}
                 if op == "list-object-versions":
                     return {"Versions": [], "DeleteMarkers": []}
                 return {}
@@ -2633,6 +2847,8 @@ class ChaosDegradedForegroundPerfGateTests(unittest.TestCase):
                 return {"usage_snapshot_complete": True}
 
             def s3(self, op: str, *_args: object, **_kwargs: object) -> dict:
+                if op == "list-buckets":
+                    return {"Buckets": []}
                 if op == "list-object-versions":
                     return {"Versions": [], "DeleteMarkers": []}
                 return {}
@@ -2883,6 +3099,8 @@ class ChaosDegradedForegroundPerfGateTests(unittest.TestCase):
                     return {"usage_snapshot_complete": True}
 
                 def s3(self, op: str, *_args: object, **_kwargs: object) -> dict:
+                    if op == "list-buckets":
+                        return {"Buckets": []}
                     if op == "list-object-versions":
                         return {"Versions": [], "DeleteMarkers": []}
                     return {}
@@ -3079,6 +3297,8 @@ class ChaosDegradedForegroundPerfGateTests(unittest.TestCase):
                 return {"usage_snapshot_complete": True}
 
             def s3(self, op: str, *_args: object, **_kwargs: object) -> dict:
+                if op == "list-buckets":
+                    return {"Buckets": []}
                 if op == "list-object-versions":
                     return {"Versions": [], "DeleteMarkers": []}
                 return {}
@@ -3212,6 +3432,8 @@ class ChaosDegradedForegroundPerfGateTests(unittest.TestCase):
                     return {"usage_snapshot_complete": True}
 
                 def s3(self, op: str, *_args: object, **_kwargs: object) -> dict:
+                    if op == "list-buckets":
+                        return {"Buckets": []}
                     if op == "list-object-versions":
                         return {"Versions": [], "DeleteMarkers": []}
                     return {}
@@ -3798,7 +4020,7 @@ class ChaosDegradedForegroundPerfGateTests(unittest.TestCase):
                 workload_profile="smoke",
                 ssh_user="azureuser",
                 evidence=Evidence(Path(tmp) / "ev-anchor"),
-                admin_client=object(),
+                admin_client=mock.Mock(s3=mock.Mock(return_value={"Buckets": []})),
                 mode_switcher=lambda _e: None,
                 warp_executor=_anchored_warp,
                 collector_factory=lambda p: TelemetryCollector(["vm000"], p, interval_seconds=60.0, node_fetcher=lambda _n: {}),
@@ -3865,6 +4087,7 @@ class ChaosDegradedForegroundPerfGateTests(unittest.TestCase):
                     v5_payload = {
                         "metrics": {
                             "leader_lock_held_by_this_process": node_idx == 0,
+                            "life_time_ops": {"scan_object": base_checked + step_add},
                             "current_cycle": 7,
                             "leader_epoch": 3,
                             "source_work": [
@@ -3921,9 +4144,10 @@ class ChaosDegradedForegroundPerfGateTests(unittest.TestCase):
                 snap1 = parse_scanner_status(_fetch_consistent_scanner_status(fleet_client, save_evidence=False))
                 snap2 = parse_scanner_status(_fetch_consistent_scanner_status(fleet_client, save_evidence=False))
                 self.assertEqual(ev_fleet.sequence, 0)
-                # Fleet sum across 6 sources: (100+2 + 5+2)*6 = 654, then (100+4 + 5+4)*6 = 678 (monotonic!)
-                self.assertEqual(snap1["objects_scanned"], (102 + 7) * 6)
-                self.assertEqual(snap2["objects_scanned"], (104 + 9) * 6)
+                self.assertEqual(sum(src["checked"] for src in snap1["work_sources"].values()), (102 + 7) * 6)
+                self.assertEqual(sum(src["checked"] for src in snap2["work_sources"].values()), (104 + 9) * 6)
+                self.assertEqual(snap1["objects_scanned"], 102 + 7)
+                self.assertEqual(snap2["objects_scanned"], 104 + 9)
                 self.assertGreater(snap2["objects_scanned"], snap1["objects_scanned"])
         finally:
             srv0.shutdown()
