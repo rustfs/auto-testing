@@ -121,6 +121,8 @@ CASES = (
     Case(25, "usage-reset-recovery", "Usage-state reset supersedes stale bootstrap state and rebuilds usage", "reset-recovery", (
         ("public", "A full-rebuild usage-state reset reports a bootstrap-pending marker, fences a leader epoch above the previous scanner epoch and a cycle above the previous cycle, and the scanner rebuilds exact bucket usage from an independent inventory after the reset."),
         ("native", "A full-rebuild usage-state reset supersedes a stale bootstrap-pending primary marker when a persisted backup has an epoch at or above it: the reset fences an epoch above the backup, removes the stale backup slot, and leaves the bootstrap-pending rebuild marker ready for startup recovery."))),
+    Case(26, "unmeasured-snapshot-estimate", "Uncertified completed observations under continuous writes", "unmeasured-freshness", (
+        ("public", "An initially uncertified bucket under continuous writes retains its full-source estimate across a later distinct partial cycle with matching bucket identity, advances to an independently observed new completion, and exposes error-free server info once namespace coverage completes."),)),
 )
 
 
@@ -132,7 +134,9 @@ def select_cases(value: str) -> list[Case]:
     if value == "all":
         return list(CASES)
     if value == "blackbox":
-        return [case for case in CASES if all(kind == "public" for kind, _ in case.assertions)]
+        # Keep legacy-compatible blackbox pinned to USAGE-01 and USAGE-20;
+        # metadata-specific public probes require explicit selection.
+        return [case for case in CASES if case.number in {1, 20}]
     names = value.split(",")
     selected = [case for case in CASES if case.id in names or case.design_id in names]
     if not selected or len(selected) != len(names):
